@@ -142,15 +142,18 @@ async def run_upload_intake(
         preview_text=str(preview.get("text") or ""),
     )
 
-    if not isinstance(metadata, dict):
-        raise RuntimeError(
-            "Upload storage completed without canonical document metadata."
-        )
-
-    document_id = str(metadata.get("doc_id") or "").strip()
-    stored_name = str(metadata.get("stored_name") or "").strip()
+    document_id = ""
+    stored_name = ""
 
     try:
+        if not isinstance(metadata, dict):
+            raise RuntimeError(
+                "Upload storage completed without canonical document metadata."
+            )
+
+        document_id = str(metadata.get("doc_id") or "").strip()
+        stored_name = str(metadata.get("stored_name") or "").strip()
+
         if not document_id:
             raise RuntimeError(
                 "Upload storage completed without a document_id."
@@ -218,6 +221,13 @@ async def run_upload_intake(
         )
 
     except Exception as intake_exc:
+        if not document_id or not stored_name:
+            raise RuntimeError(
+                "Upload intake failed after storage commit, but "
+                "canonical rollback identity is unavailable; "
+                "automatic rollback was not attempted."
+            ) from intake_exc
+
         try:
             dependencies.rollback_committed_upload(
                 normalized_workspace_id,

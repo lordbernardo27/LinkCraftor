@@ -217,9 +217,7 @@ def run_connect_domain(
         "site_url": str(site_url or "").strip(),
         "connected": overall_ok,
         "connection_status": (
-            "processing"
-            if overall_ok
-            else "queue_creation_failed"
+            ("processing" if overall_ok else ("pending_runtime_integration" if pipeline_1_queued and pipeline_2.get("execution_status") == "PENDING_RUNTIME_INTEGRATION" else "queue_creation_failed"))
         ),
         "execution_mode": "asynchronous",
         "workspace_profile": str(profile_path),

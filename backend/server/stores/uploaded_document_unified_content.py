@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import tempfile
 from dataclasses import dataclass, asdict, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -556,9 +558,28 @@ def write_uduc(uduc: UploadedDocumentUnifiedContent) -> Path:
     path = uduc_output_path(uduc.workspace_id, uduc.document_id)
     path.parent.mkdir(parents=True, exist_ok=True)
 
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(serialize_uduc(uduc), ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    payload = json.dumps(
+        serialize_uduc(uduc),
+        ensure_ascii=False,
+        indent=2,
+    ).encode("utf-8")
+
+    fd, temporary_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=path.parent,
+    )
+    tmp = Path(temporary_name)
+
+    try:
+        with os.fdopen(fd, "wb") as output:
+            output.write(payload)
+            output.flush()
+            os.fsync(output.fileno())
+
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
     return path
 

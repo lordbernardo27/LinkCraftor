@@ -251,40 +251,31 @@ def _default_manifest_refresher_v1(
 def _default_status_updater_v1(
     **values: Any,
 ) -> Any:
-    from backend.server.jobs.universal_knowledge_orchestrator import (
-        update_job_status,
+    """Retired UKPI callback; canonical lifecycle integration required."""
+    raise RuntimeError(
+        "UDARE_CANONICAL_LIFECYCLE_INTEGRATION_REQUIRED"
     )
 
-    return _call_by_signature_v1(
-        update_job_status,
-        values,
-    )
 
 
 def _default_progress_updater_v1(
     **values: Any,
 ) -> Any:
-    from backend.server.jobs.universal_knowledge_orchestrator import (
-        update_job_progress,
+    """Retired UKPI callback; canonical lifecycle integration required."""
+    raise RuntimeError(
+        "UDARE_CANONICAL_LIFECYCLE_INTEGRATION_REQUIRED"
     )
 
-    return _call_by_signature_v1(
-        update_job_progress,
-        values,
-    )
 
 
 def _default_failure_recorder_v1(
     **values: Any,
 ) -> Any:
-    from backend.server.jobs.universal_knowledge_orchestrator import (
-        record_job_failure,
+    """Retired UKPI callback; canonical lifecycle integration required."""
+    raise RuntimeError(
+        "UDARE_CANONICAL_LIFECYCLE_INTEGRATION_REQUIRED"
     )
 
-    return _call_by_signature_v1(
-        record_job_failure,
-        values,
-    )
 
 
 def _default_concurrency_checker_v1(

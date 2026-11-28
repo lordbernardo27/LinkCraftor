@@ -1,11 +1,10 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import hashlib
 import json
 from pathlib import Path
 from typing import Any, Dict, List, Set
 
-from backend.server.jobs.universal_knowledge_orchestrator import create_universal_knowledge_job
 
 
 DATA_ROOT = Path("backend/server/data")
@@ -121,30 +120,10 @@ def create_raw_html_acquisition_batch_jobs_v1(
         f"{workspace_id}:{len(pages)}:{len(existing_ids)}:{len(remaining)}".encode("utf-8")
     ).hexdigest()[:16]
 
-    for index, batch in enumerate(batches, start=1):
-        job = create_universal_knowledge_job(
-            workspace_id=workspace_id,
-            job_type="raw_html_acquisition",
-            payload={
-                "workspace_id": workspace_id,
-                "mode": "assigned_urls",
-                "assigned_urls": [page["url"] for page in batch],
-                "assigned_count": len(batch),
-                "batch_index": index,
-                "batch_count": len(batches),
-                "batch_size": int(batch_size),
-                "checkpoint_every": int(checkpoint_every),
-                "sleep_seconds": float(sleep_seconds),
-                "auto_continue": False,
-                "trigger": "raw_html_fanout_orchestrator",
-            },
-            batch_id=batch_group_id,
+    if batches:
+        raise RuntimeError(
+            "RAW_HTML_ACQUISITION_PENDING_RUNTIME_INTEGRATION"
         )
-        created_jobs.append({
-            "job_id": job.get("job_id"),
-            "batch_index": index,
-            "assigned_count": len(batch),
-        })
 
     return {
         "ok": True,

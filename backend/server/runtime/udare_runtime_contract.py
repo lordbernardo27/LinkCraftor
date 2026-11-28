@@ -750,94 +750,129 @@ def create_udare_reconstruction_job_v1(
     product_id: str = DEFAULT_PRODUCT_ID,
     priority: str = DEFAULT_PRIORITY,
 ) -> Dict[str, Any]:
-    validate_udare_runtime_payload_v1(
-        payload
+    """Submit UDARE through canonical Universal Job Submission.
+
+    Queued persistence is not authorization to execute. Existing
+    worker and dispatcher UDARE execution HOLDs remain mandatory.
+    """
+    validate_udare_runtime_payload_v1(payload)
+
+    from backend.server.runtime import (
+        universal_job_submission as submission,
     )
 
-    from backend.server.jobs import (
-        universal_knowledge_orchestrator
-        as orchestrator
-    )
+    priority_name = str(priority or "normal").strip().lower()
+    aliases = {
+        "normal": "NORMAL",
+        "medium": "NORMAL",
+        "high": "HIGH",
+        "low": "LOW",
+    }
 
-    creator = getattr(
-        orchestrator,
-        "create_universal_knowledge_job",
-        None,
-    )
+    canonical_name = aliases.get(priority_name)
 
-    if not callable(
-        creator
-    ):
+    if canonical_name is None:
         raise UdareRuntimeContractError(
-            "create_universal_knowledge_job "
-            "was not found."
+            "Unsupported canonical UDARE priority: "
+            + repr(priority)
         )
 
-    values = _creator_values_v1(
-        payload=
-            payload,
-
-        user_id=
-            str(
-                user_id
-                or "system"
-            ),
-
-        product_id=
-            str(
-                product_id
-                or DEFAULT_PRODUCT_ID
-            ),
-
-        priority=
-            str(
-                priority
-                or DEFAULT_PRIORITY
-            ),
+    canonical_priority = getattr(
+        submission.UniversalJobPriority,
+        canonical_name,
     )
 
-    raw_result = _invoke_by_signature_v1(
-        creator,
-        values,
+    workspace_id = str(payload["workspace_id"]).strip()
+    source_record_id = str(payload["source_record_id"]).strip()
+
+    metadata = {
+        "runtime_contract_version": UDARE_RUNTIME_CONTRACT_VERSION,
+        "runtime_registration_version": UDARE_RUNTIME_REGISTRATION_VERSION,
+        "pipeline": WEBSITE_RECONSTRUCTION_PIPELINE,
+        "stage": UDARE_RECONSTRUCTION_STAGE,
+        "execution_enabled": False,
+    }
+
+    # UDARE_CANONICAL_IDEMPOTENCY_V1
+    # Same source identity within a workspace admits only one job.
+    # Explicit reprocessing requires a separately approved revision policy.
+    import hashlib as _udare_hashlib
+    import json as _udare_json
+
+    identity = [
+        workspace_id,
+        UDARE_RECONSTRUCTION_STAGE,
+        str(payload["source_store_version"]).strip(),
+        source_record_id,
+        str(payload["html_id"]).strip(),
+    ]
+
+    identity_digest = _udare_hashlib.sha256(
+        _udare_json.dumps(
+            identity,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+
+    idempotency_key = "udare:v1:" + identity_digest
+
+    creator = submission.submit_universal_job
+
+    raw_result = creator(
+        workspace_id=workspace_id,
+        job_type=UDARE_RECONSTRUCTION_STAGE,
+        payload=dict(payload),
+        metadata=metadata,
+        user_id=str(user_id or "system"),
+        product_id=str(product_id or DEFAULT_PRODUCT_ID),
+        pipeline=WEBSITE_RECONSTRUCTION_PIPELINE,
+        stage=UDARE_RECONSTRUCTION_STAGE,
+        payload_reference=source_record_id,
+        idempotency_key=idempotency_key,
+        priority=canonical_priority,
+        maximum_attempts=DEFAULT_MAX_ATTEMPTS,
+        enqueue=True,
     )
+
+    if not isinstance(raw_result, Mapping):
+        raise UdareRuntimeContractError(
+            "Canonical UDARE submission returned an invalid result."
+        )
+
+    orchestration = raw_result.get("orchestration")
+    submission_state = raw_result.get("submission")
+
+    if (
+        not isinstance(orchestration, Mapping)
+        or not isinstance(submission_state, Mapping)
+        or submission_state.get("persisted") is not True
+        or submission_state.get("queued") is not True
+        or submission_state.get("canonical_identity_preserved") is not True
+        or orchestration.get("status") != "queued"
+        or str(raw_result.get("job_id") or "").strip() == ""
+        or orchestration.get("job_id") != raw_result.get("job_id")
+        or orchestration.get("workspace_id") != workspace_id
+        or orchestration.get("job_type") != UDARE_RECONSTRUCTION_STAGE
+    ):
+        raise UdareRuntimeContractError(
+            "Canonical UDARE submission evidence is incomplete."
+        )
 
     return {
-        "ok":
-            True,
-
-        "pipeline":
-            WEBSITE_RECONSTRUCTION_PIPELINE,
-
-        "stage":
-            UDARE_RECONSTRUCTION_STAGE,
-
-        "payload":
-            dict(
-                payload
-            ),
-
-        "creator":
-            (
-                "backend.server.jobs."
-                "universal_knowledge_orchestrator."
-                "create_universal_knowledge_job"
-            ),
-
-        "creator_signature":
-            str(
-                inspect.signature(
-                    creator
-                )
-            ),
-
-        "execution_requested":
-            False,
-
-        "raw_result":
-            _normalize_result_v1(
-                raw_result
-            ),
+        "ok": True,
+        "pipeline": WEBSITE_RECONSTRUCTION_PIPELINE,
+        "stage": UDARE_RECONSTRUCTION_STAGE,
+        "payload": dict(payload),
+        "creator": (
+            "backend.server.runtime."
+            "universal_job_submission.submit_universal_job"
+        ),
+        "creator_signature": str(inspect.signature(creator)),
+        "execution_requested": False,
+        "raw_result": _normalize_result_v1(raw_result),
     }
+
 
 
 def read_udare_job_status_v1(
@@ -845,58 +880,41 @@ def read_udare_job_status_v1(
     job_id: str,
     workspace_id: str,
 ) -> Dict[str, Any]:
-    from backend.server.jobs import (
-        universal_knowledge_orchestrator
-        as orchestrator
-    )
+    """Read one workspace-authorized canonical UDARE job."""
+    from dataclasses import asdict
+    from backend.server.orchestration.job_store import get_job
 
-    reader = getattr(
-        orchestrator,
-        "read_job_status",
-        None,
-    )
+    requested_job = str(job_id).strip()
+    requested_workspace = str(workspace_id).strip()
 
-    if not callable(
-        reader
-    ):
+    if not requested_job or not requested_workspace:
         raise UdareRuntimeContractError(
-            "read_job_status was not found."
+            "UDARE_JOB_STATUS_IDENTITY_REQUIRED"
         )
 
-    values = {
-        "job_id":
-            job_id,
+    job = get_job(requested_job)
 
-        "id":
-            job_id,
+    if job is None:
+        raise UdareRuntimeContractError(
+            "UDARE_CANONICAL_JOB_NOT_FOUND"
+        )
 
-        "workspace_id":
-            workspace_id,
+    record = asdict(job)
 
-        "tenant_id":
-            workspace_id,
-    }
-
-    raw_result = _invoke_by_signature_v1(
-        reader,
-        values,
-    )
+    if (
+        not isinstance(record, dict)
+        or record.get("job_id") != requested_job
+        or record.get("workspace_id") != requested_workspace
+        or record.get("job_type") != "udare_reconstruction"
+    ):
+        raise UdareRuntimeContractError(
+            "UDARE_CANONICAL_JOB_IDENTITY_DENIED"
+        )
 
     return {
-        "ok":
-            True,
-
-        "reader_signature":
-            str(
-                inspect.signature(
-                    reader
-                )
-            ),
-
-        "raw_result":
-            _normalize_result_v1(
-                raw_result
-            ),
+        "ok": True,
+        "reader_signature": "canonical_orchestration_job_store.get_job",
+        "raw_result": record,
     }
 
 
@@ -906,83 +924,10 @@ def cancel_udare_job_v1(
     workspace_id: str,
     reason: str,
 ) -> Dict[str, Any]:
-    from backend.server.jobs import (
-        universal_knowledge_orchestrator
-        as orchestrator
+    """Retired UKPI cancellation; canonical authorization required."""
+    raise UdareRuntimeContractError(
+        "UDARE_CANONICAL_CANCELLATION_AUTHORIZATION_REQUIRED"
     )
-
-    updater = getattr(
-        orchestrator,
-        "update_job_status",
-        None,
-    )
-
-    if not callable(
-        updater
-    ):
-        raise UdareRuntimeContractError(
-            "update_job_status was not found."
-        )
-
-    values = {
-        "job_id":
-            job_id,
-
-        "id":
-            job_id,
-
-        "workspace_id":
-            workspace_id,
-
-        "tenant_id":
-            workspace_id,
-
-        "status":
-            "cancelled",
-
-        "new_status":
-            "cancelled",
-
-        "state":
-            "cancelled",
-
-        "error":
-            reason,
-
-        "error_info":
-            reason,
-
-        "message":
-            reason,
-
-        "progress":
-            0,
-
-        "lease_owner":
-            None,
-    }
-
-    raw_result = _invoke_by_signature_v1(
-        updater,
-        values,
-    )
-
-    return {
-        "ok":
-            True,
-
-        "updater_signature":
-            str(
-                inspect.signature(
-                    updater
-                )
-            ),
-
-        "raw_result":
-            _normalize_result_v1(
-                raw_result
-            ),
-    }
 
 
 def explain_udare_runtime_contract_v1(

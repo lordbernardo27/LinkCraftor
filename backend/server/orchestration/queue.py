@@ -28,7 +28,11 @@ from backend.server.runtime.universal_worker.recovery_gateway import (
     recover_interrupted_runtime_jobs,
 )
 
-from .job_store import get_job, load_jobs, update_job_status
+from .job_store import (
+    get_job, load_jobs, update_job_status,
+    _claim_udare_running_from_queue,
+    _udare_queue_claim_scope,
+)
 from .models import JOB_STATUS_QUEUED, JOB_STATUS_RUNNING, OrchestrationJob
 
 # ---------------------------------------------------------------------------
@@ -902,11 +906,18 @@ def dequeue_job(
                 )
 
             try:
-                claimed = update_job_status(
-                    candidate.job_id,
-                    JOB_STATUS_RUNNING,
-                    metadata=metadata,
-                )
+                if candidate.job_type == "udare_reconstruction":
+                    with _udare_queue_claim_scope(candidate.job_id):
+                        claimed = _claim_udare_running_from_queue(
+                            candidate.job_id,
+                            metadata=metadata,
+                        )
+                else:
+                    claimed = update_job_status(
+                        candidate.job_id,
+                        JOB_STATUS_RUNNING,
+                        metadata=metadata,
+                    )
             except Exception:
                 # Job vanished or store hiccuped between read and write —
                 # skip it and try the next candidate rather than failing

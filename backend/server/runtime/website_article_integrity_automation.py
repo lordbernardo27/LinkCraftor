@@ -409,56 +409,46 @@ def _release_lock(
 def _all_runtime_jobs(
     workspace_id: str,
 ) -> list[dict[str, Any]]:
-    from backend.server.jobs.universal_knowledge_orchestrator import (
-        job_ledger_path,
-        read_queue,
-    )
+    """Read canonical persisted jobs for one workspace only."""
+    from dataclasses import asdict
+    from backend.server.orchestration.job_store import load_jobs
 
-    queued = read_queue(
-        workspace_id,
-        limit=100000,
-    )
+    workspace = str(workspace_id).strip()
+    if not workspace:
+        raise ValueError("Workspace ID is required")
 
-    ledger = read_jsonl(
-        job_ledger_path(
-            workspace_id
-        )
-    )
+    persisted = load_jobs()
+    if not isinstance(persisted, dict):
+        raise RuntimeError("Canonical job store returned invalid data")
 
-    combined: list[
-        dict[str, Any]
-    ] = []
+    result: list[dict[str, Any]] = []
 
-    seen_job_ids: set[str] = set()
+    for stored_id, job in persisted.items():
+        record = asdict(job)
+        if not isinstance(record, dict):
+            raise RuntimeError("Invalid canonical job record")
 
-    for record in [
-        *queued,
-        *ledger,
-    ]:
-        if not isinstance(
-            record,
-            dict,
-        ):
-            continue
+        job_id = str(record.get("job_id") or "").strip()
+        if not job_id or job_id != str(stored_id):
+            raise RuntimeError("Canonical job identity mismatch")
 
-        job_id = str(
-            record.get("job_id")
-            or ""
+        record_workspace = str(
+            record.get("workspace_id") or ""
         ).strip()
 
-        if job_id and job_id in seen_job_ids:
+        if not record_workspace:
+            raise RuntimeError("Canonical job missing workspace identity")
+
+        if record_workspace != workspace:
             continue
 
-        if job_id:
-            seen_job_ids.add(
-                job_id
-            )
+        if not isinstance(record.get("payload"), dict):
+            raise RuntimeError("Canonical job payload is invalid")
 
-        combined.append(
-            record
-        )
+        result.append(record)
 
-    return combined
+    return result
+
 
 
 def _find_existing_pipeline_job(
@@ -529,70 +519,9 @@ def _create_pipeline_job_once(
             ),
         }
 
-    from backend.server.jobs.universal_knowledge_orchestrator import (
-        create_universal_knowledge_job,
+    raise RuntimeError(
+        "WEBSITE_ARTICLE_INTEGRITY_PENDING_RUNTIME_INTEGRATION"
     )
-
-    job_payload = dict(
-        payload
-    )
-
-    job_payload[
-        "integrity_run_id"
-    ] = integrity_run_id
-
-    job_payload[
-        "pipeline"
-    ] = PIPELINE
-
-    job_payload[
-        "stage"
-    ] = stage
-
-    job_payload[
-        "auto_continue"
-    ] = True
-
-    job = create_universal_knowledge_job(
-        workspace_id=workspace_id,
-        job_type=job_type,
-        payload=job_payload,
-        user_id=user_id,
-        product_id=product_id,
-        pipeline=PIPELINE,
-        stage=stage,
-        payload_ref=str(
-            job_payload.get(
-                "payload_ref"
-            )
-            or job_payload.get(
-                "udare_manifest_path"
-            )
-            or integrity_run_id
-        ),
-        priority=priority,
-        parent_job_id=parent_job_id,
-        batch_id=(
-            batch_id
-            or integrity_run_id
-        ),
-        enqueue=True,
-    )
-
-    return {
-        "ok": True,
-        "created": True,
-        "already_exists": False,
-        "job_id": job.get(
-            "job_id"
-        ),
-        "job_type": job_type,
-        "stage": stage,
-        "status": job.get(
-            "status"
-        ),
-        "job": job,
-    }
 
 
 def _derive_expected_upstream_count(

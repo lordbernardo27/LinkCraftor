@@ -206,3 +206,33 @@ from .security_third_party_inventory import (
     SecurityThirdPartyInventory,
     get_security_third_party_inventory,
 )
+
+from .security_open_source_inventory import (
+    SecurityOpenSourceInventory,
+    get_security_open_source_inventory,
+)
+
+from .security_internet_exposed_assets import (
+    SecurityInternetExposedAssetDiscovery,
+    get_security_internet_exposed_asset_discovery,
+)
+
+from .security_shadow_infrastructure import (
+    SecurityShadowInfrastructureDetection,
+    get_security_shadow_infrastructure_detection,
+)
+
+from .security_shadow_api_detection import (
+    SecurityShadowApiDetection,
+    get_security_shadow_api_detection,
+)
+
+from .security_asset_ownership import (
+    SecurityAssetOwnershipRegistry,
+    get_security_asset_ownership_registry,
+)
+
+from .security_asset_criticality import (
+    SecurityAssetCriticalityRegistry,
+    get_security_asset_criticality_registry,
+)

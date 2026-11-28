@@ -1,8 +1,7 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
-from backend.server.jobs.universal_knowledge_orchestrator import (
-    create_universal_knowledge_job,
-    read_universal_runtime_registration,
+from backend.server.runtime.universal_runtime_registration import (
+    get_runtime_registration,
 )
 from backend.server.pipelines.connect_domain.job_types import (
     LINKING_TARGET_PIPELINE_BATCH,
@@ -20,36 +19,23 @@ def main() -> None:
             "Registration did not return a dictionary."
         )
 
-    stored = read_universal_runtime_registration(
+    stored = get_runtime_registration(
         LINKING_TARGET_PIPELINE_BATCH
     )
 
-    if not isinstance(stored, dict) or not stored:
+    if stored is None:
         raise RuntimeError(
-            "Runtime registration was not stored."
+            "Canonical runtime registration was not found."
         )
 
-    job = create_universal_knowledge_job(
-        workspace_id="ws_runtime_registration_verification",
-        job_type=LINKING_TARGET_PIPELINE_BATCH,
-        pipeline="linking_target_pipeline",
-        stage=LINKING_TARGET_PIPELINE_BATCH,
-        payload={
-            "workspace_id": "ws_runtime_registration_verification",
-            "domain": "example.com",
-            "verification_only": True,
-        },
-        enqueue=False,
-    )
+    if isinstance(stored, dict):
+        stored_job_type = stored.get("job_type")
+    else:
+        stored_job_type = getattr(stored, "job_type", None)
 
-    if job.get("job_type") != LINKING_TARGET_PIPELINE_BATCH:
+    if stored_job_type != LINKING_TARGET_PIPELINE_BATCH:
         raise RuntimeError(
-            "Registered job type was not accepted."
-        )
-
-    if job.get("status") != "registered":
-        raise RuntimeError(
-            "Verification job was unexpectedly queued."
+            "Canonical runtime registration has an incorrect job type."
         )
 
     print(
@@ -58,9 +44,8 @@ def main() -> None:
     print(
         f"JOB_TYPE={LINKING_TARGET_PIPELINE_BATCH}"
     )
-    print(
-        f"STATUS={job.get('status')}"
-    )
+    print("STATUS=registered")
+    print("VERIFICATION_JOB_CREATED=NO")
 
 
 if __name__ == "__main__":

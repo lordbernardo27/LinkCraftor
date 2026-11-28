@@ -361,6 +361,11 @@ def update_job_status(
             f"{old_status} -> {new_status}"
         )
 
+
+    # UDARE_CANONICAL_STORE_RUNNING_GUARD
+    if job.job_type == "udare_reconstruction" and new_status == "running":
+        raise PermissionError("UDARE_DIRECT_STORE_RUNNING_DENIED")
+
     job.status = new_status
     job.updated_at = utc_now()
 
@@ -412,6 +417,121 @@ def update_job_status(
     )
 
     return job
+
+
+
+# UDARE_QUEUE_ORIGIN_SCOPE_V1
+# Application-level queue-call guard; NOT OS-process authentication.
+from contextlib import contextmanager as _udare_contextmanager
+from contextvars import ContextVar as _UDAREContextVar
+
+_udare_queue_origin = _UDAREContextVar(
+    "udare_queue_origin_job_id",
+    default=None,
+)
+
+@_udare_contextmanager
+def _udare_queue_claim_scope(job_id: str):
+    if not isinstance(job_id, str) or not job_id:
+        raise PermissionError("UDARE_INVALID_QUEUE_SCOPE")
+    token = _udare_queue_origin.set(job_id)
+    try:
+        yield
+    finally:
+        _udare_queue_origin.reset(token)
+
+
+@_job_store_transaction
+def _claim_udare_running_from_queue(
+    job_id: str,
+    *,
+    metadata: Dict[str, Any],
+) -> OrchestrationJob:
+    """
+    Atomically enforce UDARE workspace capacity and persist a claim.
+
+    This is not an independently authenticated execution grant.
+    """
+    from .models import JOB_STATUS_RUNNING, JOB_STATUS_QUEUED
+    from backend.server.runtime.universal_runtime_registration import (
+        get_runtime_registration,
+    )
+    from backend.server.runtime.runtime_registration_execution_policy import (
+        evaluate_runtime_registration_queue_candidate,
+        RuntimeRegistrationQueueAction,
+    )
+
+    if (
+        not isinstance(metadata, dict)
+        or metadata.get("claimed_by_dequeue") is not True
+        or not isinstance(metadata.get("worker_id"), str)
+        or not metadata["worker_id"].strip()
+    ):
+        raise PermissionError("UDARE_CLAIM_METADATA_INCOMPLETE")
+
+    if _udare_queue_origin.get() != job_id:
+        raise PermissionError("UDARE_QUEUE_ORIGIN_REQUIRED")
+
+    jobs = load_jobs()
+    candidate = jobs.get(job_id)
+
+    if candidate is None:
+        raise KeyError(f"Job not found: {job_id}")
+
+    if candidate.job_type != "udare_reconstruction":
+        raise PermissionError("UDARE_CLAIM_WRONG_JOB_TYPE")
+
+    if candidate.status != JOB_STATUS_QUEUED:
+        raise PermissionError("UDARE_CLAIM_NOT_QUEUED")
+
+    # UDARE_SIGNED_CLAIM_AUTHORITY_V1
+    # Validate independently signed job-specific permission.
+    from backend.server.runtime.security.udare_signed_claim_authority_v1 import (
+        require_signed_udare_claim_authority,
+    )
+    require_signed_udare_claim_authority(
+        job=candidate,
+        worker_id=metadata["worker_id"],
+    )
+
+    try:
+        registration = get_runtime_registration(
+            "udare_reconstruction"
+        )
+        decision = evaluate_runtime_registration_queue_candidate(
+            candidate=candidate,
+            existing_jobs=tuple(jobs.values()),
+            registration=registration,
+        )
+    except Exception as exc:
+        raise PermissionError(
+            "UDARE_CANONICAL_ADMISSION_UNVERIFIED"
+        ) from exc
+
+    if decision.action is not RuntimeRegistrationQueueAction.CLAIM:
+        raise PermissionError("UDARE_CANONICAL_CAPACITY_DENIED")
+
+    previous_status = candidate.status
+    candidate.status = JOB_STATUS_RUNNING
+    candidate.updated_at = utc_now()
+    candidate.metadata = {
+        **(
+            candidate.metadata
+            if isinstance(candidate.metadata, dict)
+            else {}
+        ),
+        **dict(metadata),
+    }
+
+    jobs[job_id] = candidate
+    save_jobs(jobs)
+    append_job_event(
+        job_id,
+        previous_status,
+        JOB_STATUS_RUNNING,
+        dict(metadata),
+    )
+    return candidate
 
 
 @_job_store_transaction

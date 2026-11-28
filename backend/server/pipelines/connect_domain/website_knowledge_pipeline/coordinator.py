@@ -34,12 +34,6 @@ from typing import Any, Dict
 from fastapi import HTTPException
 
 
-from backend.server.pipelines.connect_domain.job_types import (
-    WEBSITE_CONNECTION_BATCH,
-)
-from backend.server.jobs.universal_knowledge_orchestrator import (
-    create_universal_knowledge_job,
-)
 
 
 def _now_iso() -> str:
@@ -146,8 +140,8 @@ def run_website_knowledge_pipeline(
         "workspace_id": resolved_workspace_id,
         "domain": clean_domain,
         "source_type": "website",
-        "status": "queued",
-        "connection_status": "processing",
+        "status": "pending_runtime_integration",
+        "connection_status": "pending_runtime_integration",
         "connected_at": connected_at,
         "updated_at": connected_at,
         "pipeline": "website_knowledge_pipeline",
@@ -163,28 +157,16 @@ def run_website_knowledge_pipeline(
         live_domain_payload,
     )
 
-    job = create_universal_knowledge_job(
-        workspace_id=resolved_workspace_id,
-        job_type=WEBSITE_CONNECTION_BATCH,
-        payload={
-            "workspace_id": resolved_workspace_id,
-            "domain": clean_domain,
-            "urls": [],
-            "source_type": "website",
-            "pipeline": "website_knowledge_pipeline",
-            "trigger": "live_connect_domain_route",
-        },
-    )
 
     return {
-        "ok": True,
+        "ok": False,
         "workspace_id": resolved_workspace_id,
         "domain": clean_domain,
         "connected": True,
-        "connection_status": "processing",
-        "execution_status": "QUEUED_AWAITING_WORKER",
+        "connection_status": "pending_runtime_integration",
+        "execution_status": "PENDING_RUNTIME_INTEGRATION",
         "pipeline": "website_knowledge_pipeline",
         "live_domain_record": str(live_domain_path),
-        "job": job,
+        "job": None,
     }
 
