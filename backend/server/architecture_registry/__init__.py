@@ -1,4 +1,4 @@
-﻿"""
+"""
 LinkCraftor Central Architecture Registry and governance services.
 """
 
@@ -235,4 +235,23 @@ from .security_asset_ownership import (
 from .security_asset_criticality import (
     SecurityAssetCriticalityRegistry,
     get_security_asset_criticality_registry,
+)
+
+from .security_attack_surface_monitoring import (
+    SecurityAttackSurfaceMonitoring,
+    get_security_attack_surface_monitoring,
+)
+
+
+from .security_unauthorized_asset_removal import (
+    SecurityUnauthorizedAssetRemovalRegistry,
+    get_security_unauthorized_asset_removal_registry,
+)
+
+from .security_unauthorized_asset_governance import (
+    SecurityUnauthorizedAssetGovernance,
+)
+
+from .security_unauthorized_asset_evidence import (
+    SecurityUnauthorizedAssetEvidence,
 )

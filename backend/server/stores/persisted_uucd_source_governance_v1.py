@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from functools import wraps
 from typing import Any, Mapping
 
 from backend.server.stores.source_lifecycle_control import (
@@ -9,6 +10,7 @@ from backend.server.stores.source_lifecycle_control import (
     authorize_semantic_processing,
     authorize_source,
     load_lifecycle_control,
+    lifecycle_transaction_lock,
     register_or_update_source,
     save_lifecycle_control,
     update_source_version,
@@ -83,6 +85,45 @@ def _matching_version(
     return None
 
 
+
+def _individual_governance_transaction(function):
+    """Lock the complete persisted-UUCD governance operation."""
+    @wraps(function)
+    def protected(persisted_uucd_record, **kwargs):
+        if not isinstance(persisted_uucd_record, Mapping):
+            return function(persisted_uucd_record, **kwargs)
+
+        workspace_id = str(
+            persisted_uucd_record.get("workspace_id") or ""
+        ).strip()
+
+        if not workspace_id:
+            return function(persisted_uucd_record, **kwargs)
+
+        with lifecycle_transaction_lock(workspace_id):
+            return function(persisted_uucd_record, **kwargs)
+
+    return protected
+
+
+def _bulk_governance_transaction(function):
+    """Lock the full bulk registry read-modify-save operation."""
+    @wraps(function)
+    def protected(persisted_uucd_records, **kwargs):
+        workspace_id = str(
+            kwargs.get("workspace_id") or ""
+        ).strip()
+
+        if not workspace_id:
+            return function(persisted_uucd_records, **kwargs)
+
+        with lifecycle_transaction_lock(workspace_id):
+            return function(persisted_uucd_records, **kwargs)
+
+    return protected
+
+
+@_individual_governance_transaction
 def govern_persisted_uucd_source_v1(
     persisted_uucd_record: Mapping[str, Any],
     *,
@@ -449,6 +490,7 @@ def govern_persisted_uucd_source_v1(
     }
 
 
+@_bulk_governance_transaction
 def backfill_persisted_uucd_sources_v1(
     persisted_uucd_records: list[Mapping[str, Any]],
     *,

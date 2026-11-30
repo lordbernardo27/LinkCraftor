@@ -4,6 +4,9 @@ import json
 import hashlib
 import os
 import tempfile
+import threading
+from contextlib import contextmanager
+from functools import wraps
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List
@@ -28,9 +31,25 @@ def _read_json(path: Path, default: Any) -> Any:
     if not path.exists():
         return default
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return default
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise ValueError(
+            f"Existing persisted JSON is unreadable or invalid: {path}"
+        ) from exc
+
+    if isinstance(default, dict):
+        if not isinstance(data, dict):
+            raise ValueError(
+                f"Existing persisted JSON must be an object: {path}"
+            )
+        for field in ("sources", "events", "purges"):
+            if field in default:
+                if not isinstance(data.get(field), type(default[field])):
+                    raise ValueError(
+                        f"Invalid persisted JSON field {field}: {path}"
+                    )
+
+    return data
 
 
 def _write_json(path: Path, data: Any) -> Path:
@@ -54,11 +73,117 @@ def _write_json(path: Path, data: Any) -> Path:
             output.flush()
             os.fsync(output.fileno())
 
-        tmp.replace(path)
+        # Windows may temporarily deny replacement while another
+        # process holds a file handle. Retry only WinError 32.
+        for attempt in range(5):
+            try:
+                tmp.replace(path)
+                break
+            except PermissionError as exc:
+                if (
+                    os.name != "nt"
+                    or getattr(exc, "winerror", None) != 32
+                    or attempt == 4
+                ):
+                    raise
+                import time
+                time.sleep(0.05 * (attempt + 1))
     finally:
         tmp.unlink(missing_ok=True)
 
     return path
+
+
+
+_LIFECYCLE_LOCKS_GUARD = threading.Lock()
+_LIFECYCLE_LOCKS = {}
+_LIFECYCLE_LOCK_STATE = threading.local()
+
+
+@contextmanager
+def lifecycle_transaction_lock(workspace_id: str):
+    """Serialize lifecycle transactions for one workspace.
+
+    Uses a reentrant thread lock plus a local-filesystem process lock.
+    The lock file is persistent and must not be unlinked after use.
+    """
+    registry_path = lifecycle_control_path(workspace_id)
+    lock_path = registry_path.with_name(registry_path.name + ".lock")
+    key = str(lock_path.resolve())
+
+    with _LIFECYCLE_LOCKS_GUARD:
+        thread_lock = _LIFECYCLE_LOCKS.get(key)
+        if thread_lock is None:
+            thread_lock = threading.RLock()
+            _LIFECYCLE_LOCKS[key] = thread_lock
+
+    with thread_lock:
+        active = getattr(_LIFECYCLE_LOCK_STATE, "active", None)
+        if active is None:
+            active = set()
+            _LIFECYCLE_LOCK_STATE.active = active
+
+        if key in active:
+            yield
+            return
+
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+
+        with open(lock_path, "a+b") as handle:
+            if os.name == "nt":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(
+                    handle.fileno(),
+                    msvcrt.LK_LOCK,
+                    1,
+                )
+
+                if lock_path.stat().st_size == 0:
+                    handle.seek(0)
+                    handle.write(b"\0")
+                    handle.flush()
+            else:
+                import fcntl
+                fcntl.flock(
+                    handle.fileno(),
+                    fcntl.LOCK_EX,
+                )
+
+            active.add(key)
+            try:
+                yield
+            finally:
+                active.remove(key)
+
+                if os.name == "nt":
+                    handle.seek(0)
+                    msvcrt.locking(
+                        handle.fileno(),
+                        msvcrt.LK_UNLCK,
+                        1,
+                    )
+                else:
+                    fcntl.flock(
+                        handle.fileno(),
+                        fcntl.LOCK_UN,
+                    )
+
+
+def _lifecycle_mutation(function):
+    """Lock a complete keyword-scoped lifecycle mutation."""
+    @wraps(function)
+    def protected(*args, **kwargs):
+        if "workspace_id" not in kwargs:
+            raise TypeError(
+                "Lifecycle mutation requires keyword workspace_id."
+            )
+
+        with lifecycle_transaction_lock(kwargs["workspace_id"]):
+            return function(*args, **kwargs)
+
+    return protected
 
 
 def _event_id(*parts: str) -> str:
@@ -121,6 +246,7 @@ def _record_event(
     return event
 
 
+@_lifecycle_mutation
 def register_or_update_source(
     *,
     workspace_id: str,
@@ -134,6 +260,16 @@ def register_or_update_source(
     key = _source_key(source_type, source_id)
 
     existing = registry.setdefault("sources", {}).get(key, {})
+    if isinstance(existing, dict) and existing:
+        if (
+            existing.get("status") in ("disconnected", "deleted")
+            or existing.get("physical_delete_pending_explicit_purge")
+            is True
+        ):
+            raise ValueError(
+                "Registration cannot reactivate a disconnected "
+                "or deleted source. Explicit restoration is required."
+            )
 
     record = {
         **existing,
@@ -167,6 +303,7 @@ def register_or_update_source(
     return {"ok": True, "source": record, "event": event}
 
 
+@_lifecycle_mutation
 def disconnect_source(
     *,
     workspace_id: str,
@@ -190,6 +327,11 @@ def disconnect_source(
     source["status"] = "disconnected"
     source["sync_allowed"] = False
     source["preserve_history"] = True
+    source["active_semantic_processing"] = False
+    source["semantic_processing_authorized"] = False
+    source["semantic_authorization_status"] = "REVOKED"
+    source["authorization_status"] = "REVOKED"
+    source["workspace_authorized"] = False
     source["updated_at"] = _now_iso()
 
     event = _record_event(
@@ -211,6 +353,7 @@ def disconnect_source(
     return {"ok": True, "source": source, "event": event}
 
 
+@_lifecycle_mutation
 def editor_delete_source(
     *,
     workspace_id: str,
@@ -236,7 +379,12 @@ def editor_delete_source(
         source["document_ids"] = sorted(set((source.get("document_ids") or []) + document_ids))
 
     source["status"] = "deleted"
+    source["sync_allowed"] = False
     source["active_semantic_processing"] = False
+    source["semantic_processing_authorized"] = False
+    source["semantic_authorization_status"] = "REVOKED"
+    source["authorization_status"] = "REVOKED"
+    source["workspace_authorized"] = False
     source["physical_delete_pending_explicit_purge"] = True
     source["updated_at"] = _now_iso()
 
@@ -258,6 +406,7 @@ def editor_delete_source(
     return {"ok": True, "source": source, "event": event}
 
 
+@_lifecycle_mutation
 def update_source_version(
     *,
     workspace_id: str,
@@ -271,6 +420,18 @@ def update_source_version(
 ) -> Dict[str, Any]:
     registry = load_lifecycle_control(workspace_id)
     key = _source_key(source_type, source_id)
+
+    existing = registry.get("sources", {}).get(key)
+    if isinstance(existing, dict):
+        if (
+            existing.get("status") in ("disconnected", "deleted")
+            or existing.get("physical_delete_pending_explicit_purge")
+            is True
+        ):
+            raise ValueError(
+                "Version update cannot reactivate a disconnected "
+                "or deleted source. Explicit restoration is required."
+            )
 
     source = registry.setdefault("sources", {}).setdefault(key, {
         "source_key": key,
@@ -317,6 +478,7 @@ def update_source_version(
     return {"ok": True, "source": source, "event": event, "version": version_record}
 
 
+@_lifecycle_mutation
 def explicit_purge_source(
     *,
     workspace_id: str,
@@ -334,8 +496,33 @@ def explicit_purge_source(
         "document_ids": [],
     })
 
+    ledger_path = purge_ledger_path(workspace_id)
+    ledger = _read_json(ledger_path, {
+        "schema_version": "source_purge_ledger_v1",
+        "workspace_id": _safe_ws(workspace_id),
+        "purges": [],
+    })
+
+    for prior in ledger.get("purges", []):
+        if not isinstance(prior, dict):
+            raise ValueError(
+                "Invalid purge ledger entry; refusing new purge."
+            )
+        if (
+            prior.get("source_type") == source_type
+            and prior.get("source_id") == source_id
+            and prior.get("transaction_status") != "ABORTED"
+        ):
+            raise ValueError(
+                "Existing legacy, pending, committed, or unrecognized "
+                "purge history blocks another request for this source. "
+                "Review source identity and lifecycle history first."
+            )
+
     purge_event = {
-        "purge_id": _event_id("purge", workspace_id, source_type, source_id, _now_iso()),
+        "purge_id": _event_id(
+            "purge", workspace_id, source_type, source_id, _now_iso()
+        ),
         "workspace_id": _safe_ws(workspace_id),
         "source_type": source_type,
         "source_id": source_id,
@@ -348,20 +535,21 @@ def explicit_purge_source(
         "removes_snapshots": True,
         "removes_authorization_records": True,
         "created_at": _now_iso(),
-        "note": "This ledger records the purge instruction. Physical deletion should be performed by the purge executor.",
+        "transaction_status": "PENDING",
+        "execution_authorized": False,
+        "note": (
+            "Purge intent only. Physical deletion is not authorized "
+            "by this lifecycle transaction."
+        ),
     }
 
-    ledger_path = purge_ledger_path(workspace_id)
-    ledger = _read_json(ledger_path, {
-        "schema_version": "source_purge_ledger_v1",
-        "workspace_id": _safe_ws(workspace_id),
-        "purges": [],
-    })
-
+    # Stage 1: Persist non-executable purge intent.
     ledger.setdefault("purges", []).append(purge_event)
     _write_json(ledger_path, ledger)
 
+    # Stage 2: Persist the lifecycle-side change.
     registry.get("sources", {}).pop(key, None)
+
     _record_event(
         registry,
         event_type="explicit_purge_requested",
@@ -369,19 +557,138 @@ def explicit_purge_source(
         source_id=source_id,
         document_ids=source.get("document_ids", []),
         reason=reason,
-        metadata=purge_event,
+        metadata={
+            **purge_event,
+            "transaction_status": "LIFECYCLE_COMMITTED",
+            "execution_authorized": False,
+        },
     )
 
     save_lifecycle_control(workspace_id, registry)
+
+    # Stage 3: Acknowledge the lifecycle commit in the ledger.
+    # COMMITTED does not authorize physical document deletion.
+    purge_event["transaction_status"] = "COMMITTED"
+    _write_json(ledger_path, ledger)
 
     return {
         "ok": True,
         "purge_event": purge_event,
         "purge_ledger_path": str(ledger_path),
-        "lifecycle_control_path": str(lifecycle_control_path(workspace_id)),
+        "lifecycle_control_path": str(
+            lifecycle_control_path(workspace_id)
+        ),
     }
 
 
+@_lifecycle_mutation
+def reconcile_pending_purge_source(
+    *,
+    workspace_id: str,
+    source_type: str,
+    source_id: str,
+) -> Dict[str, Any]:
+    """Reconcile one pending purge without authorizing deletion."""
+    registry = load_lifecycle_control(workspace_id)
+    ledger_path = purge_ledger_path(workspace_id)
+
+    ledger = _read_json(ledger_path, {
+        "schema_version": "source_purge_ledger_v1",
+        "workspace_id": _safe_ws(workspace_id),
+        "purges": [],
+    })
+
+    entries = ledger["purges"]
+
+    if any(not isinstance(entry, dict) for entry in entries):
+        raise ValueError(
+            "Invalid purge ledger entries; reconciliation refused."
+        )
+
+    pending = [
+        entry for entry in entries
+        if entry.get("source_type") == source_type
+        and entry.get("source_id") == source_id
+        and entry.get("transaction_status") == "PENDING"
+    ]
+
+    if len(pending) != 1:
+        raise ValueError(
+            "Exactly one pending purge is required for reconciliation."
+        )
+
+    entry = pending[0]
+    purge_id = str(entry.get("purge_id") or "").strip()
+
+    if not purge_id:
+        raise ValueError("Pending purge has no valid purge ID.")
+
+    if entry.get("workspace_id") != _safe_ws(workspace_id):
+        raise ValueError("Pending purge workspace does not match.")
+
+    if entry.get("execution_authorized") is not False:
+        raise ValueError(
+            "Pending purge has unsafe execution authorization."
+        )
+
+    key = _source_key(source_type, source_id)
+    source = registry.get("sources", {}).get(key)
+    source_present = isinstance(source, dict)
+
+    matching_events = [
+        event
+        for event in registry.get("events", [])
+        if isinstance(event, dict)
+        and event.get("event_type") == "explicit_purge_requested"
+        and event.get("source_type") == source_type
+        and event.get("source_id") == source_id
+        and isinstance(event.get("metadata"), dict)
+        and event["metadata"].get("purge_id") == purge_id
+    ]
+
+    if source_present and not matching_events:
+        # The lifecycle commit did not occur.
+        # Preserve the source and its version history.
+        final_status = "ABORTED"
+
+    elif not source_present and len(matching_events) == 1:
+        # The lifecycle commit occurred; acknowledge its ledger record.
+        metadata = matching_events[0]["metadata"]
+
+        if (
+            metadata.get("transaction_status")
+            != "LIFECYCLE_COMMITTED"
+            or metadata.get("execution_authorized") is not False
+        ):
+            raise ValueError(
+                "Lifecycle purge event has invalid commit evidence."
+            )
+
+        final_status = "COMMITTED"
+
+    else:
+        raise ValueError(
+            "Ambiguous lifecycle/ledger state; manual review required."
+        )
+
+    entry["transaction_status"] = final_status
+    entry["execution_authorized"] = False
+
+    _write_json(ledger_path, ledger)
+
+    return {
+        "ok": True,
+        "purge_id": purge_id,
+        "transaction_status": final_status,
+        "execution_authorized": False,
+        "purge_ledger_path": str(ledger_path),
+        "lifecycle_control_path": str(
+            lifecycle_control_path(workspace_id)
+        ),
+    }
+
+
+@_lifecycle_mutation
 def authorize_source(
     *,
     workspace_id: str,
@@ -432,6 +739,7 @@ def authorize_source(
     return {"ok": True, "source": source, "event": event}
 
 
+@_lifecycle_mutation
 def authorize_semantic_processing(
     *,
     workspace_id: str,

@@ -591,6 +591,8 @@ def _store_and_index(
     preview_html: str,
     preview_text: str,
 ) -> Dict[str, Any]:
+    from backend.server.pipelines.upload_document.uploaded_document_to_uduc_pipeline.upload_intake import _record_committed_upload_receipt
+
     safe_name = _safe_upload_filename(file.filename)
     ext = _guess_ext(safe_name)
     ws_dir = _ws_dir(workspace_id)
@@ -663,6 +665,13 @@ def _store_and_index(
                         "created source file could not be rolled back."
                     ) from rollback_exc
             raise
+
+    # Publish only after source and registry commit succeeded.
+    _record_committed_upload_receipt(
+        workspace_id,
+        doc_id,
+        stored_name,
+    )
 
     return meta
 

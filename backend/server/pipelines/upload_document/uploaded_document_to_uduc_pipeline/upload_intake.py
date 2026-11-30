@@ -21,6 +21,8 @@ This module does not own:
 
 from __future__ import annotations
 
+from contextvars import ContextVar
+
 import traceback
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,6 +33,38 @@ from fastapi import HTTPException, UploadFile
 # Canonical Uploaded Document per-file limit:
 # 250 MiB = 262,144,000 bytes.
 MAX_UPLOAD_BYTES = 250 * 1024 * 1024
+
+# Each upload invocation has its own context-local commit receipt.
+_UPLOAD_COMMIT_RECEIPT: ContextVar[dict | None] = ContextVar(
+    "upload_document_commit_receipt",
+    default=None,
+)
+
+
+def _record_committed_upload_receipt(
+    workspace_id: str,
+    document_id: str,
+    stored_name: str,
+) -> None:
+    receipt = _UPLOAD_COMMIT_RECEIPT.get()
+    if receipt is None:
+        return
+
+    if receipt.get("workspace_id") != str(workspace_id):
+        return
+
+    if receipt.get("identity") is not None:
+        return
+
+    identity = (
+        str(document_id or "").strip(),
+        str(stored_name or "").strip(),
+    )
+
+    if not all(identity):
+        return
+
+    receipt["identity"] = identity
 
 
 from backend.server.stores.upload_document_extractor import (
@@ -134,16 +168,43 @@ async def run_upload_intake(
         raw,
     )
 
-    metadata = dependencies.store_and_index(
-        normalized_workspace_id,
-        file,
-        raw,
-        preview_html=str(preview.get("html") or ""),
-        preview_text=str(preview.get("text") or ""),
-    )
+    receipt = {
+        "workspace_id": normalized_workspace_id,
+        "identity": None,
+    }
+    token = _UPLOAD_COMMIT_RECEIPT.set(receipt)
 
-    document_id = ""
-    stored_name = ""
+    try:
+        try:
+            metadata = dependencies.store_and_index(
+                normalized_workspace_id,
+                file,
+                raw,
+                preview_html=str(preview.get("html") or ""),
+                preview_text=str(preview.get("text") or ""),
+            )
+        except Exception:
+            # A storage exception may occur after the registry commit.
+            # Only a published, transaction-local identity permits rollback.
+            committed = receipt["identity"]
+            if committed is not None:
+                try:
+                    dependencies.rollback_committed_upload(
+                        normalized_workspace_id,
+                        committed[0],
+                        expected_stored_name=committed[1],
+                    )
+                except Exception as rollback_exc:
+                    raise RuntimeError(
+                        "Upload storage failed after commit and "
+                        "the committed upload could not be rolled back safely."
+                    ) from rollback_exc
+            raise
+    finally:
+        _UPLOAD_COMMIT_RECEIPT.reset(token)
+
+    committed_identity = receipt["identity"]
+    document_id, stored_name = committed_identity or ("", "")
 
     try:
         if not isinstance(metadata, dict):
@@ -151,15 +212,34 @@ async def run_upload_intake(
                 "Upload storage completed without canonical document metadata."
             )
 
-        document_id = str(metadata.get("doc_id") or "").strip()
-        stored_name = str(metadata.get("stored_name") or "").strip()
+        returned_document_id = str(
+            metadata.get("doc_id") or ""
+        ).strip()
+        returned_stored_name = str(
+            metadata.get("stored_name") or ""
+        ).strip()
 
-        if not document_id:
+        if committed_identity is not None and (
+            (returned_document_id and returned_document_id != document_id)
+            or
+            (returned_stored_name and returned_stored_name != stored_name)
+        ):
+            raise RuntimeError(
+                "Upload storage metadata conflicts with the "
+                "canonical committed upload identity."
+            )
+
+        if returned_document_id:
+            document_id = returned_document_id
+        if returned_stored_name:
+            stored_name = returned_stored_name
+
+        if not returned_document_id:
             raise RuntimeError(
                 "Upload storage completed without a document_id."
             )
     
-        if not stored_name:
+        if not returned_stored_name:
             raise RuntimeError(
                 "Upload storage completed without a stored_name."
             )

@@ -542,10 +542,7 @@ with tempfile.TemporaryDirectory(
 
     check(
         "FAILED_TEMP_FILE_NEVER_REPLACES_FINAL",
-        all(
-            p != baseline_path
-            for p in temp_files
-        ),
+        len(temp_files) == 0,
     )
 
 

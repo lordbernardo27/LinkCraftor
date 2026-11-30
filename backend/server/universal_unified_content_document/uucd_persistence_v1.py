@@ -936,6 +936,84 @@ def _verify_persisted_record(
     }
 
 
+
+def _timestamp_only_retry_matches(
+    existing: Mapping[str, Any],
+    incoming: Mapping[str, Any],
+) -> bool:
+    """Recognize verified retries differing only by body-write time."""
+
+    existing_metadata = existing.get("metadata")
+    incoming_metadata = incoming.get("metadata")
+    persistence = existing.get("persistence")
+
+    if not all(
+        isinstance(value, Mapping)
+        for value in (
+            existing_metadata,
+            incoming_metadata,
+            persistence,
+        )
+    ):
+        return False
+
+    old_timestamp = existing_metadata.get(
+        "body_store_write_timestamp"
+    )
+    new_timestamp = incoming_metadata.get(
+        "body_store_write_timestamp"
+    )
+    old_fingerprint = persistence.get(
+        "input_record_sha256"
+    )
+    persisted_at = persistence.get("persisted_at")
+
+    if not all(
+        isinstance(value, str) and value.strip()
+        for value in (
+            old_timestamp,
+            new_timestamp,
+            old_fingerprint,
+            persisted_at,
+        )
+    ):
+        return False
+
+    if old_timestamp == new_timestamp:
+        return False
+
+    if persistence.get(
+        "persistence_status"
+    ) != "PERSISTED_AND_VERIFIED":
+        return False
+
+    candidate = deepcopy(dict(incoming))
+    candidate["metadata"] = deepcopy(
+        dict(incoming_metadata)
+    )
+    candidate["metadata"][
+        "body_store_write_timestamp"
+    ] = old_timestamp
+
+    candidate_fingerprint = _canonical_fingerprint(
+        candidate
+    )
+
+    if candidate_fingerprint != old_fingerprint:
+        return False
+
+    reconstructed = _build_persisted_record(
+        validated={
+            "record": candidate,
+            "input_record_sha256":
+                candidate_fingerprint,
+        },
+        persisted_at=persisted_at,
+    )
+
+    return reconstructed == dict(existing)
+
+
 def persist_finalized_uucd_v1(
     finalized_uucd_record: Mapping[str, Any],
     *,
@@ -1009,12 +1087,16 @@ def persist_finalized_uucd_v1(
             existing_persistence,
             Mapping,
         ) and (
-            existing_persistence.get(
-                "input_record_sha256"
+            (
+                existing_persistence.get(
+                    "input_record_sha256"
+                )
+                == validated["input_record_sha256"]
+                or _timestamp_only_retry_matches(
+                    existing,
+                    validated["record"],
+                )
             )
-            == validated[
-                "input_record_sha256"
-            ]
         ):
             persisted_record = existing
             action = "EXISTING_IDENTICAL_REUSED"
