@@ -590,6 +590,7 @@ def _store_and_index(
     *,
     preview_html: str,
     preview_text: str,
+    reserved_identity=None,
 ) -> Dict[str, Any]:
     from backend.server.pipelines.upload_document.uploaded_document_to_uduc_pipeline.upload_intake import _record_committed_upload_receipt
 
@@ -598,8 +599,32 @@ def _store_and_index(
     ws_dir = _ws_dir(workspace_id)
     ws_dir.mkdir(parents=True, exist_ok=True)
 
-    doc_id = uuid.uuid4().hex
-    stored_name = f"{doc_id}__{safe_name}"
+    if reserved_identity is None:
+        doc_id = uuid.uuid4().hex
+        stored_name = f"{doc_id}__{safe_name}"
+    else:
+        from backend.server.pipelines.upload_document.preallocated_upload_identity import (
+            PreallocatedUploadIdentity,
+            validate_preallocated_upload_identity,
+        )
+
+        if not isinstance(
+            reserved_identity,
+            PreallocatedUploadIdentity,
+        ):
+            raise ValueError(
+                "Reserved upload identity has an invalid type."
+            )
+
+        validated_identity = validate_preallocated_upload_identity(
+            document_id=reserved_identity.document_id,
+            stored_name=reserved_identity.stored_name,
+            safe_filename=safe_name,
+        )
+
+        doc_id = validated_identity.document_id
+        stored_name = validated_identity.stored_name
+
     stored_path = ws_dir / stored_name
     idx_path = _index_path(workspace_id)
 
@@ -619,8 +644,16 @@ def _store_and_index(
         source_created = False
 
         try:
-            stored_path.write_bytes(raw)
-            source_created = True
+            if reserved_identity is None:
+                # Preserve existing legacy upload behavior.
+                stored_path.write_bytes(raw)
+                source_created = True
+            else:
+                # Reserved identity must never overwrite an
+                # existing permanent source file.
+                with stored_path.open("xb") as source_handle:
+                    source_created = True
+                    source_handle.write(raw)
 
             h1, h1_source, h1_error = _derive_h1_for_index(
                 ext=ext,
