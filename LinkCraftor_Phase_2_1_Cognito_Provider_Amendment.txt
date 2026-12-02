@@ -1,0 +1,392 @@
+& {
+$ErrorActionPreference='Stop'
+
+$Root=(Get-Location).Path
+$ArchitecturePath=Join-Path $Root 'backend\infra\security\architecture\identity_access_account_security_architecture.md'
+$Phase21Path=Join-Path $Root 'backend\infra\security\architecture\identity_access_account_security_phase_2_1_validation.json'
+$Phase24Path=Join-Path $Root 'backend\infra\security\architecture\identity_access_account_security_phase_2_4_validation.json'
+$AmendmentPath=Join-Path $Root 'backend\infra\security\architecture\identity_access_account_security_phase_2_1_provider_selection_amendment.json'
+
+$Phase24Marker='<!-- PHASE_2_ITEM_2_4_R16_VALIDATED_ARCHITECTURE_COMPLETE -->'
+$AmendmentMarker='<!-- PHASE_2_ITEM_2_1_PROVIDER_SELECTION_SUPERSEDED_AMAZON_COGNITO -->'
+
+foreach($RequiredFile in @($ArchitecturePath,$Phase21Path,$Phase24Path)){
+    if(-not (Test-Path -LiteralPath $RequiredFile -PathType Leaf)){
+        throw "Required file was not found: $RequiredFile"
+    }
+}
+
+$ArchitectureText=[System.IO.File]::ReadAllText($ArchitecturePath)
+
+if($ArchitectureText.Contains($AmendmentMarker)){
+    if(Test-Path -LiteralPath $AmendmentPath -PathType Leaf){
+        [PSCustomObject]@{
+            Status='PHASE_2_1_PROVIDER_SELECTION_ALREADY_APPROVED'
+            SelectedProvider='AMAZON_COGNITO_USER_POOLS'
+            DevelopmentPlan='ESSENTIALS'
+            DevelopmentRegion='eu-west-1'
+            AwsResourcesCreated='NO'
+            NextAction='CREATE_AND_DEPLOY_DEVELOPMENT_COGNITO_IAC'
+        } | Format-List
+        return
+    }
+
+    throw 'The provider amendment marker exists, but its evidence file is missing.'
+}
+
+if(Test-Path -LiteralPath $AmendmentPath){
+    throw "Refusing to overwrite existing amendment evidence: $AmendmentPath"
+}
+
+if(
+    ([regex]::Matches(
+        $ArchitectureText,
+        [regex]::Escape($Phase24Marker)
+    )).Count -ne 1
+){
+    throw 'The completed Phase 2.4 marker was not found exactly once.'
+}
+
+$Phase21=Get-Content -LiteralPath $Phase21Path -Raw | ConvertFrom-Json
+$Phase24=Get-Content -LiteralPath $Phase24Path -Raw | ConvertFrom-Json
+
+$ExistingDecision=[string]$Phase21.provider_decision
+$ExistingSelectedProvider=$Phase21.selected_provider
+
+if($ExistingDecision -notin @('DEFERRED','NOT_APPROVED')){
+    throw "Expected the historical provider decision to be deferred, but found: $ExistingDecision"
+}
+
+if($null -ne $ExistingSelectedProvider){
+    throw "A provider is already recorded in the historical Phase 2.1 evidence: $ExistingSelectedProvider"
+}
+
+if(([string]$Phase24.status) -ne 'ARCHITECTURE_COMPLETE'){
+    throw 'Phase 2.4 architecture closure evidence is not complete.'
+}
+
+$ArchitectureHashBefore=(
+    Get-FileHash -LiteralPath $ArchitecturePath -Algorithm SHA256
+).Hash
+
+$Phase21EvidenceHash=(
+    Get-FileHash -LiteralPath $Phase21Path -Algorithm SHA256
+).Hash
+
+$Phase24EvidenceHash=(
+    Get-FileHash -LiteralPath $Phase24Path -Algorithm SHA256
+).Hash
+
+$Section=@'
+## Phase 2.1 Provider Selection Supersession - Amazon Cognito User Pools
+
+<!-- PHASE_2_ITEM_2_1_PROVIDER_SELECTION_SUPERSEDED_AMAZON_COGNITO -->
+
+### Canonical Provider Decision
+
+- Amendment status: APPROVED
+- Approval authority: FOUNDER_OWNER
+- Approval date: 2026-12-02
+- Historical decision: PROVIDER_DECISION_DEFERRED
+- Historical decision date: 2026-11-03
+- New governing decision: PROVIDER_APPROVED
+- Selected provider: AMAZON_COGNITO_USER_POOLS
+- Selection scope: INTERACTIVE_HUMAN_IDENTITY
+- First deployment environment: DEVELOPMENT_ONLY
+- Development AWS account: LinkCraftor DEVELOPMENT
+- Development AWS account ID: 569539927870
+- Primary Region: eu-west-1
+- Recovery Region: eu-central-1
+- Development feature plan: ESSENTIALS
+- Intended production feature plan: PLUS
+- Production authorization: BLOCKED
+
+This amendment supersedes the deferred provider outcome recorded by the original Phase 2.1 closure. The original evidence remains preserved as immutable historical evidence and no longer represents the current provider decision.
+
+Amazon Cognito User Pools is the approved managed identity provider for LinkCraftor Customer, Staff and Owner interactive authentication.
+
+Cognito authenticates users and manages approved authentication ceremonies. LinkCraftor remains the canonical authority for principal identifiers, workspace membership, roles, permissions, billing entitlements, account state, risk state and application authorization.
+
+Cognito does not replace AWS IAM Identity Center, AWS IAM roles, WordPress installation principals, API credentials, runtime-job identities or internal service identities.
+
+### Approved Authentication Methods
+
+The approved customer-facing sign-in order remains:
+
+1. Email address and password.
+2. Continue with Google.
+3. Sign in with a passkey.
+
+Development must support email-and-password authentication first.
+
+Google federation is approved through a Google OAuth client using only the approved openid, email and profile scopes. Google credentials have not yet been registered.
+
+Passkeys are approved through Cognito choice-based WebAuthn authentication on the Essentials plan. Passkeys authenticate human principals only and must never become API keys or machine credentials.
+
+Automatic account merging based only on matching email addresses remains prohibited.
+
+### Approved Development Topology
+
+The first implementation target is a separate Development Cognito user pool in the LinkCraftor DEVELOPMENT AWS account and eu-west-1 Region.
+
+The intended Development authentication domain is auth.dev.linkcraftor.com.
+
+Development must remain isolated from staging and production. Users, passkeys, tokens, app clients, callback URLs, keys, secrets and test data must not cross environment boundaries.
+
+The Development pool must be represented through version-controlled infrastructure as code. Manual console-only production configuration is prohibited.
+
+The application must use Authorization Code Flow with PKCE and the approved LinkCraftor BFF session boundary.
+
+Cognito tokens must not be stored in browser local storage. Ordinary application API requests must use the approved LinkCraftor session and must not call Cognito for every request.
+
+### Scale and Availability Decision
+
+Cognito is selected as the managed authentication layer for the required thousands of simultaneous users.
+
+Before production, LinkCraftor must complete quota review, load testing, throttling behavior, retry policy, callback idempotency, provider-health monitoring, recovery testing and capacity evidence.
+
+Production Plus and multi-Region recovery remain intended architecture only. They are not created or authorized by this amendment.
+
+### Security and Cost Boundaries
+
+Cognito Essentials is approved for Development because it supports password authentication, social federation, managed login, passkeys, session management and step-up authentication.
+
+Production Plus remains intended because it adds advanced threat-protection capabilities. Final production activation requires a later explicit gate.
+
+This amendment creates no AWS resources and incurs no charges.
+
+Development resource creation is the next authorized implementation step, subject to infrastructure-as-code review, least privilege, tagging, budget controls and verification that commands target AWS account 569539927870.
+
+Google Cloud credentials, custom-domain certificates, DNS changes, email-sending configuration, production resources and recovery-region resources require their applicable later steps.
+
+### Integration Gate
+
+- Architecture provider gate: APPROVED
+- Development provider: AMAZON_COGNITO_USER_POOLS
+- Development plan: ESSENTIALS
+- Development Region: eu-west-1
+- Development provisioning: AUTHORIZED_NEXT
+- Runtime and database wiring: DEFERRED_TO_PHASE_17
+- Production deployment: BLOCKED
+- Recovery-region deployment: BLOCKED
+- Immediate next action: CREATE_VERSIONED_DEVELOPMENT_COGNITO_IAC_AND_DEPLOY_TO_DEVELOPMENT_ACCOUNT
+'@
+
+$Stamp=(Get-Date).ToUniversalTime().ToString('yyyyMMdd_HHmmss')
+$BackupDirectory=Join-Path $Root "backend\server\data\security_architecture_backups\identity_access\$Stamp"
+
+New-Item -ItemType Directory -Path $BackupDirectory -Force | Out-Null
+
+Copy-Item -LiteralPath $ArchitecturePath -Destination (
+    Join-Path $BackupDirectory 'identity_access_account_security_architecture.md'
+)
+
+Copy-Item -LiteralPath $Phase21Path -Destination (
+    Join-Path $BackupDirectory 'identity_access_account_security_phase_2_1_validation.json'
+)
+
+Copy-Item -LiteralPath $Phase24Path -Destination (
+    Join-Path $BackupDirectory 'identity_access_account_security_phase_2_4_validation.json'
+)
+
+$Utf8=[System.Text.UTF8Encoding]::new($false)
+$NewLine=[Environment]::NewLine
+
+try {
+    $UpdatedArchitecture=
+        $ArchitectureText.TrimEnd([char[]]@([char]13,[char]10)) +
+        $NewLine +
+        $NewLine +
+        $Section.Trim() +
+        $NewLine
+
+    [System.IO.File]::WriteAllText(
+        $ArchitecturePath,
+        $UpdatedArchitecture,
+        $Utf8
+    )
+
+    $ArchitectureHashAfter=(
+        Get-FileHash -LiteralPath $ArchitecturePath -Algorithm SHA256
+    ).Hash
+
+    $AmendmentEvidence=[ordered]@{
+        schema_version='1.0'
+        amendment_id='PHASE_2_1_PROVIDER_SELECTION_SUPERSESSION_2026_12_02'
+        phase='2.1'
+        status='APPROVED'
+        approval_authority='FOUNDER_OWNER'
+        approval_date='2026-12-02'
+        supersedes=[ordered]@{
+            decision='PROVIDER_DECISION_DEFERRED'
+            decision_date='2026-11-03'
+            evidence_file='identity_access_account_security_phase_2_1_validation.json'
+            evidence_sha256=$Phase21EvidenceHash
+            record_preserved=$true
+        }
+        canonical_decision=[ordered]@{
+            provider_decision='APPROVED'
+            selected_provider='AMAZON_COGNITO_USER_POOLS'
+            selection_scope='INTERACTIVE_HUMAN_IDENTITY'
+            canonical_principal_authority='LINKCRAFTOR'
+            authorization_authority='LINKCRAFTOR'
+        }
+        development=[ordered]@{
+            aws_account_name='LinkCraftor DEVELOPMENT'
+            aws_account_id='569539927870'
+            region='eu-west-1'
+            feature_plan='ESSENTIALS'
+            custom_domain='auth.dev.linkcraftor.com'
+            provisioning_status='AUTHORIZED_NEXT'
+        }
+        intended_production=[ordered]@{
+            region='eu-west-1'
+            feature_plan='PLUS'
+            custom_domain='auth.linkcraftor.com'
+            deployment_status='BLOCKED'
+        }
+        intended_recovery=[ordered]@{
+            region='eu-central-1'
+            deployment_status='BLOCKED'
+        }
+        frontend_sign_in_order=@(
+            [ordered]@{
+                position=1
+                method='EMAIL_PASSWORD'
+                label='Email address and password'
+            }
+            [ordered]@{
+                position=2
+                method='GOOGLE'
+                label='Continue with Google'
+            }
+            [ordered]@{
+                position=3
+                method='PASSKEY'
+                label='Sign in with a passkey'
+            }
+        )
+        approved_capabilities=@(
+            'EMAIL_PASSWORD'
+            'GOOGLE_FEDERATION'
+            'WEBAUTHN_PASSKEYS'
+            'AUTHORIZATION_CODE_PKCE'
+            'BFF_SERVER_SIDE_TOKEN_CUSTODY'
+            'SESSION_MANAGEMENT'
+            'STEP_UP_AUTHENTICATION'
+        )
+        implementation_effects=[ordered]@{
+            aws_resources_created=$false
+            cognito_user_pool_created=$false
+            google_credentials_registered=$false
+            dns_modified=$false
+            frontend_implemented=$false
+            runtime_integrated=$false
+            new_charges_created=$false
+            production_authorized=$false
+        }
+        integration_gate=[ordered]@{
+            status='DEVELOPMENT_PROVISIONING_AUTHORIZED_NEXT'
+            runtime_and_data_wiring='DEFERRED_TO_PHASE_17'
+            production_gate='BLOCKED'
+            next_action='CREATE_VERSIONED_DEVELOPMENT_COGNITO_IAC_AND_DEPLOY_TO_DEVELOPMENT_ACCOUNT'
+        }
+        phase_2_4_evidence_sha256=$Phase24EvidenceHash
+        architecture_sha256_before=$ArchitectureHashBefore
+        architecture_sha256_after=$ArchitectureHashAfter
+        official_references=@(
+            'https://docs.aws.amazon.com/cognito/latest/developerguide/cognito-sign-in-feature-plans.html'
+            'https://docs.aws.amazon.com/cognito/latest/developerguide/amazon-cognito-user-pools-authentication-flow-methods.html'
+            'https://docs.aws.amazon.com/cognito/latest/developerguide/cognito-user-pools-social-idp-google.html'
+            'https://aws.amazon.com/cognito/pricing/'
+        )
+    }
+
+    $Json=$AmendmentEvidence | ConvertTo-Json -Depth 40
+    $null=$Json | ConvertFrom-Json
+
+    [System.IO.File]::WriteAllText(
+        $AmendmentPath,
+        $Json+$NewLine,
+        $Utf8
+    )
+
+    $CheckArchitecture=[System.IO.File]::ReadAllText($ArchitecturePath)
+    $CheckEvidence=Get-Content -LiteralPath $AmendmentPath -Raw | ConvertFrom-Json
+
+    if(
+        ([regex]::Matches(
+            $CheckArchitecture,
+            [regex]::Escape($AmendmentMarker)
+        )).Count -ne 1
+    ){
+        throw 'The provider amendment marker was not recorded exactly once.'
+    }
+
+    if(
+        ([string]$CheckEvidence.canonical_decision.provider_decision) -ne
+        'APPROVED'
+    ){
+        throw 'The canonical provider approval was not recorded.'
+    }
+
+    if(
+        ([string]$CheckEvidence.canonical_decision.selected_provider) -ne
+        'AMAZON_COGNITO_USER_POOLS'
+    ){
+        throw 'The selected provider was not recorded correctly.'
+    }
+
+    $RecordedOrder=@(
+        $CheckEvidence.frontend_sign_in_order |
+            ForEach-Object {
+                [string]$_.method
+            }
+    ) -join '|'
+
+    if($RecordedOrder -ne 'EMAIL_PASSWORD|GOOGLE|PASSKEY'){
+        throw 'The approved frontend sign-in order changed unexpectedly.'
+    }
+
+    if(
+        (Get-FileHash -LiteralPath $ArchitecturePath -Algorithm SHA256).Hash -ne
+        ([string]$CheckEvidence.architecture_sha256_after)
+    ){
+        throw 'The architecture hash does not match the amendment evidence.'
+    }
+}
+catch {
+    Copy-Item -LiteralPath (
+        Join-Path $BackupDirectory 'identity_access_account_security_architecture.md'
+    ) -Destination $ArchitecturePath -Force
+
+    if(Test-Path -LiteralPath $AmendmentPath){
+        Remove-Item -LiteralPath $AmendmentPath -Force
+    }
+
+    throw "Provider amendment failed and the architecture was restored. $($_.Exception.Message)"
+}
+
+[PSCustomObject]@{
+    Status='PHASE_2_1_PROVIDER_SELECTION_APPROVED'
+    HistoricalDecision='PRESERVED_AND_SUPERSEDED'
+    SelectedProvider='AMAZON_COGNITO_USER_POOLS'
+    DevelopmentAccount='569539927870'
+    DevelopmentRegion='eu-west-1'
+    DevelopmentPlan='ESSENTIALS'
+    AuthenticationMethods='EMAIL_PASSWORD, GOOGLE, PASSKEY'
+    AwsResourcesCreated='NO'
+    CognitoCreated='NO'
+    ChargesCreated='USD 0.00'
+    DevelopmentProvisioning='AUTHORIZED_NEXT'
+    ProductionGate='BLOCKED'
+    BackupDirectory=$BackupDirectory.Substring($Root.Length+1)
+    ArchitectureSHA256=(
+        Get-FileHash -LiteralPath $ArchitecturePath -Algorithm SHA256
+    ).Hash
+    AmendmentEvidenceSHA256=(
+        Get-FileHash -LiteralPath $AmendmentPath -Algorithm SHA256
+    ).Hash
+    NextAction='CREATE_AND_DEPLOY_DEVELOPMENT_COGNITO_IAC'
+} | Format-List
+}

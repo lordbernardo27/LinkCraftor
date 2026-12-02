@@ -1,0 +1,692 @@
+& {
+$ErrorActionPreference='Stop'
+
+$ManagementProfile='linkcraftor-admin'
+$TargetAccountId='569539927870'
+$TargetRoleName='OrganizationAccountAccessRole'
+$Region='eu-west-1'
+$StackName='linkcraftor-development-cognito-identity'
+$ManagedDomainPrefix='linkcraftor-development-569539927870'
+$PasskeyRelyingPartyId='auth.dev.linkcraftor.com'
+$CallbackUrl='http://localhost:3000/auth/callback'
+$LogoutUrl='http://localhost:3000/'
+
+$Root=(Get-Location).Path
+$InfrastructureDirectory=Join-Path $Root 'backend\infra\aws\identity\development'
+$TemplatePath=Join-Path $InfrastructureDirectory 'cognito_identity_foundation.yaml'
+$EvidencePath=Join-Path $Root 'backend\infra\security\architecture\identity_access_account_security_development_cognito_deployment.json'
+
+function Invoke-AwsCommand {
+    param(
+        [Parameter(Mandatory=$true)]
+        [string[]]$CommandArguments
+    )
+
+    $SavedErrorActionPreference=$ErrorActionPreference
+    $RawOutput=$null
+    $CommandExitCode=$null
+
+    try {
+        $ErrorActionPreference='Continue'
+        $RawOutput=& aws @CommandArguments 2>&1
+        $CommandExitCode=$LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference=$SavedErrorActionPreference
+    }
+
+    $OutputText=(($RawOutput | Out-String).Trim())
+
+    if($CommandExitCode -ne 0){
+        throw (
+            'AWS command failed: aws ' +
+            ($CommandArguments -join ' ') +
+            [Environment]::NewLine +
+            $OutputText
+        )
+    }
+
+    return $OutputText
+}
+
+function Restore-EnvironmentValue {
+    param(
+        [Parameter(Mandatory=$true)]
+        [string]$Name,
+
+        [AllowNull()]
+        $Value
+    )
+
+    if($null -eq $Value){
+        Remove-Item -Path ('Env:'+$Name) -ErrorAction SilentlyContinue
+    }
+    else{
+        Set-Item -Path ('Env:'+$Name) -Value ([string]$Value)
+    }
+}
+
+if($null -eq (Get-Command aws -ErrorAction SilentlyContinue)){
+    throw 'AWS CLI was not found.'
+}
+
+$Template=@'
+AWSTemplateFormatVersion: '2010-09-09'
+Description: LinkCraftor Development Cognito identity foundation
+
+Parameters:
+  CallbackUrl:
+    Type: String
+    Description: Development OAuth callback URL
+    Default: http://localhost:3000/auth/callback
+
+  LogoutUrl:
+    Type: String
+    Description: Development logout return URL
+    Default: http://localhost:3000/
+
+  ManagedDomainPrefix:
+    Type: String
+    Description: Globally unique Cognito prefix domain
+    AllowedPattern: '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$'
+
+  PasskeyRelyingPartyId:
+    Type: String
+    Description: Frozen Development WebAuthn relying-party ID
+    Default: auth.dev.linkcraftor.com
+
+Resources:
+  DevelopmentUserPool:
+    Type: AWS::Cognito::UserPool
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      UserPoolName: linkcraftor-development-users
+      UserPoolTier: ESSENTIALS
+      DeletionProtection: ACTIVE
+
+      UsernameAttributes:
+        - email
+
+      AutoVerifiedAttributes:
+        - email
+
+      UsernameConfiguration:
+        CaseSensitive: false
+
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          PasswordHistorySize: 5
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+          TemporaryPasswordValidityDays: 1
+
+        SignInPolicy:
+          AllowedFirstAuthFactors:
+            - PASSWORD
+            - WEB_AUTHN
+
+      WebAuthnRelyingPartyID: !Ref PasskeyRelyingPartyId
+      WebAuthnUserVerification: required
+      WebAuthnFactorConfiguration: SINGLE_FACTOR
+
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+
+      UserAttributeUpdateSettings:
+        AttributesRequireVerificationBeforeUpdate:
+          - email
+
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: false
+
+      EmailConfiguration:
+        EmailSendingAccount: COGNITO_DEFAULT
+
+      VerificationMessageTemplate:
+        DefaultEmailOption: CONFIRM_WITH_CODE
+
+      UserPoolTags:
+        Application: LinkCraftor
+        Environment: development
+        ManagedBy: CloudFormation
+        SecurityDomain: identity-access-account-security
+        DataClassification: security-critical
+
+  DevelopmentWebClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: linkcraftor-development-web
+      UserPoolId: !Ref DevelopmentUserPool
+      GenerateSecret: false
+
+      ExplicitAuthFlows:
+        - ALLOW_USER_AUTH
+
+      AllowedOAuthFlowsUserPoolClient: true
+
+      AllowedOAuthFlows:
+        - code
+
+      AllowedOAuthScopes:
+        - openid
+        - email
+        - profile
+
+      CallbackURLs:
+        - !Ref CallbackUrl
+
+      LogoutURLs:
+        - !Ref LogoutUrl
+
+      SupportedIdentityProviders:
+        - COGNITO
+
+      PreventUserExistenceErrors: ENABLED
+      EnableTokenRevocation: true
+      AuthSessionValidity: 5
+
+      AccessTokenValidity: 15
+      IdTokenValidity: 15
+      RefreshTokenValidity: 1
+
+      TokenValidityUnits:
+        AccessToken: minutes
+        IdToken: minutes
+        RefreshToken: days
+
+      RefreshTokenRotation:
+        Feature: ENABLED
+        RetryGracePeriodSeconds: 10
+
+      ReadAttributes:
+        - email
+        - email_verified
+        - name
+
+      WriteAttributes:
+        - email
+        - name
+
+  DevelopmentManagedDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      Domain: !Ref ManagedDomainPrefix
+      UserPoolId: !Ref DevelopmentUserPool
+      ManagedLoginVersion: 2
+
+  DevelopmentManagedLoginBranding:
+    Type: AWS::Cognito::ManagedLoginBranding
+    DependsOn:
+      - DevelopmentManagedDomain
+    Properties:
+      UserPoolId: !Ref DevelopmentUserPool
+      ClientId: !Ref DevelopmentWebClient
+      UseCognitoProvidedValues: true
+
+Outputs:
+  UserPoolId:
+    Description: Development Cognito user pool ID
+    Value: !Ref DevelopmentUserPool
+
+  UserPoolArn:
+    Description: Development Cognito user pool ARN
+    Value: !GetAtt DevelopmentUserPool.Arn
+
+  UserPoolClientId:
+    Description: Development public web app client ID
+    Value: !Ref DevelopmentWebClient
+
+  ManagedDomainPrefix:
+    Description: Development Cognito managed-domain prefix
+    Value: !Ref ManagedDomainPrefix
+
+  ManagedDomainUrl:
+    Description: Development Cognito managed-login base URL
+    Value:
+      !Join
+        - ''
+        - - 'https://'
+          - !Ref ManagedDomainPrefix
+          - '.auth.'
+          - !Ref 'AWS::Region'
+          - '.amazoncognito.com'
+
+  OidcIssuer:
+    Description: Development Cognito OIDC issuer
+    Value:
+      !Join
+        - ''
+        - - 'https://cognito-idp.'
+          - !Ref 'AWS::Region'
+          - '.amazonaws.com/'
+          - !Ref DevelopmentUserPool
+
+  PasskeyRelyingPartyId:
+    Description: Frozen Development WebAuthn relying-party ID
+    Value: !Ref PasskeyRelyingPartyId
+
+  CallbackUrl:
+    Description: Configured Development OAuth callback URL
+    Value: !Ref CallbackUrl
+
+  FeaturePlan:
+    Description: Cognito user-pool feature plan
+    Value: ESSENTIALS
+'@
+
+New-Item -ItemType Directory -Path $InfrastructureDirectory -Force | Out-Null
+
+$Stamp=(Get-Date).ToUniversalTime().ToString('yyyyMMdd_HHmmss')
+$BackupDirectory=Join-Path $Root "backend\server\data\security_architecture_backups\identity_access\$Stamp"
+New-Item -ItemType Directory -Path $BackupDirectory -Force | Out-Null
+
+if(Test-Path -LiteralPath $TemplatePath -PathType Leaf){
+    Copy-Item -LiteralPath $TemplatePath -Destination (
+        Join-Path $BackupDirectory 'cognito_identity_foundation.yaml'
+    )
+}
+
+if(Test-Path -LiteralPath $EvidencePath -PathType Leaf){
+    Copy-Item -LiteralPath $EvidencePath -Destination (
+        Join-Path $BackupDirectory 'identity_access_account_security_development_cognito_deployment.json'
+    )
+}
+
+$Utf8=[System.Text.UTF8Encoding]::new($false)
+$NewLine=[Environment]::NewLine
+
+[System.IO.File]::WriteAllText(
+    $TemplatePath,
+    $Template.Trim()+$NewLine,
+    $Utf8
+)
+
+$TemplateHash=(
+    Get-FileHash -LiteralPath $TemplatePath -Algorithm SHA256
+).Hash
+
+$EnvironmentNames=@(
+    'AWS_ACCESS_KEY_ID'
+    'AWS_SECRET_ACCESS_KEY'
+    'AWS_SESSION_TOKEN'
+    'AWS_SECURITY_TOKEN'
+    'AWS_PROFILE'
+    'AWS_DEFAULT_PROFILE'
+    'AWS_REGION'
+    'AWS_DEFAULT_REGION'
+)
+
+$OriginalEnvironment=@{}
+
+foreach($EnvironmentName in $EnvironmentNames){
+    $OriginalEnvironment[$EnvironmentName]=
+        [Environment]::GetEnvironmentVariable(
+            $EnvironmentName,
+            'Process'
+        )
+}
+
+$Stack=$null
+$Pool=$null
+$Client=$null
+$Domain=$null
+$Outputs=@{}
+$DeploymentSucceeded=$false
+
+try {
+    foreach($EnvironmentName in $EnvironmentNames){
+        Remove-Item -Path ('Env:'+$EnvironmentName) -ErrorAction SilentlyContinue
+    }
+
+    try {
+        $AssumeRoleText=Invoke-AwsCommand -CommandArguments @(
+            'sts'
+            'assume-role'
+            '--role-arn'
+            ('arn:aws:iam::'+$TargetAccountId+':role/'+$TargetRoleName)
+            '--role-session-name'
+            "LinkCraftorDevelopmentCognito-$Stamp"
+            '--duration-seconds'
+            '3600'
+            '--profile'
+            $ManagementProfile
+            '--output'
+            'json'
+            '--no-cli-pager'
+        )
+    }
+    catch {
+        throw (
+            'Unable to assume the Development account role. ' +
+            "Run: aws sso login --profile $ManagementProfile" +
+            [Environment]::NewLine +
+            'Then rerun this file.' +
+            [Environment]::NewLine +
+            $_.Exception.Message
+        )
+    }
+
+    $AssumedRole=$AssumeRoleText | ConvertFrom-Json
+
+    $env:AWS_ACCESS_KEY_ID=[string]$AssumedRole.Credentials.AccessKeyId
+    $env:AWS_SECRET_ACCESS_KEY=[string]$AssumedRole.Credentials.SecretAccessKey
+    $env:AWS_SESSION_TOKEN=[string]$AssumedRole.Credentials.SessionToken
+    $env:AWS_REGION=$Region
+    $env:AWS_DEFAULT_REGION=$Region
+
+    $CallerText=Invoke-AwsCommand -CommandArguments @(
+        'sts'
+        'get-caller-identity'
+        '--output'
+        'json'
+        '--no-cli-pager'
+    )
+
+    $Caller=$CallerText | ConvertFrom-Json
+    $ActualAccountId=[string]$Caller.Account
+    $ActualPrincipalArn=[string]$Caller.Arn
+
+    if($ActualAccountId -ne $TargetAccountId){
+        throw (
+            "Deployment target mismatch. Expected $TargetAccountId but received $ActualAccountId."
+        )
+    }
+
+    if($ActualPrincipalArn -match ':root$'){
+        throw 'Deployment with the AWS root principal is prohibited.'
+    }
+
+    $null=Invoke-AwsCommand -CommandArguments @(
+        'cloudformation'
+        'validate-template'
+        '--template-body'
+        ('file://'+$TemplatePath)
+        '--region'
+        $Region
+        '--output'
+        'json'
+        '--no-cli-pager'
+    )
+
+    $null=Invoke-AwsCommand -CommandArguments @(
+        'cloudformation'
+        'deploy'
+        '--template-file'
+        $TemplatePath
+        '--stack-name'
+        $StackName
+        '--region'
+        $Region
+        '--parameter-overrides'
+        "CallbackUrl=$CallbackUrl"
+        "LogoutUrl=$LogoutUrl"
+        "ManagedDomainPrefix=$ManagedDomainPrefix"
+        "PasskeyRelyingPartyId=$PasskeyRelyingPartyId"
+        '--tags'
+        'Application=LinkCraftor'
+        'Environment=development'
+        'ManagedBy=CloudFormation'
+        'SecurityDomain=identity-access-account-security'
+        '--no-fail-on-empty-changeset'
+        '--no-cli-pager'
+    )
+
+    $StackText=Invoke-AwsCommand -CommandArguments @(
+        'cloudformation'
+        'describe-stacks'
+        '--stack-name'
+        $StackName
+        '--region'
+        $Region
+        '--output'
+        'json'
+        '--no-cli-pager'
+    )
+
+    $StackResponse=$StackText | ConvertFrom-Json
+    $Stack=$StackResponse.Stacks[0]
+
+    foreach($Output in @($Stack.Outputs)){
+        $Outputs[[string]$Output.OutputKey]=[string]$Output.OutputValue
+    }
+
+    foreach($RequiredOutput in @(
+        'UserPoolId'
+        'UserPoolArn'
+        'UserPoolClientId'
+        'ManagedDomainUrl'
+        'OidcIssuer'
+        'PasskeyRelyingPartyId'
+        'FeaturePlan'
+    )){
+        if(-not $Outputs.ContainsKey($RequiredOutput)){
+            throw "CloudFormation output is missing: $RequiredOutput"
+        }
+    }
+
+    $PoolText=Invoke-AwsCommand -CommandArguments @(
+        'cognito-idp'
+        'describe-user-pool'
+        '--user-pool-id'
+        $Outputs['UserPoolId']
+        '--region'
+        $Region
+        '--output'
+        'json'
+        '--no-cli-pager'
+    )
+
+    $Pool=($PoolText | ConvertFrom-Json).UserPool
+
+    $ClientText=Invoke-AwsCommand -CommandArguments @(
+        'cognito-idp'
+        'describe-user-pool-client'
+        '--user-pool-id'
+        $Outputs['UserPoolId']
+        '--client-id'
+        $Outputs['UserPoolClientId']
+        '--region'
+        $Region
+        '--output'
+        'json'
+        '--no-cli-pager'
+    )
+
+    $Client=($ClientText | ConvertFrom-Json).UserPoolClient
+
+    $DomainText=Invoke-AwsCommand -CommandArguments @(
+        'cognito-idp'
+        'describe-user-pool-domain'
+        '--domain'
+        $ManagedDomainPrefix
+        '--region'
+        $Region
+        '--output'
+        'json'
+        '--no-cli-pager'
+    )
+
+    $Domain=($DomainText | ConvertFrom-Json).DomainDescription
+
+    $AllowedFactors=@(
+        $Pool.Policies.SignInPolicy.AllowedFirstAuthFactors |
+            ForEach-Object {
+                [string]$_
+            }
+    )
+
+    $ExplicitFlows=@(
+        $Client.ExplicitAuthFlows |
+            ForEach-Object {
+                [string]$_
+            }
+    )
+
+    if(([string]$Pool.UserPoolTier) -ne 'ESSENTIALS'){
+        throw 'The deployed user pool is not using the Essentials plan.'
+    }
+
+    if($AllowedFactors -notcontains 'PASSWORD'){
+        throw 'Password authentication was not enabled.'
+    }
+
+    if($AllowedFactors -notcontains 'WEB_AUTHN'){
+        throw 'WebAuthn authentication was not enabled.'
+    }
+
+    if(
+        ([string]$Pool.WebAuthnRelyingPartyID) -ne
+        $PasskeyRelyingPartyId
+    ){
+        throw 'The WebAuthn relying-party ID is incorrect.'
+    }
+
+    if(([string]$Pool.WebAuthnUserVerification) -ne 'required'){
+        throw 'Required WebAuthn user verification was not enabled.'
+    }
+
+    if($ExplicitFlows -notcontains 'ALLOW_USER_AUTH'){
+        throw 'Choice-based USER_AUTH was not enabled on the app client.'
+    }
+
+    if(([string]$Client.PreventUserExistenceErrors) -ne 'ENABLED'){
+        throw 'User-existence error protection was not enabled.'
+    }
+
+    if(
+        ([string]$Client.RefreshTokenRotation.Feature) -ne
+        'ENABLED'
+    ){
+        throw 'Refresh-token rotation was not enabled.'
+    }
+
+    $DeploymentSucceeded=$true
+}
+finally {
+    foreach($EnvironmentName in $EnvironmentNames){
+        Restore-EnvironmentValue -Name $EnvironmentName -Value (
+            $OriginalEnvironment[$EnvironmentName]
+        )
+    }
+}
+
+if(-not $DeploymentSucceeded){
+    throw 'Development Cognito deployment did not complete.'
+}
+
+$DeploymentEvidence=[ordered]@{
+    schema_version='1.0'
+    deployment_id='LINKCRAFTOR_DEVELOPMENT_COGNITO_FOUNDATION'
+    status='DEPLOYED_AND_VALIDATED'
+    deployed_at_utc=(Get-Date).ToUniversalTime().ToString('o')
+    target=[ordered]@{
+        aws_account_id=$TargetAccountId
+        aws_account_name='LinkCraftor DEVELOPMENT'
+        region=$Region
+        stack_name=$StackName
+        stack_id=[string]$Stack.StackId
+        stack_status=[string]$Stack.StackStatus
+        deployment_principal_arn=$ActualPrincipalArn
+    }
+    infrastructure_as_code=[ordered]@{
+        template_relative_path=$TemplatePath.Substring($Root.Length+1)
+        template_sha256=$TemplateHash
+        managed_by='AWS_CLOUDFORMATION'
+    }
+    cognito=[ordered]@{
+        user_pool_id=$Outputs['UserPoolId']
+        user_pool_arn=$Outputs['UserPoolArn']
+        app_client_id=$Outputs['UserPoolClientId']
+        feature_plan='ESSENTIALS'
+        oidc_issuer=$Outputs['OidcIssuer']
+        managed_domain_prefix=$ManagedDomainPrefix
+        managed_domain_url=$Outputs['ManagedDomainUrl']
+        managed_domain_status=[string]$Domain.Status
+        callback_url=$CallbackUrl
+        logout_url=$LogoutUrl
+    }
+    authentication=[ordered]@{
+        password_enabled=$true
+        webauthn_enabled=$true
+        webauthn_user_verification='required'
+        webauthn_factor_configuration='SINGLE_FACTOR'
+        passkey_relying_party_id=$PasskeyRelyingPartyId
+        user_auth_flow_enabled=$true
+        authorization_code_flow_enabled=$true
+        refresh_token_rotation_enabled=$true
+        google_federation_status='DEFERRED_PENDING_GOOGLE_OAUTH_CREDENTIALS'
+    }
+    frontend_order=@(
+        'EMAIL_PASSWORD'
+        'GOOGLE'
+        'PASSKEY'
+    )
+    security=[ordered]@{
+        prevent_user_existence_errors=$true
+        token_revocation_enabled=$true
+        browser_client_secret_created=$false
+        access_token_validity_minutes=15
+        id_token_validity_minutes=15
+        refresh_token_validity_days=1
+        deletion_protection='ACTIVE'
+    }
+    deferred=[ordered]@{
+        custom_domain='auth.dev.linkcraftor.com'
+        custom_domain_status='PENDING_ACM_AND_DNS'
+        google_identity_provider='PENDING_GOOGLE_OAUTH_CREDENTIALS'
+        ses_email_delivery='PENDING_LATER_EMAIL_INTEGRATION'
+        backend_bff_integration='DEFERRED_TO_PHASE_17'
+        database_principal_mapping='DEFERRED_TO_PHASE_17'
+        production='BLOCKED'
+        recovery_region='BLOCKED'
+    }
+    cost=[ordered]@{
+        fixed_provisioning_charge_expected='NONE'
+        usage_based_charges_possible=$true
+        production_spending_authorized=$false
+    }
+    backup_directory=$BackupDirectory.Substring($Root.Length+1)
+}
+
+$EvidenceJson=$DeploymentEvidence | ConvertTo-Json -Depth 50
+$null=$EvidenceJson | ConvertFrom-Json
+
+[System.IO.File]::WriteAllText(
+    $EvidencePath,
+    $EvidenceJson+$NewLine,
+    $Utf8
+)
+
+[PSCustomObject]@{
+    Status='DEVELOPMENT_COGNITO_FOUNDATION_DEPLOYED'
+    AwsAccount=$TargetAccountId
+    Region=$Region
+    StackName=$StackName
+    StackStatus=[string]$Stack.StackStatus
+    UserPoolId=$Outputs['UserPoolId']
+    AppClientId=$Outputs['UserPoolClientId']
+    FeaturePlan='ESSENTIALS'
+    PasswordAuthentication='ENABLED'
+    WebAuthnPolicy='ENABLED'
+    PasskeyRelyingPartyId=$PasskeyRelyingPartyId
+    ManagedDomain=$Outputs['ManagedDomainUrl']
+    GoogleFederation='DEFERRED_PENDING_CREDENTIALS'
+    CustomDomain='PENDING_ACM_AND_DNS'
+    FixedProvisioningChargeExpected='NONE'
+    UsageBasedChargesPossible='YES'
+    ProductionGate='BLOCKED'
+    TemplatePath=$TemplatePath.Substring($Root.Length+1)
+    EvidencePath=$EvidencePath.Substring($Root.Length+1)
+    TemplateSHA256=$TemplateHash
+    EvidenceSHA256=(
+        Get-FileHash -LiteralPath $EvidencePath -Algorithm SHA256
+    ).Hash
+    NextAction='REQUEST_DEVELOPMENT_ACM_CERTIFICATE_FOR_AUTH_DEV_DOMAIN'
+} | Format-List
+}

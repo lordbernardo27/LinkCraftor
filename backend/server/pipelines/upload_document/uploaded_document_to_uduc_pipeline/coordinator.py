@@ -32,6 +32,7 @@ async def run_uploaded_document_to_uduc_pipeline(
     workspace_id: str,
     file: UploadFile,
     dependencies: UploadIntakeDependencies,
+    protected_execution=None,
 ) -> Dict[str, Any]:
     """
     Canonical entry point for the Uploaded Document-to-UDUC Pipeline.
@@ -44,6 +45,7 @@ async def run_uploaded_document_to_uduc_pipeline(
         workspace_id=workspace_id,
         file=file,
         dependencies=dependencies,
+        protected_execution=protected_execution,
     )
 
     if not isinstance(result, dict):

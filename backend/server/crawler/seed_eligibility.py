@@ -42,6 +42,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 import http.client
 import ipaddress
+import math
 import socket
 import ssl
 from typing import Any, Callable, Dict, Mapping, Tuple
@@ -1844,6 +1845,19 @@ def probe_seed_target_reachability(
             "IPv4 or IPv6 address."
         ) from exc
 
+    # DIRECT_REACHABILITY_SAFETY_GATE
+    # Reuse the canonical public-network safety classifier.
+    # No socket may be opened before this check succeeds.
+    address_safety = classify_seed_network_address(
+        str(ip)
+    )
+
+    if address_safety.get("is_safe") is not True:
+        raise ValueError(
+            "Reachability probe rejected an unsafe "
+            "network address."
+        )
+
     if not isinstance(
         timeout_seconds,
         (
@@ -1859,9 +1873,14 @@ def probe_seed_target_reachability(
         timeout_seconds
     )
 
-    if timeout <= 0:
+    if (
+        isinstance(timeout_seconds, bool)
+        or not math.isfinite(timeout)
+        or timeout <= 0
+    ):
         raise ValueError(
-            "timeout_seconds must be greater than zero."
+            "timeout_seconds must be a finite, "
+            "positive number."
         )
 
     parsed = urlsplit(
@@ -2123,8 +2142,8 @@ def validate_seed_target_reachability(
     """
     Determine whether at least one already-approved IP is reachable.
 
-    Every supplied address is assumed to have already passed the
-    Public-Network / SSRF Safety stage.
+    Every supplied address is independently revalidated against
+    the canonical Public-Network / SSRF Safety stage.
     """
 
     if not addresses:
@@ -2139,6 +2158,33 @@ def validate_seed_target_reachability(
                     "No safety-approved addresses "
                     "were supplied."
                 ),
+                "attempts": [],
+            },
+        )
+
+    # REACHABILITY_ADDRESS_SET_SAFETY_GATE
+    # Validate the complete address set before any probe.
+    # Mixed safe/unsafe address sets must fail closed.
+    safety_evidence = validate_seed_public_network_safety(
+        addresses
+    )
+
+    if safety_evidence.passed is not True:
+        return SeedEligibilityEvidence(
+            check="target_reachability",
+            passed=False,
+            reason_code=(
+                SeedEligibilityReasonCode.UNSAFE_NETWORK_TARGET
+            ),
+            details={
+                "error": (
+                    "Reachability rejected an unsafe "
+                    "address set."
+                ),
+                "network_safety": dict(
+                    safety_evidence.details
+                ),
+                "attempt_count": 0,
                 "attempts": [],
             },
         )
@@ -2347,7 +2393,7 @@ def build_reachable_seed_eligibility_result(
                 SeedEligibilityDecision.INELIGIBLE
             ),
             reason_code=(
-                SeedEligibilityReasonCode.UNREACHABLE_TARGET
+                reachability_evidence.reason_code
             ),
             normalized_target=(
                 network_result.normalized_target
@@ -2404,6 +2450,233 @@ def build_reachable_seed_eligibility_result(
         evidence=tuple(
             evidence
         ),
+    )
+
+
+
+def validate_seed_redirect_target(
+    target: str,
+) -> SeedEligibilityEvidence:
+    """
+    Validate an absolute redirect destination offline.
+
+    This function performs no DNS resolution and opens
+    no network connections.
+
+    Passing this check does not authorize following
+    the redirect or grant final seed eligibility.
+    """
+
+    def reject(error: str) -> SeedEligibilityEvidence:
+
+        return SeedEligibilityEvidence(
+            check="redirect_target_validation",
+            passed=False,
+            reason_code=(
+                SeedEligibilityReasonCode.UNSAFE_REDIRECT
+            ),
+            details={
+                "error": error,
+                "network_checked": False,
+                "redirect_authorized": False,
+            },
+        )
+
+    if not isinstance(target, str) or not target:
+
+        return reject(
+            "Redirect target must be a non-empty string."
+        )
+
+    if any(
+        character.isspace()
+        or ord(character) < 32
+        or ord(character) == 127
+        for character in target
+    ):
+
+        return reject(
+            "Redirect target contains whitespace "
+            "or control characters."
+        )
+
+    if chr(92) in target:
+
+        return reject(
+            "Redirect target contains an ambiguous "
+            "backslash."
+        )
+
+    try:
+
+        parsed = urlsplit(target)
+
+        scheme = parsed.scheme.lower()
+
+        if scheme not in {"http", "https"}:
+
+            return reject(
+                "Redirect target must use HTTP or HTTPS."
+            )
+
+        if not parsed.netloc or not parsed.hostname:
+
+            return reject(
+                "Redirect target has no valid hostname."
+            )
+
+        if (
+            parsed.username is not None
+            or parsed.password is not None
+            or "@" in parsed.netloc
+        ):
+
+            return reject(
+                "Redirect target contains embedded "
+                "credentials."
+            )
+
+        if "%" in parsed.netloc:
+
+            return reject(
+                "Encoded or scoped redirect authorities "
+                "are not permitted."
+            )
+
+        hostname = normalize_seed_hostname(
+            parsed.hostname
+        )
+
+        if not hostname:
+
+            return reject(
+                "Redirect hostname is empty."
+            )
+
+        port = parsed.port
+
+        if port is not None and not 1 <= port <= 65535:
+
+            return reject(
+                "Redirect target contains an invalid port."
+            )
+
+        if parsed.netloc.endswith(":"):
+
+            return reject(
+                "Redirect target contains an empty port."
+            )
+
+        try:
+
+            literal_address = ipaddress.ip_address(
+                hostname
+            )
+
+        except ValueError:
+
+            literal_address = None
+
+        if literal_address is not None:
+
+            classification = (
+                classify_seed_network_address(
+                    str(literal_address)
+                )
+            )
+
+            if classification.get("is_safe") is not True:
+
+                return reject(
+                    "Redirect target contains an unsafe "
+                    "literal network address."
+                )
+
+            hostname = str(literal_address)
+
+        else:
+
+            hostname = hostname.rstrip(".")
+
+            ascii_hostname = hostname.encode(
+                "idna"
+            ).decode("ascii").lower()
+
+            labels = ascii_hostname.split(".")
+
+            if (
+                not ascii_hostname
+                or len(ascii_hostname) > 253
+                or any(
+                    not label
+                    or len(label) > 63
+                    or label.startswith("-")
+                    or label.endswith("-")
+                    or any(
+                        character not in
+                        "abcdefghijklmnopqrstuvwxyz0123456789-"
+                        for character in label
+                    )
+                    for label in labels
+                )
+            ):
+
+                return reject(
+                    "Redirect target contains an invalid "
+                    "DNS hostname."
+                )
+
+            hostname = ascii_hostname
+
+        authority = (
+            f"[{hostname}]"
+            if ":" in hostname
+            else hostname
+        )
+
+        default_port = (
+            443 if scheme == "https" else 80
+        )
+
+        if port is not None and port != default_port:
+
+            authority = f"{authority}:{port}"
+
+        normalized_target = (
+            f"{scheme}://{authority}"
+            f"{parsed.path or '/'}"
+        )
+
+        if parsed.query:
+
+            normalized_target += (
+                f"?{parsed.query}"
+            )
+
+    except (ValueError, UnicodeError):
+
+        return reject(
+            "Redirect target contains an invalid URL "
+            "or hostname."
+        )
+
+    return SeedEligibilityEvidence(
+        check="redirect_target_validation",
+        passed=True,
+        reason_code=(
+            SeedEligibilityReasonCode.NETWORK_CHECK_REQUIRED
+        ),
+        details={
+            "normalized_target": normalized_target,
+            "scheme": scheme,
+            "hostname": hostname,
+            "port": (
+                port if port is not None else default_port
+            ),
+            "literal_ip": literal_address is not None,
+            "network_checked": False,
+            "redirect_authorized": False,
+        },
     )
 
 
@@ -2473,6 +2746,7 @@ def explain_seed_eligibility_validation_v1(
             "fall back from unsupported HEAD requests to minimal ranged GET requests",
             "reject targets when no safety-approved address is reachable",
             "preserve redirect safety as the next eligibility decision",
+            "validate absolute redirect destinations without network access",
         ],
         "future_validation_capabilities": [
             "seed control-state validation",
@@ -2535,4 +2809,5 @@ __all__ = [
     "DEFAULT_REACHABILITY_USER_AGENT",
     "build_reachable_seed_eligibility_result",
     "probe_seed_target_reachability",
-    "validate_seed_target_reachability",]
+    "validate_seed_target_reachability",
+    "validate_seed_redirect_target",]

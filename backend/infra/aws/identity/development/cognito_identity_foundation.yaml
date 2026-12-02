@@ -1,0 +1,207 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: LinkCraftor Development Cognito identity foundation
+
+Parameters:
+  CallbackUrl:
+    Type: String
+    Description: Development OAuth callback URL
+    Default: http://localhost:3000/auth/callback
+
+  LogoutUrl:
+    Type: String
+    Description: Development logout return URL
+    Default: http://localhost:3000/
+
+  ManagedDomainPrefix:
+    Type: String
+    Description: Globally unique Cognito prefix domain
+    AllowedPattern: '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$'
+
+  PasskeyRelyingPartyId:
+    Type: String
+    Description: Frozen Development WebAuthn relying-party ID
+    Default: auth.dev.linkcraftor.com
+
+Resources:
+  DevelopmentUserPool:
+    Type: AWS::Cognito::UserPool
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      UserPoolName: linkcraftor-development-users
+      UserPoolTier: ESSENTIALS
+      DeletionProtection: ACTIVE
+
+      UsernameAttributes:
+        - email
+
+      AutoVerifiedAttributes:
+        - email
+
+      UsernameConfiguration:
+        CaseSensitive: false
+
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          PasswordHistorySize: 5
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+          TemporaryPasswordValidityDays: 1
+
+        SignInPolicy:
+          AllowedFirstAuthFactors:
+            - PASSWORD
+            - WEB_AUTHN
+
+      WebAuthnRelyingPartyID: !Ref PasskeyRelyingPartyId
+      WebAuthnUserVerification: required
+      WebAuthnFactorConfiguration: SINGLE_FACTOR
+
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+
+      UserAttributeUpdateSettings:
+        AttributesRequireVerificationBeforeUpdate:
+          - email
+
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: false
+
+      EmailConfiguration:
+        EmailSendingAccount: COGNITO_DEFAULT
+
+      VerificationMessageTemplate:
+        DefaultEmailOption: CONFIRM_WITH_CODE
+
+      UserPoolTags:
+        Application: LinkCraftor
+        Environment: development
+        ManagedBy: CloudFormation
+        SecurityDomain: identity-access-account-security
+        DataClassification: security-critical
+
+  DevelopmentWebClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: linkcraftor-development-web
+      UserPoolId: !Ref DevelopmentUserPool
+      GenerateSecret: false
+
+      ExplicitAuthFlows:
+        - ALLOW_USER_AUTH
+
+      AllowedOAuthFlowsUserPoolClient: true
+
+      AllowedOAuthFlows:
+        - code
+
+      AllowedOAuthScopes:
+        - openid
+        - email
+        - profile
+
+      CallbackURLs:
+        - !Ref CallbackUrl
+
+      LogoutURLs:
+        - !Ref LogoutUrl
+
+      SupportedIdentityProviders:
+        - COGNITO
+
+      PreventUserExistenceErrors: ENABLED
+      EnableTokenRevocation: true
+      AuthSessionValidity: 5
+
+      AccessTokenValidity: 15
+      IdTokenValidity: 15
+      RefreshTokenValidity: 1
+
+      TokenValidityUnits:
+        AccessToken: minutes
+        IdToken: minutes
+        RefreshToken: days
+
+      RefreshTokenRotation:
+        Feature: ENABLED
+        RetryGracePeriodSeconds: 10
+
+      ReadAttributes:
+        - email
+        - email_verified
+        - name
+
+      WriteAttributes:
+        - email
+        - name
+
+  DevelopmentManagedDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      Domain: !Ref ManagedDomainPrefix
+      UserPoolId: !Ref DevelopmentUserPool
+      ManagedLoginVersion: 2
+
+  DevelopmentManagedLoginBranding:
+    Type: AWS::Cognito::ManagedLoginBranding
+    DependsOn:
+      - DevelopmentManagedDomain
+    Properties:
+      UserPoolId: !Ref DevelopmentUserPool
+      ClientId: !Ref DevelopmentWebClient
+      UseCognitoProvidedValues: true
+
+Outputs:
+  UserPoolId:
+    Description: Development Cognito user pool ID
+    Value: !Ref DevelopmentUserPool
+
+  UserPoolArn:
+    Description: Development Cognito user pool ARN
+    Value: !GetAtt DevelopmentUserPool.Arn
+
+  UserPoolClientId:
+    Description: Development public web app client ID
+    Value: !Ref DevelopmentWebClient
+
+  ManagedDomainPrefix:
+    Description: Development Cognito managed-domain prefix
+    Value: !Ref ManagedDomainPrefix
+
+  ManagedDomainUrl:
+    Description: Development Cognito managed-login base URL
+    Value:
+      !Join
+        - ''
+        - - 'https://'
+          - !Ref ManagedDomainPrefix
+          - '.auth.'
+          - !Ref 'AWS::Region'
+          - '.amazoncognito.com'
+
+  OidcIssuer:
+    Description: Development Cognito OIDC issuer
+    Value:
+      !Join
+        - ''
+        - - 'https://cognito-idp.'
+          - !Ref 'AWS::Region'
+          - '.amazonaws.com/'
+          - !Ref DevelopmentUserPool
+
+  PasskeyRelyingPartyId:
+    Description: Frozen Development WebAuthn relying-party ID
+    Value: !Ref PasskeyRelyingPartyId
+
+  CallbackUrl:
+    Description: Configured Development OAuth callback URL
+    Value: !Ref CallbackUrl
+
+  FeaturePlan:
+    Description: Cognito user-pool feature plan
+    Value: ESSENTIALS

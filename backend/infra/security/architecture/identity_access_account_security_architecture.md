@@ -6768,3 +6768,468 @@ This closure does not select Cognito, Auth0, WorkOS or another provider. It does
 Provider selection, AWS deployment, data integration, runtime integration, frontend implementation, operational certification and production authorization remain controlled by later gates.
 
 The next architecture item is Phase 2.4. Its requirement tracker must be presented before Phase 2.4 work begins.
+
+## Phase 2.4 - WebAuthn/FIDO2 Passkey-Support Definition
+
+Phase 2.4 defines LinkCraftor passkey architecture, security ceremonies, frontend design, backend boundaries, abuse protection and development-integration requirements.
+
+It records architecture only. It does not create Cognito resources, credentials, sessions, frontend components or production infrastructure.
+
+<!-- PHASE_2_ITEM_2_4_R1_APPROVED_STANDARDS_PURPOSE_AUTHORITY -->
+
+### Approved R1 - Standards, Purpose and Authority
+
+- Requirement ID: `2.4-R1`
+- Status: `APPROVED`
+- Approval authority: `FOUNDER_OWNER`
+- Approval date: `2026-12-01`
+
+LinkCraftor adopts WebAuthn Level 3 and applicable FIDO2 and CTAP requirements for human passkey authentication.
+
+Passkeys authenticate human Customer, Staff and Owner principals. A passkey must never become an API key, plugin credential, runtime-job identity, AWS IAM identity or other machine credential.
+
+LinkCraftor remains the canonical authority for principal identity, workspace membership, roles, permissions, account state, risk state and authorization.
+
+The approved implementation target is provider-managed passkeys through Amazon Cognito User Pools, while preserving a provider-neutral LinkCraftor verification and authorization boundary.
+
+A future LinkCraftor-verified WebAuthn path may be adopted only through a separately approved migration or high-assurance requirement.
+
+<!-- PHASE_2_ITEM_2_4_R2_APPROVED_RP_ORIGIN_ENVIRONMENTS -->
+
+### Approved R2 - RP, Origin and Environment Boundaries
+
+- Requirement ID: `2.4-R2`
+- Status: `APPROVED`
+
+The approved relying-party boundaries are:
+
+- Development RP ID: `auth.dev.linkcraftor.com`
+- Staging RP ID: `auth.staging.linkcraftor.com`
+- Production RP ID: `auth.linkcraftor.com`
+
+Every environment must use an exact trusted-origin allowlist. Wildcard origins and unapproved parent-domain RP IDs are prohibited.
+
+Production must use HTTPS. Development, staging and production must have separate identity resources, credential namespaces, callback allowlists, keys, secrets and passkey registrations.
+
+A credential registered in one environment must never authenticate a principal in another environment.
+
+<!-- PHASE_2_ITEM_2_4_R3_APPROVED_CREDENTIAL_IDENTITY_MODEL -->
+
+### Approved R3 - Credential and Identity Data Model
+
+- Requirement ID: `2.4-R3`
+- Status: `APPROVED`
+
+Passkey user handles must be opaque, stable, environment-specific identifiers. Email addresses, usernames and personal information must not be used as WebAuthn user handles.
+
+Cognito is the intended authority for credential identifiers, public-key material and provider-managed ceremony data.
+
+LinkCraftor may retain only the minimum approved display, audit and risk metadata needed for the Security Centre and Owner Control Tower.
+
+Approved metadata may include a safe credential reference, principal reference, environment, creation time, last-used time, customer-assigned display name and lifecycle state.
+
+Algorithm, transport, signature counter, AAGUID, attestation and backup-state evidence may be retained only when safely exposed by the approved provider.
+
+Unavailable provider evidence must be recorded as `PROVIDER_MANAGED_NOT_EXPOSED` and must not be invented.
+
+LinkCraftor must never collect, transmit or store passkey private keys, device PINs, fingerprints, facial templates or other biometric material.
+
+<!-- PHASE_2_ITEM_2_4_R4_APPROVED_REGISTRATION_CEREMONY -->
+
+### Approved R4 - Registration Ceremony
+
+- Requirement ID: `2.4-R4`
+- Status: `APPROVED`
+
+Passkey registration is permitted only during controlled verified signup or from the authenticated LinkCraftor Security Centre after fresh authentication.
+
+Every registration requires a fresh, short-lived, cryptographically secure, single-use challenge bound to the intended transaction, environment, RP ID, origin, client and principal.
+
+User presence and user verification are required.
+
+The complete provider response must be validated before the credential is associated with the LinkCraftor principal.
+
+Duplicate credential registration, reused challenges, mismatched principals, mismatched origins and cross-environment registration must fail securely.
+
+Successful registration, failed registration, duplicate attempts, cancellation and security-policy rejection require privacy-safe audit evidence.
+
+Successful addition of a passkey requires a customer security notification.
+
+<!-- PHASE_2_ITEM_2_4_R5_APPROVED_AUTHENTICATION_CEREMONY -->
+
+### Approved R5 - Authentication Ceremony
+
+- Requirement ID: `2.4-R5`
+- Status: `APPROVED`
+
+LinkCraftor supports account-first and approved usernameless passkey authentication.
+
+Every assertion requires a fresh challenge. Cognito validates the challenge, RP ID hash, trusted origin, signature, user-presence flag and user-verification flag.
+
+After provider validation, the LinkCraftor BFF must independently validate the resulting issuer, audience, signature, expiry, nonce, state and approved authentication context.
+
+One credential must resolve to exactly one canonical LinkCraftor principal in the applicable environment.
+
+A LinkCraftor browser session may be created only after the provider ceremony, token validation, principal mapping, account-state checks and risk checks succeed completely.
+
+<!-- PHASE_2_ITEM_2_4_R6_APPROVED_REPLAY_COUNTER_PROTECTION -->
+
+### Approved R6 - Challenge, Replay and Counter Protection
+
+- Requirement ID: `2.4-R6`
+- Status: `APPROVED`
+
+Registration and assertion challenges must be bound to the transaction, RP ID, trusted origin, client, environment, principal context and intended action.
+
+Expired, reused, cancelled, unknown and mismatched challenges must be rejected.
+
+The LinkCraftor transaction lifetime must not exceed five minutes. Completion must be atomic so concurrent attempts cannot consume one transaction successfully more than once.
+
+Signature counters are risk evidence rather than conclusive proof because synchronized multi-device passkeys may not provide traditional monotonic-counter behavior.
+
+A suspected cloned credential may trigger credential suspension, session revocation, customer notification, controlled recovery and account-takeover containment.
+
+<!-- PHASE_2_ITEM_2_4_R7_APPROVED_VERIFICATION_ASSURANCE -->
+
+### Approved R7 - User Verification and Assurance
+
+- Requirement ID: `2.4-R7`
+- Status: `APPROVED`
+
+The target passkey policy requires both user presence and user verification.
+
+The approved internal assurance mapping is:
+
+- `LC-ASSURANCE-1`: password or federated authentication without confirmed strong MFA.
+- `LC-ASSURANCE-2`: verified passkey or password combined with approved MFA.
+- `LC-ASSURANCE-3-CANDIDATE`: verified device-bound hardware authentication with approved attestation and policy evidence.
+
+Cognito-managed passkeys do not automatically establish `LC-ASSURANCE-3-CANDIDATE`.
+
+Maximum step-up freshness is:
+
+- Five minutes for critical Owner and Staff operations.
+- Ten minutes for customer security, billing and recovery operations.
+- Thirty minutes for other approved sensitive operations.
+
+A lower-assurance session must never satisfy an operation requiring a higher assurance level.
+
+<!-- PHASE_2_ITEM_2_4_R8_APPROVED_ATTESTATION_TRUST -->
+
+### Approved R8 - Attestation and Authenticator Trust
+
+- Requirement ID: `2.4-R8`
+- Status: `APPROVED`
+
+Customer passkeys use a privacy-minimizing default attestation policy.
+
+Stronger Staff or Owner authenticator requirements require a separately certified verification path when the managed provider cannot enforce the necessary attestation policy.
+
+Only explicitly approved attestation formats and trust sources may be accepted by a future LinkCraftor verifier.
+
+An authenticator model, AAGUID, transport type or marketing certification must never grant workspace membership, administrative privilege or Owner authority by itself.
+
+<!-- PHASE_2_ITEM_2_4_R9_APPROVED_DISCOVERABLE_CONDITIONAL_UI -->
+
+### Approved R9 - Discoverable Credentials and Conditional UI
+
+- Requirement ID: `2.4-R9`
+- Status: `APPROVED`
+
+Discoverable credentials, browser autofill and conditional mediation may be offered only after safe capability detection.
+
+Unsupported, unavailable, cancelled and timed-out passkey operations must preserve safe alternatives.
+
+Email-and-password, Google and explicit passkey controls remain available according to the approved frontend order.
+
+Credential selection, error wording and fallback behavior must not disclose whether an account, email address, passkey or authentication factor exists.
+
+<!-- PHASE_2_ITEM_2_4_R10_APPROVED_SYNCED_DEVICE_CROSS_DEVICE -->
+
+### Approved R10 - Synced, Device-Bound and Cross-Device Passkeys
+
+- Requirement ID: `2.4-R10`
+- Status: `APPROVED`
+
+LinkCraftor supports approved synchronized passkeys and device-bound passkeys.
+
+Cross-device and hybrid authentication must use certified browser, operating-system and FIDO mechanisms. LinkCraftor must not create an independent QR-code authentication protocol.
+
+Backup eligibility and backup-state changes are risk signals when exposed by the provider.
+
+When that evidence is unavailable, it must be recorded as provider-managed and unavailable rather than inferred.
+
+LinkCraftor authorization and principal identity must remain independent of Apple, Google, Microsoft or another passkey synchronization provider.
+
+<!-- PHASE_2_ITEM_2_4_R11_APPROVED_CREDENTIAL_LIFECYCLE -->
+
+### Approved R11 - Credential Lifecycle and Lost-Device Response
+
+- Requirement ID: `2.4-R11`
+- Status: `APPROVED`
+
+A customer may add, name, list, use and remove multiple passkeys through the Security Centre.
+
+The interface may display a safe customer-assigned name, creation time, last-used time, lifecycle state and provider-exposed device information.
+
+Removing a passkey requires fresh step-up authentication.
+
+LinkCraftor must prevent removal of the final usable authentication method unless another verified method has already been established.
+
+Lost-device response must support credential revocation, relevant session revocation, customer notification, heightened monitoring and controlled account recovery.
+
+<!-- PHASE_2_ITEM_2_4_R12_APPROVED_METHOD_COEXISTENCE -->
+
+### Approved R12 - Password, Google, Passkey and Recovery Coexistence
+
+- Requirement ID: `2.4-R12`
+- Status: `APPROVED`
+
+LinkCraftor supports approved email-and-password, Google, passkey, MFA and recovery methods without forcing a customer into one method.
+
+Adding, linking, unlinking or removing an authentication method requires the applicable fresh step-up authentication.
+
+Recovery must not silently downgrade account security, bypass factor-removal controls or become a general authenticated session.
+
+Google identity binding remains separate from passkey ownership.
+
+Matching email addresses must never cause automatic account merging or automatic Google-account linking.
+
+<!-- PHASE_2_ITEM_2_4_R13_APPROVED_ABUSE_PRIVACY_ATO -->
+
+### Approved R13 - Abuse, Privacy and Account-Takeover Protection
+
+- Requirement ID: `2.4-R13`
+- Status: `APPROVED`
+
+Registration, assertion, recovery, account-linking and credential-management endpoints require layered rate limits and abuse controls.
+
+Protection may combine Cognito controls, AWS WAF, LinkCraftor transaction controls, session controls and the LinkCraftor risk engine.
+
+Detection cases include challenge flooding, replay, suspicious enrollment, abnormal credential use, repeated verification failure, credential anomalies, device anomalies and coordinated account-takeover activity.
+
+Logs must not contain raw challenges, credential public-key objects, authentication responses, tokens, cookies, private keys, biometrics or unnecessary credential identifiers.
+
+Confirmed abuse may trigger delay, throttling, transaction cancellation, step-up, credential suspension, session revocation, temporary restriction and incident containment.
+
+Safe aggregate passkey health, abuse and containment evidence must be supplied to the Owner Control Tower.
+
+<!-- PHASE_2_ITEM_2_4_R14_APPROVED_FRONTEND_DESIGN -->
+
+### Approved R14 - Complete Frontend Passkey Design
+
+- Requirement ID: `2.4-R14`
+- Status: `APPROVED`
+
+The primary sign-in interface must display authentication methods in this exact order:
+
+1. Email address and password.
+2. `Continue with Google`.
+3. `Sign in with a passkey`.
+
+Email-and-password is the first and primary visible method. Google is second. Passkey authentication is third.
+
+Conditional passkey capability must not silently reorder these visible methods.
+
+The complete frontend design includes:
+
+- Email-and-password signup and sign-in.
+- Google signup and sign-in.
+- Explicit passkey sign-in.
+- Create-passkey onboarding after controlled account verification.
+- Security Centre passkey listing and management.
+- Add, name, rename and remove passkey interfaces.
+- Use-another-device and certified QR or hybrid flows.
+- Lost-device and credential-containment guidance.
+- Step-up prompts for sensitive operations.
+- Safe cancellation, timeout, unsupported-browser and unavailable-authenticator states.
+- Loading, success, failure, retry and provider-unavailable states.
+- Enumeration-safe messages.
+- Customer security notifications.
+- Recovery paths that do not bypass security policy.
+
+Every authentication and passkey interface must meet WCAG 2.2 Level AA requirements, including keyboard operation, visible focus, accessible names, adequate contrast and screen-reader status announcements.
+
+<!-- PHASE_2_ITEM_2_4_R15_APPROVED_BACKEND_SCALE_TOPOLOGY -->
+
+### Approved R15 - Backend, Session, Scale and Topology Boundaries
+
+- Requirement ID: `2.4-R15`
+- Status: `APPROVED`
+
+The approved browser topology is:
+
+1. The customer starts authentication through the LinkCraftor frontend.
+2. Cognito manages the approved passkey ceremony.
+3. Authorization Code Flow with PKCE returns to the LinkCraftor BFF.
+4. The BFF validates the response and maps it to one canonical principal.
+5. Tokens remain in approved server-side custody.
+6. The browser receives only the approved secure, HttpOnly, SameSite session cookie.
+
+Ordinary authenticated API requests must use the validated LinkCraftor session and must not call Cognito on every request.
+
+The BFF must support horizontal scaling, bounded retries, JWKS caching, idempotent callback processing, distributed transaction protection, quota monitoring and load testing for thousands of simultaneous users.
+
+New registration, new login and sensitive step-up must fail securely when required identity dependencies are unavailable.
+
+An already valid low-risk session may continue within its approved lifetime during a bounded provider disruption. Expired sessions must not be extended when secure refresh is unavailable.
+
+The intended AWS topology is:
+
+- Development: AWS `DEVELOPMENT` account, `eu-west-1`, Cognito Essentials and `auth.dev.linkcraftor.com`.
+- Staging: separate identity environment and resources.
+- Production primary: `eu-west-1`, intended Cognito Plus and `auth.linkcraftor.com`.
+- Recovery: intended `eu-central-1`, subject to separate recovery, KMS, capacity and cost approval.
+
+Runtime, database and complete application wiring remain governed by Phase 17.
+
+Development provisioning may begin only after the formal Phase 2.1 provider-decision record is superseded consistently.
+
+<!-- PHASE_2_ITEM_2_4_R16_VALIDATED_ARCHITECTURE_COMPLETE -->
+
+### Approved R16 - Phase 2.4 Validation and Closure
+
+- Requirement ID: `2.4-R16`
+- Status: `APPROVED`
+- Approval authority: `FOUNDER_OWNER`
+- Approval date: `2026-12-01`
+- Validation status: `PASSED`
+- Phase 2.4 status: `ARCHITECTURE_COMPLETE`
+- Completion scope: `PHASE_2_4_ARCHITECTURE_ONLY`
+
+Validation confirms that R1 through R15 define:
+
+- Standards, purpose and authority.
+- RP IDs, origins and environment isolation.
+- Credential and identity data boundaries.
+- Registration and authentication ceremonies.
+- Challenge, replay, counter and clone protection.
+- User verification and assurance levels.
+- Attestation and authenticator trust.
+- Discoverable credentials and conditional UI.
+- Synchronized, device-bound and cross-device passkeys.
+- Credential lifecycle and lost-device containment.
+- Password, Google, passkey and recovery coexistence.
+- Abuse, privacy and account-takeover protection.
+- Complete frontend authentication and passkey design.
+- Backend, BFF, session, scale and AWS topology boundaries.
+
+The approved visible sign-in order is permanently recorded as:
+
+1. Email address and password.
+2. Continue with Google.
+3. Sign in with a passkey.
+
+Phase 2.4 created no Cognito user pool, passkey credential, AWS resource, backend route, browser session, frontend component or production deployment.
+
+Phase 2.4 authorized no new charges.
+
+Phase 2.4 is complete at architecture scope.
+
+#### Phase 2.4 Integration Gate
+
+- Integration required: `YES`
+- Integration timing: `NEXT`
+- First environment: `DEVELOPMENT_ONLY`
+- AWS account: `LinkCraftor DEVELOPMENT`
+- Primary Region: `eu-west-1`
+- Intended provider: `AMAZON_COGNITO_USER_POOLS`
+- Intended development plan: `ESSENTIALS`
+- Runtime and database integration: `DEFERRED_TO_PHASE_17`
+- Production authorization: `BLOCKED`
+- Immediate next action: `SUPERSEDE_PHASE_2_1_PROVIDER_GATE_AND_PROVISION_DEVELOPMENT_COGNITO`
+
+Before provisioning, the earlier Phase 2.1 deferred-provider record must be formally superseded so the repository contains one consistent provider decision.
+
+## Phase 2.1 Provider Selection Supersession - Amazon Cognito User Pools
+
+<!-- PHASE_2_ITEM_2_1_PROVIDER_SELECTION_SUPERSEDED_AMAZON_COGNITO -->
+
+### Canonical Provider Decision
+
+- Amendment status: APPROVED
+- Approval authority: FOUNDER_OWNER
+- Approval date: 2026-12-02
+- Historical decision: PROVIDER_DECISION_DEFERRED
+- Historical decision date: 2026-11-03
+- New governing decision: PROVIDER_APPROVED
+- Selected provider: AMAZON_COGNITO_USER_POOLS
+- Selection scope: INTERACTIVE_HUMAN_IDENTITY
+- First deployment environment: DEVELOPMENT_ONLY
+- Development AWS account: LinkCraftor DEVELOPMENT
+- Development AWS account ID: 569539927870
+- Primary Region: eu-west-1
+- Recovery Region: eu-central-1
+- Development feature plan: ESSENTIALS
+- Intended production feature plan: PLUS
+- Production authorization: BLOCKED
+
+This amendment supersedes the deferred provider outcome recorded by the original Phase 2.1 closure. The original evidence remains preserved as immutable historical evidence and no longer represents the current provider decision.
+
+Amazon Cognito User Pools is the approved managed identity provider for LinkCraftor Customer, Staff and Owner interactive authentication.
+
+Cognito authenticates users and manages approved authentication ceremonies. LinkCraftor remains the canonical authority for principal identifiers, workspace membership, roles, permissions, billing entitlements, account state, risk state and application authorization.
+
+Cognito does not replace AWS IAM Identity Center, AWS IAM roles, WordPress installation principals, API credentials, runtime-job identities or internal service identities.
+
+### Approved Authentication Methods
+
+The approved customer-facing sign-in order remains:
+
+1. Email address and password.
+2. Continue with Google.
+3. Sign in with a passkey.
+
+Development must support email-and-password authentication first.
+
+Google federation is approved through a Google OAuth client using only the approved openid, email and profile scopes. Google credentials have not yet been registered.
+
+Passkeys are approved through Cognito choice-based WebAuthn authentication on the Essentials plan. Passkeys authenticate human principals only and must never become API keys or machine credentials.
+
+Automatic account merging based only on matching email addresses remains prohibited.
+
+### Approved Development Topology
+
+The first implementation target is a separate Development Cognito user pool in the LinkCraftor DEVELOPMENT AWS account and eu-west-1 Region.
+
+The intended Development authentication domain is auth.dev.linkcraftor.com.
+
+Development must remain isolated from staging and production. Users, passkeys, tokens, app clients, callback URLs, keys, secrets and test data must not cross environment boundaries.
+
+The Development pool must be represented through version-controlled infrastructure as code. Manual console-only production configuration is prohibited.
+
+The application must use Authorization Code Flow with PKCE and the approved LinkCraftor BFF session boundary.
+
+Cognito tokens must not be stored in browser local storage. Ordinary application API requests must use the approved LinkCraftor session and must not call Cognito for every request.
+
+### Scale and Availability Decision
+
+Cognito is selected as the managed authentication layer for the required thousands of simultaneous users.
+
+Before production, LinkCraftor must complete quota review, load testing, throttling behavior, retry policy, callback idempotency, provider-health monitoring, recovery testing and capacity evidence.
+
+Production Plus and multi-Region recovery remain intended architecture only. They are not created or authorized by this amendment.
+
+### Security and Cost Boundaries
+
+Cognito Essentials is approved for Development because it supports password authentication, social federation, managed login, passkeys, session management and step-up authentication.
+
+Production Plus remains intended because it adds advanced threat-protection capabilities. Final production activation requires a later explicit gate.
+
+This amendment creates no AWS resources and incurs no charges.
+
+Development resource creation is the next authorized implementation step, subject to infrastructure-as-code review, least privilege, tagging, budget controls and verification that commands target AWS account 569539927870.
+
+Google Cloud credentials, custom-domain certificates, DNS changes, email-sending configuration, production resources and recovery-region resources require their applicable later steps.
+
+### Integration Gate
+
+- Architecture provider gate: APPROVED
+- Development provider: AMAZON_COGNITO_USER_POOLS
+- Development plan: ESSENTIALS
+- Development Region: eu-west-1
+- Development provisioning: AUTHORIZED_NEXT
+- Runtime and database wiring: DEFERRED_TO_PHASE_17
+- Production deployment: BLOCKED
+- Recovery-region deployment: BLOCKED
+- Immediate next action: CREATE_VERSIONED_DEVELOPMENT_COGNITO_IAC_AND_DEPLOY_TO_DEVELOPMENT_ACCOUNT

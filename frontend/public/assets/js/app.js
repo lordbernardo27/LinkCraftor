@@ -6674,6 +6674,8 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   btnConnectDomain.addEventListener("click", async () => {
+    // F01_DUPLICATE_SUBMISSION_GUARD
+    if (btnConnectDomain.disabled) return;
     const customWorkspaceName = String(
       workspaceNameInput?.value || ""
     ).trim();
@@ -6752,6 +6754,10 @@ document.addEventListener("DOMContentLoaded", () => {
       : hostname;
     const siteUrl = parsedWebsite.origin + "/";
 
+    const previousButtonText = btnConnectDomain.textContent;
+    btnConnectDomain.disabled = true;
+    btnConnectDomain.textContent = "Connecting...";
+
     try {
       const res = await fetch(
         `${window.LINKCRAFTOR_API_BASE}/api/site/workspace/connect_domain`,
@@ -6770,7 +6776,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
       const data = await res.json();
 
-      if (!data.ok) {
+      if (!res.ok || !data.ok) {
         alert("Could not connect domain");
         return;
       }
@@ -6829,7 +6835,14 @@ document.addEventListener("DOMContentLoaded", () => {
         });
     } catch (err) {
       console.error(err);
-      alert("Server connection failed");
+      alert(
+        "We couldn\'t complete or confirm the workspace connection. " +
+        "Check your internet connection and verify the workspace " +
+        "status before trying again."
+      );
+    } finally {
+      btnConnectDomain.disabled = false;
+      btnConnectDomain.textContent = previousButtonText;
     }
   });
 });

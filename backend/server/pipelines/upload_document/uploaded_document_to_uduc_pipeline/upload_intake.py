@@ -97,6 +97,7 @@ async def run_upload_intake(
     workspace_id: str,
     file: UploadFile,
     dependencies: UploadIntakeDependencies,
+    protected_execution=None,
 ) -> Dict[str, Any]:
     """
     Execute the canonical Pipeline 2 upload-intake boundary.
@@ -146,6 +147,27 @@ async def run_upload_intake(
             detail="workspace_id is invalid.",
         ) from None
 
+    # Protected execution is explicit; never inferred from the request.
+    # Journal existence, current PREPARED state, content equivalence,
+    # and workspace-lock ownership require separate transaction wiring.
+    if protected_execution is not None:
+        from backend.server.pipelines.upload_document.protected_upload_execution import (
+            ProtectedUploadExecution,
+        )
+
+        if not isinstance(
+            protected_execution,
+            ProtectedUploadExecution,
+        ):
+            raise RuntimeError(
+                "Invalid protected upload execution contract."
+            )
+
+        if protected_execution.workspace_id != normalized_workspace_id:
+            raise RuntimeError(
+                "Protected upload workspace identity mismatch."
+            )
+
     # Read at most one byte beyond the canonical limit so oversized
     # uploads can be rejected without unbounded application-memory reads.
     raw = await file.read(MAX_UPLOAD_BYTES + 1)
@@ -176,17 +198,29 @@ async def run_upload_intake(
 
     try:
         try:
+            storage_kwargs = {
+                "preview_html": str(preview.get("html") or ""),
+                "preview_text": str(preview.get("text") or ""),
+            }
+
+            if protected_execution is not None:
+                storage_kwargs["reserved_identity"] = (
+                    protected_execution.reserved_identity
+                )
+
             metadata = dependencies.store_and_index(
                 normalized_workspace_id,
                 file,
                 raw,
-                preview_html=str(preview.get("html") or ""),
-                preview_text=str(preview.get("text") or ""),
+                **storage_kwargs,
             )
         except Exception:
             # A storage exception may occur after the registry commit.
             # Only a published, transaction-local identity permits rollback.
             committed = receipt["identity"]
+            if protected_execution is not None:
+                # Preserve source/registry evidence for reconciliation.
+                raise
             if committed is not None:
                 try:
                     dependencies.rollback_committed_upload(
@@ -257,6 +291,68 @@ async def run_upload_intake(
                 f"{stored_path}"
             )
 
+        if protected_execution is not None:
+            # A published receipt proves source + registry commitment.
+            # An allocated identity alone is not commit evidence.
+            reserved = protected_execution.reserved_identity
+
+            if committed_identity != (
+                reserved.document_id,
+                reserved.stored_name,
+            ):
+                raise RuntimeError(
+                    "Protected source commit receipt does not match "
+                    "the reserved transaction identity."
+                )
+
+            if (
+                returned_document_id != reserved.document_id
+                or returned_stored_name != reserved.stored_name
+            ):
+                raise RuntimeError(
+                    "Protected source metadata does not match "
+                    "the reserved transaction identity."
+                )
+
+            if stored_path.stat().st_size != len(raw):
+                raise RuntimeError(
+                    "Protected stored source byte count does not "
+                    "match the uploaded payload."
+                )
+
+            from backend.server.pipelines.upload_document.upload_recovery_journal_store import (
+                advance_upload_recovery_journal,
+            )
+            from backend.server.pipelines.upload_document.upload_recovery_journal_contract import (
+                PREPARED,
+                SOURCE_COMMITTED,
+            )
+
+            project_root = Path(__file__).resolve().parents[5]
+
+            if not (
+                project_root / "backend/server/main.py"
+            ).is_file():
+                raise RuntimeError(
+                    "Protected upload project root is invalid."
+                )
+
+            updated_journal = advance_upload_recovery_journal(
+                project_root=project_root,
+                workspace_id=normalized_workspace_id,
+                content_hash=protected_execution.content_hash,
+                transaction_id=protected_execution.transaction_id,
+                expected_state=PREPARED,
+                next_state=SOURCE_COMMITTED,
+                document_id=reserved.document_id,
+                stored_name=reserved.stored_name,
+            )
+
+            if updated_journal.get("state") != SOURCE_COMMITTED:
+                raise RuntimeError(
+                    "Protected source journal transition failed."
+                )
+
         extraction_result = extract_upload_document_v1(
             stored_path
         )
@@ -301,6 +397,10 @@ async def run_upload_intake(
         )
 
     except Exception as intake_exc:
+        if protected_execution is not None:
+            # Protected transactions never automatically delete
+            # committed source or registry evidence.
+            raise
         if not document_id or not stored_name:
             raise RuntimeError(
                 "Upload intake failed after storage commit, but "

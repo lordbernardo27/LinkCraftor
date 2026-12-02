@@ -1,4 +1,4 @@
-﻿"""
+"""
 Canonical Upload Document Coordinator
 
 Dependency-aware execution:
@@ -16,6 +16,7 @@ downstream branches using the Pipeline 2 result.
 """
 
 from __future__ import annotations
+from pathlib import Path
 
 from typing import Any, Dict
 
@@ -72,6 +73,7 @@ async def run_upload_document(
     workspace_id: str,
     file: UploadFile,
     dependencies: UploadIntakeDependencies,
+    protected_execution=None,
 ) -> Dict[str, Any]:
     """
     Canonical top-level Upload Document entry point.
@@ -86,6 +88,7 @@ async def run_upload_document(
         workspace_id=workspace_id,
         file=file,
         dependencies=dependencies,
+        protected_execution=protected_execution,
     )
 
     if not isinstance(pipeline_2, dict):
@@ -276,6 +279,35 @@ async def run_upload_document(
     # Canonical U8 UDUC construction + persistence.
     # ------------------------------------------------------------
 
+    if protected_execution is not None:
+        from backend.server.pipelines.upload_document.content_identity_gate import (
+            canonical_upload_content_hash,
+        )
+
+        reserved = protected_execution.reserved_identity
+
+        if (
+            protected_execution.workspace_id != normalized_workspace_id
+            or document_id != reserved.document_id
+            or _required_string(
+                document_metadata,
+                "stored_name",
+            ) != reserved.stored_name
+        ):
+            raise RuntimeError(
+                "Protected UDUC source identity does not match "
+                "the reserved upload transaction."
+            )
+
+        if (
+            canonical_upload_content_hash(normalized_content.text)
+            != protected_execution.content_hash
+        ):
+            raise RuntimeError(
+                "Protected UDUC normalized content hash "
+                "does not match the reserved content hash."
+            )
+
     uduc_result = build_and_write_uduc_from_normalized_content(
         normalized_content=normalized_content,
         workspace_id=normalized_workspace_id,
@@ -308,6 +340,79 @@ async def run_upload_document(
             "UDUC builder/writer result does not contain "
             "serialized UDUC."
         )
+
+    if protected_execution is not None:
+        # Verify the actual persisted UDUC before acknowledging commit.
+        from backend.server.stores.uploaded_document_unified_content import (
+            read_uduc,
+            uduc_output_path,
+        )
+
+        expected_uduc_path = uduc_output_path(
+            normalized_workspace_id,
+            document_id,
+        )
+
+        returned_uduc_path = uduc_result.get("uduc_path")
+
+        if (
+            not isinstance(returned_uduc_path, str)
+            or Path(returned_uduc_path).resolve()
+            != expected_uduc_path.resolve()
+            or not expected_uduc_path.is_file()
+        ):
+            raise RuntimeError(
+                "Protected UDUC persistence path verification failed."
+            )
+
+        persisted_uduc = read_uduc(
+            normalized_workspace_id,
+            document_id,
+        )
+
+        if (
+            not isinstance(persisted_uduc, dict)
+            or persisted_uduc != uduc
+        ):
+            raise RuntimeError(
+                "Persisted protected UDUC verification failed."
+            )
+
+    if protected_execution is not None:
+        # UDUC writer has returned success and serialized content.
+        # Preserve the journal if a later convergence stage fails.
+        from backend.server.pipelines.upload_document.upload_recovery_journal_contract import (
+            SOURCE_COMMITTED,
+            UDUC_COMMITTED,
+        )
+        from backend.server.pipelines.upload_document.upload_recovery_journal_store import (
+            advance_upload_recovery_journal,
+        )
+
+        project_root = Path(__file__).resolve().parents[4]
+
+        if not (
+            project_root / "backend/server/main.py"
+        ).is_file():
+            raise RuntimeError(
+                "Protected UDUC project root is invalid."
+            )
+
+        updated_journal = advance_upload_recovery_journal(
+            project_root=project_root,
+            workspace_id=normalized_workspace_id,
+            content_hash=protected_execution.content_hash,
+            transaction_id=protected_execution.transaction_id,
+            expected_state=SOURCE_COMMITTED,
+            next_state=UDUC_COMMITTED,
+            document_id=protected_execution.reserved_identity.document_id,
+            stored_name=protected_execution.reserved_identity.stored_name,
+        )
+
+        if updated_journal.get("state") != UDUC_COMMITTED:
+            raise RuntimeError(
+                "Protected UDUC journal transition failed."
+            )
 
     # ------------------------------------------------------------
     # Canonical Uploaded Document -> permanent UUCD convergence.
@@ -377,6 +482,42 @@ async def run_upload_document(
             "Uploaded Document UUCD convergence did not complete."
         )
 
+    if protected_execution is not None:
+        # The canonical convergence function has returned its
+        # required successful completion status.
+        from backend.server.pipelines.upload_document.upload_recovery_journal_contract import (
+            UDUC_COMMITTED,
+            CONVERGENCE_COMPLETED,
+        )
+        from backend.server.pipelines.upload_document.upload_recovery_journal_store import (
+            advance_upload_recovery_journal,
+        )
+
+        project_root = Path(__file__).resolve().parents[4]
+
+        if not (
+            project_root / "backend/server/main.py"
+        ).is_file():
+            raise RuntimeError(
+                "Protected convergence project root is invalid."
+            )
+
+        updated_journal = advance_upload_recovery_journal(
+            project_root=project_root,
+            workspace_id=normalized_workspace_id,
+            content_hash=protected_execution.content_hash,
+            transaction_id=protected_execution.transaction_id,
+            expected_state=UDUC_COMMITTED,
+            next_state=CONVERGENCE_COMPLETED,
+            document_id=protected_execution.reserved_identity.document_id,
+            stored_name=protected_execution.reserved_identity.stored_name,
+        )
+
+        if updated_journal.get("state") != CONVERGENCE_COMPLETED:
+            raise RuntimeError(
+                "Protected convergence journal transition failed."
+            )
+
     # Highlight pipeline receives dedicated extracted text.
     # Preview HTML remains compatibility-only because the dedicated
     # extractor's canonical output is plain extracted document content.
@@ -428,6 +569,48 @@ async def run_upload_document(
         and pipeline_1.get("ok") is True
         and pipeline_3.get("ok") is True
     )
+
+    if protected_execution is not None:
+        # Never finalize a partially failed protected upload.
+        # Preserve CONVERGENCE_COMPLETED for recovery.
+        if overall_ok is not True:
+            raise RuntimeError(
+                "Protected upload cannot complete because one or "
+                "more required pipelines failed."
+            )
+
+        from backend.server.pipelines.upload_document.upload_recovery_journal_contract import (
+            CONVERGENCE_COMPLETED,
+            COMPLETED,
+        )
+        from backend.server.pipelines.upload_document.upload_recovery_journal_store import (
+            advance_upload_recovery_journal,
+        )
+
+        project_root = Path(__file__).resolve().parents[4]
+
+        if not (
+            project_root / "backend/server/main.py"
+        ).is_file():
+            raise RuntimeError(
+                "Protected completion project root is invalid."
+            )
+
+        updated_journal = advance_upload_recovery_journal(
+            project_root=project_root,
+            workspace_id=normalized_workspace_id,
+            content_hash=protected_execution.content_hash,
+            transaction_id=protected_execution.transaction_id,
+            expected_state=CONVERGENCE_COMPLETED,
+            next_state=COMPLETED,
+            document_id=protected_execution.reserved_identity.document_id,
+            stored_name=protected_execution.reserved_identity.stored_name,
+        )
+
+        if updated_journal.get("state") != COMPLETED:
+            raise RuntimeError(
+                "Protected upload completion journal transition failed."
+            )
 
     return {
         # ------------------------------------------------------------

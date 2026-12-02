@@ -960,11 +960,67 @@ async def upload_file(
     )
 
     try:
-        internal_result = await run_upload_document(
-            workspace_id=workspace_id,
-            file=file,
-            dependencies=dependencies,
+        # Protected admission remains disabled until integration
+        # regression and an explicit production activation decision.
+        import os
+
+        protected_enabled = (
+            os.environ.get("LINKCRAFTOR_PROTECTED_UPLOAD_V1")
+            == "enabled-after-certification"
         )
+
+        if protected_enabled:
+            from pathlib import Path
+
+            from backend.server.pipelines.upload_document.pre_storage_content_preparation import (
+                MAX_PREPARATION_BYTES,
+                prepare_upload_content_before_commit,
+            )
+            from backend.server.pipelines.upload_document.prepared_upload_reservation import (
+                reserve_prepared_upload_transaction,
+            )
+
+            project_root = Path(__file__).resolve().parents[3]
+
+            if not (
+                project_root / "backend/server/main.py"
+            ).is_file():
+                raise RuntimeError(
+                    "Protected upload project root is invalid."
+                )
+
+            # Bound the read to the verified preparation size.
+            # The coordinator must receive the original file
+            # starting at byte zero.
+            raw = await file.read(MAX_PREPARATION_BYTES + 1)
+            await file.seek(0)
+
+            prepared = prepare_upload_content_before_commit(
+                filename=file.filename,
+                raw=raw,
+            )
+
+            normalized_workspace_id = _ws(workspace_id)
+
+            with reserve_prepared_upload_transaction(
+                project_root=project_root,
+                workspace_id=normalized_workspace_id,
+                normalized_text=prepared.normalized_text,
+                safe_filename=file.filename,
+            ) as protected_execution:
+                internal_result = await run_upload_document(
+                    workspace_id=normalized_workspace_id,
+                    file=file,
+                    dependencies=dependencies,
+                    protected_execution=protected_execution,
+                )
+        else:
+            # Preserve the current HTTP behavior until certification.
+            internal_result = await run_upload_document(
+                workspace_id=workspace_id,
+                file=file,
+                dependencies=dependencies,
+            )
 
         if not isinstance(internal_result, dict):
             raise RuntimeError(

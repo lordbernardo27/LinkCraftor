@@ -1,0 +1,154 @@
+"""Read-only Connected Domain submission evidence classification.
+
+No persistence, API access, job submission, or workflow transitions.
+Expected keys must originate from canonical runtime job mappings.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, is_dataclass
+from typing import Any, Mapping
+
+
+@dataclass(frozen=True)
+class SubmissionEvidenceResult:
+    classification: str
+    expected_stages: int
+    matched_stages: tuple[str, ...]
+    missing_stages: tuple[str, ...]
+    conflicts: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "classification": self.classification,
+            "expected_stages": self.expected_stages,
+            "matched_stages": list(self.matched_stages),
+            "missing_stages": list(self.missing_stages),
+            "conflicts": list(self.conflicts),
+            "connection_completed": False,
+        }
+
+
+def _document(value: Any) -> dict[str, Any]:
+    if isinstance(value, Mapping):
+        return dict(value)
+    if is_dataclass(value) and not isinstance(value, type):
+        return asdict(value)
+    attributes = getattr(value, "__dict__", None)
+    return dict(attributes) if isinstance(attributes, Mapping) else {}
+
+
+def classify_submission_evidence(
+    *,
+    workflow_present: bool,
+    workspace_id: str,
+    expected_keys_by_stage: Mapping[str, str],
+    jobs: Mapping[str, Any],
+    workflow_workspace_id: str | None = None,
+) -> SubmissionEvidenceResult:
+    """Classify persisted evidence without modifying it.
+
+    An incomplete or conflicting result never authorizes submission,
+    retry, recovery transitions, or a green Connected indicator.
+    """
+    if not isinstance(jobs, Mapping):
+        raise TypeError("jobs must be a mapping")
+    if not isinstance(expected_keys_by_stage, Mapping):
+        raise TypeError("expected_keys_by_stage must be a mapping")
+
+    workspace_id = str(workspace_id or "").strip()
+    if not workspace_id:
+        raise ValueError("workspace_id is required")
+
+    stages = tuple(expected_keys_by_stage)
+    keys = tuple(expected_keys_by_stage.values())
+
+    if (
+        not stages
+        or any(not isinstance(s, str) or not s.strip() for s in stages)
+        or any(not isinstance(k, str) or not k.strip() for k in keys)
+        or len(set(keys)) != len(keys)
+    ):
+        raise ValueError("Expected stage identities and keys must be unique and nonempty")
+
+    conflicts: list[str] = []
+    matched: list[str] = []
+
+    if workflow_present and workflow_workspace_id != workspace_id:
+        conflicts.append("workflow_workspace_identity_mismatch")
+
+    if not workflow_present:
+        return SubmissionEvidenceResult(
+            classification="no_workflow" if not jobs else "uncertain",
+            expected_stages=len(stages),
+            matched_stages=(),
+            missing_stages=stages,
+            conflicts=() if not jobs else ("jobs_without_verified_workflow",),
+        )
+
+    for stage, key in expected_keys_by_stage.items():
+        matches = []
+
+        for stored_id, raw in jobs.items():
+            job = _document(raw)
+            metadata = job.get("metadata")
+            metadata = metadata if isinstance(metadata, Mapping) else {}
+            projection = metadata.get("universal_runtime_submission")
+            projection = projection if isinstance(projection, Mapping) else {}
+            canonical = projection.get("canonical_job")
+            canonical = canonical if isinstance(canonical, Mapping) else {}
+
+            if canonical.get("idempotency_key") != key:
+                continue
+
+            quarantine = metadata.get("runtime_recovery_quarantine")
+            quarantine = quarantine if isinstance(quarantine, Mapping) else {}
+            job_id = str(job.get("job_id") or stored_id or "").strip()
+
+            if (
+                str(job.get("status") or "").lower() == "cancelled"
+                and quarantine.get("state") == "quarantined"
+                and quarantine.get("reason") == "invalid_canonical_dependency"
+                and quarantine.get("job_id") == job_id
+            ):
+                continue
+
+            matches.append((job_id, job, canonical))
+
+        if len(matches) > 1:
+            conflicts.append("duplicate_execution_key:" + stage)
+        elif len(matches) == 1:
+            job_id, job, canonical = matches[0]
+            if (
+                not job_id
+                or str(job.get("workspace_id") or "") != workspace_id
+                or str(canonical.get("workspace_id") or "") != workspace_id
+                or str(canonical.get("stage") or "") != stage
+            ):
+                conflicts.append("canonical_identity_mismatch:" + stage)
+            elif str(job.get("status") or "").lower() not in {
+                "pending", "queued", "running", "completed",
+                "failed", "cancelled"
+            }:
+                conflicts.append("invalid_job_status:" + stage)
+            else:
+                matched.append(stage)
+
+    missing = tuple(stage for stage in stages if stage not in matched)
+
+    if conflicts:
+        classification = "conflict"
+    elif not matched:
+        classification = "workflow_only"
+    elif missing:
+        classification = "partial_submission"
+    else:
+        classification = "complete_submission"
+
+    return SubmissionEvidenceResult(
+        classification=classification,
+        expected_stages=len(stages),
+        matched_stages=tuple(matched),
+        missing_stages=missing,
+        conflicts=tuple(conflicts),
+    )
