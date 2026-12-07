@@ -1,4 +1,4 @@
-﻿"""Independent Website Knowledge URL inventory.
+"""Independent Website Knowledge URL inventory.
 
 Reads Site Sources discovery evidence.
 Does not consume Linking Target Site Pages.
@@ -9,24 +9,10 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Mapping
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlsplit
 
 
-NON_HTML_EXTENSIONS = (
-    ".jpg", ".jpeg", ".png", ".gif", ".webp",
-    ".svg", ".pdf", ".xml", ".zip", ".mp4",
-    ".mp3", ".css", ".js",
-)
 
-REVIEW_PREFIXES = {
-    "author", "authors", "reviewers",
-    "category", "categories", "tag", "tags",
-    "topic", "topics", "about", "contact",
-    "privacy", "privacy-policy", "terms",
-    "login", "signup", "account", "search",
-    "faq", "community", "tools",
-    "due-date-calculator", "conception-date",
-}
 
 
 def _normalize_domain(value):
@@ -68,63 +54,8 @@ def _read_url(item):
     return ""
 
 
-def _normalize_url(raw, domain):
-    try:
-        parsed = urlsplit(raw)
-        host = (parsed.hostname or "").lower()
-
-        if (
-            parsed.scheme.lower() not in ("http", "https")
-            or not host
-            or parsed.username
-            or parsed.password
-            or parsed.port not in (None, 80, 443)
-        ):
-            return None, "invalid_url"
-
-        if host.removeprefix("www.") != domain:
-            return None, "external_domain"
-
-        path = parsed.path or "/"
-        normalized_path = path.rstrip("/") or "/"
-
-        key = domain + normalized_path
-        if parsed.query:
-            key += "?" + parsed.query
-
-        normalized_url = urlunsplit((
-            parsed.scheme.lower(),
-            host,
-            path,
-            parsed.query,
-            "",
-        ))
-
-        return (
-            key,
-            normalized_url,
-            parsed,
-        ), None
-
-    except (ValueError, TypeError):
-        return None, "invalid_url"
 
 
-def _classify(parsed):
-    path = parsed.path.lower()
-    first = path.strip("/").split("/")[0]
-
-    if path.rstrip("/").endswith(NON_HTML_EXTENSIONS):
-        return "excluded", "non_html_resource"
-
-    if (
-        path in ("", "/")
-        or first in REVIEW_PREFIXES
-        or parsed.query
-    ):
-        return "review", "requires_content_classification"
-
-    return "candidate", "potential_html_content"
 
 
 def build_website_knowledge_url_inventory(
@@ -133,6 +64,14 @@ def build_website_knowledge_url_inventory(
     workspace_id,
     domain,
 ):
+    """Build v2 inventory using the standalone cleaner only."""
+    import hashlib
+    from urllib.parse import urlsplit
+
+    from backend.server.pipelines.connect_domain.website_knowledge_pipeline.url_cleaner import (
+        classify_knowledge_url,
+    )
+
     workspace_id = str(workspace_id or "").strip()
 
     if not workspace_id:
@@ -155,9 +94,10 @@ def build_website_knowledge_url_inventory(
         raise ValueError("Site Sources records must be a list")
 
     records = {}
+    rejection_evidence = []
     counts = Counter()
 
-    for source in sources:
+    for source_index, source in enumerate(sources):
         if not isinstance(source, Mapping):
             raise ValueError("Invalid source record")
 
@@ -174,63 +114,97 @@ def build_website_knowledge_url_inventory(
         if not isinstance(urls, list):
             raise ValueError("sitemap_urls must be a list")
 
-        for item in urls:
+        for url_index, source_item in enumerate(urls):
             counts["input_count"] += 1
+            raw_url = _read_url(source_item)
 
-            resolved, error = _normalize_url(
-                _read_url(item),
-                domain,
-            )
+            verdict = classify_knowledge_url(raw_url, domain)
 
-            if error:
-                counts[error] += 1
+            if verdict.decision not in (
+                "ACCEPT", "REVIEW", "REJECT"
+            ):
+                raise ValueError("Unexpected cleaner decision")
+
+            occurrence = {
+                "source_index": source_index,
+                "url_index": url_index,
+                "original_url_sha256": hashlib.sha256(
+                    raw_url.encode("utf-8")
+                ).hexdigest(),
+            }
+
+            if not verdict.url:
+                counts["unresolved_rejection_count"] += 1
+                rejection_evidence.append({
+                    **occurrence,
+                    "decision": "REJECT",
+                    "reason": verdict.reason,
+                })
                 continue
 
-            key, url, parsed = resolved
+            parsed = urlsplit(verdict.url)
 
-            if key in records:
+            if (
+                parsed.scheme != "https"
+                or (parsed.hostname or "").lower() != domain
+                or parsed.username
+                or parsed.password
+                or parsed.port is not None
+            ):
+                raise ValueError(
+                    "Cleaner returned an invalid canonical URL"
+                )
+
+            key = verdict.url
+            existing = records.get(key)
+
+            if existing is not None:
                 counts["duplicate_count"] += 1
+                existing["occurrences"].append(occurrence)
 
-                existing = records[key]["url"]
-
-                def preference(value):
-                    parsed_value = urlsplit(value)
-                    return (
-                        parsed_value.scheme == "https",
-                        not (
-                            parsed_value.hostname or ""
-                        ).startswith("www."),
+                if (
+                    existing["decision"] != verdict.decision
+                    or existing["reason"] != verdict.reason
+                    or existing["category"] != verdict.category
+                ):
+                    raise ValueError(
+                        "Conflicting decisions for canonical URL"
                     )
 
-                if preference(url) > preference(existing):
-                    records[key]["url"] = url
-
                 continue
-
-            eligibility, reason = _classify(parsed)
 
             records[key] = {
                 "workspace_id": workspace_id,
                 "domain": domain,
-                "url": url,
+                "url": verdict.url,
                 "normalized_key": key,
-                "eligibility": eligibility,
-                "reason": reason,
+                "decision": verdict.decision,
+                "reason": verdict.reason,
+                "category": verdict.category,
+                "occurrences": [occurrence],
             }
 
     items = sorted(
         records.values(),
-        key=lambda record: record["normalized_key"],
+        key=lambda item: item["normalized_key"],
     )
 
     for item in items:
-        counts[item["eligibility"] + "_count"] += 1
+        counts[
+            item["decision"].lower() + "_count"
+        ] += 1
+
+    counts["unique_count"] = len(items)
 
     return {
-        "schema_version": "website_knowledge_url_inventory_v1",
+        "schema_version": "website_knowledge_url_inventory_v2",
         "workspace_id": workspace_id,
         "domain": domain,
         "source": "site_sources",
+        "classification_authority": (
+            "website_knowledge_pipeline.url_cleaner"
+        ),
         "counts": dict(counts),
         "items": items,
+        "rejection_evidence": rejection_evidence,
     }

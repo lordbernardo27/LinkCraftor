@@ -103,60 +103,137 @@ def _pool(name: str, data_path: Path, meta_path: Optional[Path] = None) -> Dict[
 @router.get("/preflight")
 def rb2_preflight(workspace_id: str = Query(..., description="Workspace scope, e.g. ws_prettiereveryday_com")):
     raw_ws = (workspace_id or "").strip()
+
     if not raw_ws:
         return {"ok": False, "error": "missing_workspace_id"}
 
-    # FIX: run the workspace id through the SAME sanitizer the other endpoints
-    # use, so a value with path separators / traversal can't be interpolated
-    # into the file paths below. Return a soft error (this endpoint's contract)
-    # rather than raising, to preserve the existing response shape.
     try:
         ws = _ws_safe(raw_ws)
     except HTTPException as exc:
         detail = exc.detail if isinstance(exc.detail, dict) else {"error": str(exc.detail)}
         return {"ok": False, **detail}
 
-    # --- Pool file conventions (these match what we've been using) ---
-    # Live-domain (site reader)
-    site_sources = DATA_DIR / f"site_sources_{ws}.json"
-    site_pages = DATA_DIR / f"site_pages_{ws}.json"
-    site_phrase_index = DATA_DIR / f"site_phrase_index_{ws}.json"
+    from backend.server.pipelines.connect_domain.linking_target_pipeline.active_target_set.repository import load_active_target_set
+    from urllib.parse import urlsplit
 
-    # Imported URL pool
-    imported_urls = DATA_DIR / f"imported_urls_{ws}.json"
-    imported_urls_meta = DATA_DIR / f"imported_urls_{ws}.meta.json"
+    try:
+        payload = load_active_target_set(ws)
 
-    # Upload pool (if/when you use it)
-    upload_pool = DATA_DIR / f"upload_pool_{ws}.json"
-    upload_pool_meta = DATA_DIR / f"upload_pool_{ws}.meta.json"
+        if not isinstance(payload, dict):
+            raise ValueError("Invalid ATS payload.")
 
-    # Draft pool (if/when you use it)
-    draft_pool = DATA_DIR / f"draft_pool_{ws}.json"
-    draft_pool_meta = DATA_DIR / f"draft_pool_{ws}.meta.json"
+        if payload.get("workspace_id") != ws:
+            raise ValueError("ATS workspace mismatch.")
 
-    # If you also have any workspace-specific upload phrase index files:
-    upload_phrase_index = DATA_DIR / f"upload_phrase_index_{ws}.json"
-    upload_phrase_index_ws = DATA_DIR / f"upload_phrase_index_ws_{ws}.json"  # kept for compatibility
+        if payload.get("schema_version") != "active_target_set_v1":
+            raise ValueError("Unsupported ATS schema.")
 
-    pools = [
-        _pool("live_domain_sources", site_sources),
-        _pool("live_domain_pages", site_pages),
-        _pool("live_domain_phrase_index", site_phrase_index),
-        _pool("imported_url_pool", imported_urls, imported_urls_meta),
-        _pool("upload_pool", upload_pool, upload_pool_meta),
-        _pool("draft_pool", draft_pool, draft_pool_meta),
-        _pool("upload_phrase_index", upload_phrase_index),
-        _pool("upload_phrase_index_ws", upload_phrase_index_ws),
-    ]
+        items = payload.get("items")
 
-    total = sum(int(p.get("count", 0) or 0) for p in pools)
-    any_exists = any(bool(p.get("exists")) for p in pools)
+        if not isinstance(items, list):
+            raise ValueError("Invalid ATS items.")
 
-    # Hard guard: if workspace has no pool files at all, don't let RB2 run empty
-    if not any_exists:
-        return {"ok": False, "workspace_id": ws, "error": "workspace_not_initialized", "pools": pools}
+        if not items:
+            return {
+                "ok": False,
+                "workspace_id": ws,
+                "error": "active_target_set_empty",
+                "target_ready": False,
+                "pools": []
+            }
 
-    return {"ok": True, "workspace_id": ws, "total_items_across_pools": total, "pools": pools}
+        counts = {"live_domain": 0, "external": 0}
+        identities = set()
+
+        for item in items:
+
+            if not isinstance(item, dict):
+                raise ValueError("Invalid target record.")
+
+            if item.get("workspace_id") != ws:
+                raise ValueError("Foreign workspace target.")
+
+            kind = item.get("target_type")
+
+            if kind not in counts:
+                raise ValueError("Unsupported target category.")
+
+            identity = item.get("target_id")
+
+            if not isinstance(identity, str) or not identity.strip():
+                raise ValueError("Missing target identity.")
+
+            if identity in identities:
+                raise ValueError("Duplicate target identity.")
+
+            identities.add(identity)
+
+            if item.get("target_status") != "active":
+                raise ValueError("Inactive target in ATS.")
+
+            url = item.get("canonical_url")
+
+            if not isinstance(url, str) or not url.strip():
+                raise ValueError("Missing canonical URL.")
+
+            parsed = urlsplit(url)
+
+            if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+                raise ValueError("Invalid canonical target URL.")
+
+            counts[kind] += 1
+
+        recorded = payload.get("active_counts")
+
+        if not isinstance(recorded, dict):
+            raise ValueError("Missing ATS counts.")
+
+        expected = {"total": len(items), **counts}
+
+        for key, value in expected.items():
+
+            actual = recorded.get(key, 0)
+
+            if type(actual) is not int or actual != value:
+                raise ValueError("ATS count mismatch: " + key)
+
+        pools = [
+            {
+                "pool": "canonical_active_target_set",
+                "count": len(items),
+                "exists": True,
+                "source_counts": counts
+            }
+        ]
+
+        return {
+            "ok": True,
+            "workspace_id": ws,
+            "target_ready": True,
+            "readiness_scope": "canonical_target_inventory",
+            "total_items_across_pools": len(items),
+            "active_target_counts": counts,
+            "pools": pools
+        }
+
+    except FileNotFoundError:
+        return {
+            "ok": False,
+            "workspace_id": ws,
+            "target_ready": False,
+            "error": "active_target_set_missing",
+            "pools": []
+        }
+
+    except (ValueError, TypeError, OSError, RuntimeError) as exc:
+        return {
+            "ok": False,
+            "workspace_id": ws,
+            "target_ready": False,
+            "error": "active_target_set_invalid",
+            "detail": str(exc)[:200],
+            "pools": []
+        }
 
 
 def _tokenize(s: str) -> List[str]:

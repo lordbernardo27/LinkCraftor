@@ -1251,54 +1251,11 @@ def enrich_selected_phrase_candidates(
 
 
     package["intelligence_sources"]["semantic_memory"] = {
-
-
-
-
-
-
-        "status": (
-
-
-
-
-
-
-            "completed_with_errors" if failures else "completed"
-
-
-
-
-
-
-        ),
-
-
-
-
-
-
-        "available": failures == 0,
-
-
-
-
-
-
-        "evidence_ids": list(package["evidence_registry"]),
-
-
-
-
-
-
+        "status": "source_unavailable",
+        "available": False,
+        "evidence_ids": [],
         "error_count": failures,
-
-
-
-
-
-
+        "reason": "authoritative_provider_pending",
     }
 
 
@@ -1638,82 +1595,12 @@ def enrich_selected_phrase_candidates(
 
 
     package["intelligence_sources"]["intelligence_graph"] = {
-
-
-
-
-
-
-        "status": (
-
-
-
-
-
-
-            "completed_with_errors" if graph_errors
-
-
-
-
-
-
-            else "concept_retrieval_completed"
-
-
-
-
-
-
-            if graph_executed
-
-
-
-
-
-
-            else "not_executed"
-
-
-
-
-
-
-        ),
-
-
-
-
-
-
-        "available": graph_executed > 0,
-
-
-
-
-
-
+        "status": "source_unavailable",
+        "available": False,
         "evidence_ids": graph_evidence_ids,
-
-
-
-
-
-
         "error_count": graph_errors,
-
-
-
-
-
-
-        "relationship_retrieval_status": "not_implemented",
-
-
-
-
-
-
+        "relationship_retrieval_status": "source_unavailable",
+        "reason": "authoritative_provider_pending",
     }
 
 
@@ -2176,17 +2063,13 @@ def enrich_selected_phrase_candidates(
 
 
             section["semantic_relationship_retrieval_status"] = (
-
-
                 "source_unavailable"
-
-
-                if section.get("concept_relationship_retrieval_status") == "error"
-
-
+                if section.get("concept_relationship_retrieval_status")
+                in ("error", "source_unavailable")
+                else "not_queried"
+                if section.get("concept_relationship_retrieval_status")
+                == "not_queried"
                 else "no_evidence"
-
-
             )
 
 
@@ -2426,14 +2309,7 @@ def enrich_selected_phrase_candidates(
 
 
     graph_source["semantic_relationship_retrieval_status"] = (
-
-
-        "observational_signals_found"
-
-
-        if semantic_signal_count else "no_evidence"
-
-
+        "source_unavailable"
     )
 
 
@@ -4672,6 +4548,30 @@ def enrich_selected_phrase_candidates(
 
 
 
+
+    # H6.9 disconnected provider reporting.
+    # No retrieval is performed at this boundary.
+    _h69_sources = package["intelligence_sources"]
+    _h69_graph = _h69_sources["intelligence_graph"]
+    _h69_reasoning = _h69_sources["reasoning_intelligence"]
+
+    if _h69_graph.get("status") == "source_unavailable":
+        for _h69_field in (
+            "relationship_retrieval_status",
+            "path_retrieval_status",
+            "concept_relationship_retrieval_status",
+        ):
+            if _h69_graph.get(_h69_field) == "not_executed":
+                _h69_graph[_h69_field] = "source_unavailable"
+
+    if (
+        _h69_reasoning.get("status") == "not_executed"
+        and _h69_reasoning.get("available") is False
+        and _h69_reasoning.get("query_count") == 0
+        and _h69_reasoning.get("error_count") == 0
+    ):
+        _h69_reasoning["status"] = "source_unavailable"
+        _h69_reasoning["reason"] = "authoritative_provider_pending"
 
     package["operational_health"] = assess_enricher_source_health(
 

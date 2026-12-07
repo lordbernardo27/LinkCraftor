@@ -86,6 +86,24 @@ def execute_connect_domain_stage(
         f"https://{normalized_domain}"
     )
 
+
+    # F20.4: Verify ownership before any stage profile write.
+    from pathlib import Path as _F20Path
+    from backend.server.pipelines.connect_domain.workspace_identity_guard import (
+        require_workspace_identity_owner as _f20_require_owner,
+    )
+
+    try:
+        _f20_require_owner(
+            resolved_workspace_id,
+            normalized_domain,
+            _F20Path("backend/server/data"),
+        )
+    except Exception as exc:
+        raise ConnectDomainStageError(
+            "Workspace identity ownership validation failed"
+        ) from exc
+
     writer = (
         profile_writer
         if profile_writer is not None

@@ -92,6 +92,30 @@ def execute_linking_target_pipeline_job(
             "job_type": LINKING_TARGET_PIPELINE_BATCH,
         }
 
+
+    # F20.4: Reject unowned or conflicting runtime payloads.
+    from pathlib import Path as _F20Path
+    from backend.server.pipelines.connect_domain.workspace_identity_guard import (
+        require_workspace_identity_owner as _f20_require_owner,
+    )
+    from backend.server.pipelines.connect_domain.workspace_identity_allocator import (
+        WorkspaceIdentityConflict as _F20IdentityConflict,
+    )
+
+    try:
+        _f20_require_owner(
+            workspace_id,
+            domain,
+            _F20Path("backend/server/data"),
+        )
+    except _F20IdentityConflict:
+        return {
+            "ok": False,
+            "workspace_id": workspace_id,
+            "error": "workspace_identity_conflict",
+            "job_type": LINKING_TARGET_PIPELINE_BATCH,
+        }
+
     result = run_linking_target_pipeline(
         _PipelinePayload(
             workspace_id=workspace_id,

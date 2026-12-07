@@ -8,7 +8,7 @@ from backend.server.engine.resolver_decision_intelligence import decide_resolver
 from backend.server.engine.resolver_entity_intelligence import analyze_entity_intelligence_v1
 
 try:
-    from backend.server.engine import semantic_source as _semantic
+    _semantic = None
 except Exception:
     _semantic = None
 
@@ -110,46 +110,9 @@ def evaluate_semantic(
     phrase: str,
     target: Dict[str, Any],
 ) -> Optional[Dict[str, Any]]:
-    if _semantic is None:
-        return None
-
-    title = str(target.get("title") or target.get("h1") or "")
-    url = str(target.get("url") or "")
-
-    target_text = " ".join([
-        title,
-        str(target.get("h1") or ""),
-        str(target.get("meta_title") or ""),
-        str(target.get("meta_description") or ""),
-        url.replace("-", " ").replace("/", " "),
-    ])
-
-    match = _semantic.semantic_target_match(workspace_id, phrase, target_text)
-
-    if not match.get("matched"):
-        return None
-
-    conf = float(match.get("confidence") or 0.0)
-
-    return {
-        "phrase": phrase,
-        "url": url,
-        "title": title,
-        "target_score": 0.0,
-        "resolver_confidence": conf,
-        "runtime_normalized_score": conf,
-        "auto_link_allowed": False,
-        "suggest_only": True,
-        "resolver_decision": "SEMANTIC_LINK_DRAFT",
-        "resolver_reason": "semantic_synonym:" + str(match.get("via") or ""),
-        "semantic_match": match,
-        "source_type": "live_domain",
-        "lane": "semantic",
-        "link_bucket": "semantic_draft",
-        "link_status": "semantic_draft",
-        "requires_user_review": True,
-        "permanent_insert_allowed": False,
-    }
+    # Legacy semantic provider retired.
+    # Authoritative Resolver redesign pending.
+    return None
 
 
 def no_target_row(phrase: str) -> Dict[str, Any]:

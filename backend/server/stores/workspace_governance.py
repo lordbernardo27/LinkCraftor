@@ -3,7 +3,6 @@ from __future__ import annotations
 from dataclasses import dataclass, asdict
 from datetime import datetime, timezone
 from typing import Any, Dict, List
-from backend.server.stores.upload_phrase_pool_builder import build_upload_phrase_pool
 from backend.server.stores.reload_governance import queue_reload_event, process_reload_queue
 
 
@@ -256,42 +255,14 @@ def file_info(path: Path) -> Dict[str, Any]:
 
 
 def build_workspace_state_snapshot(workspace_id: str) -> Dict[str, Any]:
-    workspace_id = str(workspace_id or "").strip()
-
-    upload_struct_path = Path(f"backend/server/data/upload_struct_{workspace_id}.json")
-
-    upload_phrase_pool_path = Path(
-        f"backend/server/data/phrase_pools/upload/upload_phrase_pool_{workspace_id}.json"
-    )
-
-    active_phrase_set_path = Path(
-        f"backend/server/data/phrase_pools/active/active_phrase_set_{workspace_id}.json"
-    )
-
-
-    target_pool_dir = Path("backend/server/data/target_pools")
-
+    workspace_id = str(workspace_id or '').strip()
+    upload_struct_path = Path(f'backend/server/data/upload_struct_{workspace_id}.json')
+    active_phrase_set_path = Path(f'backend/server/data/phrase_pools/active/active_phrase_set_{workspace_id}.json')
+    target_pool_dir = Path('backend/server/data/target_pools')
     target_pool_files = []
     if target_pool_dir.exists():
-        target_pool_files = [
-            str(path)
-            for path in target_pool_dir.glob(f"*{workspace_id}*.json")
-            if path.is_file()
-        ]
-
-    snapshot = {
-        "workspace_id": workspace_id,
-        "snapshot_at": utc_now_iso(),
-        "upload_structure": file_info(upload_struct_path),
-        "upload_phrase_pool": file_info(upload_phrase_pool_path),
-        "active_phrase_set": file_info(active_phrase_set_path),
-        "target_pools": {
-            "directory_exists": target_pool_dir.exists(),
-            "file_count": len(target_pool_files),
-            "files": target_pool_files,
-        },
-    }
-
+        target_pool_files = [str(path) for path in target_pool_dir.glob(f'*{workspace_id}*.json') if path.is_file()]
+    snapshot = {'workspace_id': workspace_id, 'snapshot_at': utc_now_iso(), 'upload_structure': file_info(upload_struct_path), 'active_phrase_set': file_info(active_phrase_set_path), 'target_pools': {'directory_exists': target_pool_dir.exists(), 'file_count': len(target_pool_files), 'files': target_pool_files}}
     return snapshot
 
 
@@ -320,90 +291,44 @@ def status_from_health_score(score: int) -> str:
     return REPAIR_REQUIRED
 
 
+
+
+def _upload_phrase_generation_issue_v1(snapshot):
+    return None
+
 def build_health_issues(snapshot: Dict[str, Any]) -> List[GovernanceIssue]:
     issues: List[GovernanceIssue] = []
-
     if not snapshot:
-        issues.append(
-            GovernanceIssue(
-                code="snapshot_missing",
-                status=REPAIR_REQUIRED,
-                message="Workspace snapshot is missing.",
-            )
-        )
+        issues.append(GovernanceIssue(code='snapshot_missing', status=REPAIR_REQUIRED, message='Workspace snapshot is missing.'))
         return issues
-
-    if not snapshot.get("upload_structure", {}).get("exists"):
-        issues.append(
-            GovernanceIssue(
-                code="upload_structure_missing",
-                status=REPAIR_REQUIRED,
-                message="Upload structure file is missing.",
-            )
-        )
-
-    if not snapshot.get("upload_phrase_pool", {}).get("exists"):
-        issues.append(
-            GovernanceIssue(
-                code="upload_phrase_pool_missing",
-                status=STALE,
-                message="Upload phrase pool file is missing.",
-            )
-        )
-
-    if not snapshot.get("active_phrase_set", {}).get("exists"):
-        issues.append(
-            GovernanceIssue(
-                code="active_phrase_set_missing",
-                status=DRIFTED,
-                message="Active phrase set file is missing.",
-            )
-        )
-
-
-    target_pools = snapshot.get("target_pools", {}) or {}
-    if not target_pools.get("directory_exists"):
-        issues.append(
-            GovernanceIssue(
-                code="target_pool_directory_missing",
-                status=WARNING,
-                message="Target pool directory is missing.",
-            )
-        )
-    elif int(target_pools.get("file_count") or 0) <= 0:
-        issues.append(
-            GovernanceIssue(
-                code="target_pool_files_missing",
-                status=WARNING,
-                message="No target pool files were found for this workspace.",
-            )
-        )
-
+    if not snapshot.get('upload_structure', {}).get('exists'):
+        issues.append(GovernanceIssue(code='upload_structure_missing', status=REPAIR_REQUIRED, message='Upload structure file is missing.'))
+    if not snapshot.get('active_phrase_set', {}).get('exists'):
+        issues.append(GovernanceIssue(code='active_phrase_set_missing', status=DRIFTED, message='Active phrase set file is missing.'))
+    target_pools = snapshot.get('target_pools', {}) or {}
+    if not target_pools.get('directory_exists'):
+        issues.append(GovernanceIssue(code='target_pool_directory_missing', status=WARNING, message='Target pool directory is missing.'))
+    elif int(target_pools.get('file_count') or 0) <= 0:
+        issues.append(GovernanceIssue(code='target_pool_files_missing', status=WARNING, message='No target pool files were found for this workspace.'))
+    generation_issue = _upload_phrase_generation_issue_v1(snapshot)
+    if generation_issue is not None:
+        issues.append(generation_issue)
     return issues
 
 
 def health_score_from_snapshot(snapshot: Dict[str, Any]) -> int:
     score = 100
-
     if not snapshot:
         return 10
-
-    if not snapshot.get("upload_structure", {}).get("exists"):
+    if not snapshot.get('upload_structure', {}).get('exists'):
         score -= 50
-
-    if not snapshot.get("upload_phrase_pool", {}).get("exists"):
+    if not snapshot.get('active_phrase_set', {}).get('exists'):
         score -= 30
-
-    if not snapshot.get("active_phrase_set", {}).get("exists"):
-        score -= 30
-
-
-    target_pools = snapshot.get("target_pools", {}) or {}
-    if not target_pools.get("directory_exists"):
+    target_pools = snapshot.get('target_pools', {}) or {}
+    if not target_pools.get('directory_exists'):
         score -= 10
-    elif int(target_pools.get("file_count") or 0) <= 0:
+    elif int(target_pools.get('file_count') or 0) <= 0:
         score -= 10
-
     return max(0, min(100, score))
 
 
@@ -582,73 +507,8 @@ def detect_upload_structure_drift(
     return issues
 
 
-def detect_upload_phrase_pool_drift(
-    workspace_id: str,
-) -> List[GovernanceIssue]:
-    state = load_workspace_state(workspace_id)
-
-    previous_snapshot = state.get("last_snapshot") or {}
-    current_snapshot = build_workspace_state_snapshot(workspace_id)
-
-    previous_pool = previous_snapshot.get("upload_phrase_pool") or {}
-    current_pool = current_snapshot.get("upload_phrase_pool") or {}
-
-    issues: List[GovernanceIssue] = []
-
-    previous_exists = bool(previous_pool.get("exists"))
-    current_exists = bool(current_pool.get("exists"))
-
-    if previous_exists and not current_exists:
-        issues.append(
-            GovernanceIssue(
-                code="upload_phrase_pool_missing_drift",
-                status=DRIFTED,
-                message="Upload phrase pool existed previously but is now missing.",
-            )
-        )
-
-    elif not previous_exists and current_exists:
-        issues.append(
-            GovernanceIssue(
-                code="upload_phrase_pool_created_drift",
-                status=INFO,
-                message="Upload phrase pool was previously missing but now exists.",
-            )
-        )
-
-    previous_modified = previous_pool.get("modified_at")
-    current_modified = current_pool.get("modified_at")
-
-    if (
-        previous_modified
-        and current_modified
-        and previous_modified != current_modified
-    ):
-        issues.append(
-            GovernanceIssue(
-                code="upload_phrase_pool_modified_drift",
-                status=INFO,
-                message="Upload phrase pool modification timestamp changed.",
-            )
-        )
-
-    previous_size = int(previous_pool.get("size_bytes") or 0)
-    current_size = int(current_pool.get("size_bytes") or 0)
-
-    if (
-        previous_size > 0
-        and current_size > 0
-        and previous_size != current_size
-    ):
-        issues.append(
-            GovernanceIssue(
-                code="upload_phrase_pool_size_drift",
-                status=INFO,
-                message="Upload phrase pool file size changed.",
-            )
-        )
-
-    return issues
+def detect_upload_phrase_pool_drift(workspace_id: str) -> List[GovernanceIssue]:
+    return []
 
 
 def detect_active_phrase_set_drift(
@@ -982,60 +842,12 @@ def detect_stale_upload_structure(
     return issues
 
 
-def detect_stale_upload_phrase_pool(
-    workspace_id: str,
-) -> List[GovernanceIssue]:
-    snapshot = build_workspace_state_snapshot(workspace_id)
-
-    upload_structure = snapshot.get("upload_structure") or {}
-    upload_phrase_pool = snapshot.get("upload_phrase_pool") or {}
-
-    upload_structure_modified_at = upload_structure.get("modified_at")
-    upload_phrase_pool_modified_at = upload_phrase_pool.get("modified_at")
-
-    issues: List[GovernanceIssue] = []
-
-    if is_datetime_newer(
-        upload_structure_modified_at,
-        upload_phrase_pool_modified_at,
-    ):
-        issues.append(
-            GovernanceIssue(
-                code="stale_upload_phrase_pool_from_upload_structure",
-                status=STALE,
-                message="Upload phrase pool is older than the upload structure.",
-            )
-        )
-
-    return issues
+def detect_stale_upload_phrase_pool(workspace_id: str) -> List[GovernanceIssue]:
+    return []
 
 
-def detect_stale_active_phrase_set(
-    workspace_id: str,
-) -> List[GovernanceIssue]:
-    snapshot = build_workspace_state_snapshot(workspace_id)
-
-    upload_phrase_pool = snapshot.get("upload_phrase_pool") or {}
-    active_phrase_set = snapshot.get("active_phrase_set") or {}
-
-    upload_phrase_pool_modified_at = upload_phrase_pool.get("modified_at")
-    active_phrase_set_modified_at = active_phrase_set.get("modified_at")
-
-    issues: List[GovernanceIssue] = []
-
-    if is_datetime_newer(
-        upload_phrase_pool_modified_at,
-        active_phrase_set_modified_at,
-    ):
-        issues.append(
-            GovernanceIssue(
-                code="stale_active_phrase_set_from_upload_phrase_pool",
-                status=STALE,
-                message="Active phrase set is older than the upload phrase pool.",
-            )
-        )
-
-    return issues
+def detect_stale_active_phrase_set(workspace_id: str) -> List[GovernanceIssue]:
+    return []
 
 
 
@@ -1821,170 +1633,103 @@ def process_workspace_repair_queue(workspace_id: str) -> Dict[str, Any]:
     AUTO REPAIR EXECUTION ENGINE
     Executes queued repair actions safely (one pass only).
     """
-
     queue = load_workspace_repair_queue(workspace_id)
     state = load_workspace_state(workspace_id)
-
     processed = []
     skipped = []
-
     for item in queue:
-        if item.get("status") != "queued":
+        if item.get('status') != 'queued':
             skipped.append(item)
             continue
-
-        repair_type = item.get("repair_type")
-
+        repair_type = item.get('repair_type')
         if should_escalate_repair(item):
-            mark_repair_escalated(
-                item,
-                reason="Repair exceeded maximum retry attempts before execution.",
-            )
+            mark_repair_escalated(item, reason='Repair exceeded maximum retry attempts before execution.')
             skipped.append(item)
             continue
-
         mark_repair_attempt_started(item)
-
         try:
-            # -------------------------
-            # EXECUTION DISPATCHER
-            # -------------------------
-
-            if repair_type == "rebuild_repair":
-                # Rebuild upload phrase pool from canonical upload phrase index.
-                upload_result = build_upload_phrase_pool(workspace_id)
-
-                item["execution_result"] = {
-                    "upload_phrase_pool": {
-                        "source_phrase_count": upload_result.get("source_phrase_count"),
-                        "quality_filtered_source_count": upload_result.get("quality_filtered_source_count"),
-                        "phrase_count": upload_result.get("phrase_count"),
-                    },
-                }
-
-                state["last_auto_rebuild_executed"] = utc_now_iso()
-                state["last_auto_rebuild_upload_phrase_count"] = upload_result.get("phrase_count")
-
-            elif repair_type == "reload_repair":
-                # REAL RELOAD GOVERNANCE:
-                # Queue and process backend reload state so frontend/runtime can repaint from healthy pools.
-                reload_event = queue_reload_event(
-                    workspace_id=workspace_id,
-                    trigger="rebuild_processed",
-                )
-
-                reload_result = process_reload_queue(workspace_id)
-
-                item["execution_result"] = {
-                    "reload_event": reload_event,
-                    "reload_result": reload_result,
-                }
-
-                state["last_auto_reload_executed"] = utc_now_iso()
-                state["last_auto_reload_processed"] = reload_result.get("processed")
-                state["last_auto_reload_remaining"] = reload_result.get("remaining")
-
-            elif repair_type == "membership_repair":
-                state["last_membership_repair_executed"] = utc_now_iso()
-
-            elif repair_type == "pool_repair":
-                upload_result = build_upload_phrase_pool(workspace_id)
-
-                item["execution_result"] = {
-                    "upload_phrase_pool_count": upload_result.get("phrase_count"),
-                }
-
-                state["last_pool_repair_executed"] = utc_now_iso()
-                state["last_pool_repair_upload_phrase_count"] = upload_result.get("phrase_count")
-
-            elif repair_type == "runtime_refresh":
-                state["last_runtime_refresh_executed"] = utc_now_iso()
-
-            else:
-                mark_repair_escalated(
-                    item,
-                    reason=f"Unknown repair type cannot be executed automatically: {repair_type}",
-                )
+            if repair_type == 'rebuild_repair':
+                mark_repair_escalated(item, reason='Generic rebuild repair requires canonical dependency and provenance reconciliation.')
+                item.pop('retirement_status', None)
+                item['dispatch_status'] = 'canonical_reconciliation_required'
                 skipped.append(item)
                 continue
-
-            # -------------------------
-            # POST-REPAIR VALIDATION
-            # -------------------------
-            if repair_type == "rebuild_repair":
+            elif repair_type == 'reload_repair':
+                repair_id = item.get('repair_id')
+                if not isinstance(repair_id, str) or not repair_id or item.get('workspace_id') != workspace_id:
+                    raise RuntimeError('Invalid repair identity.')
+                matching_repairs = [candidate for candidate in queue if candidate.get('repair_id') == repair_id]
+                if len(matching_repairs) != 1:
+                    raise RuntimeError('Duplicate repair identity.')
+                reload_operation = 'workspace_repair:' + repair_id
+                reload_event = queue_reload_event(workspace_id=workspace_id, trigger='rebuild_processed', metadata={'source': 'workspace_governance', 'repair_id': repair_id}, operation_id=reload_operation)
+                if not isinstance(reload_event, dict) or reload_event.get('workspace_id') != workspace_id or reload_event.get('operation_id') != reload_operation or (reload_event.get('status') not in {'queued', 'processed'}) or (not reload_event.get('event_id')):
+                    raise RuntimeError('Reload repair submission not confirmed.')
+                reload_result = process_reload_queue(workspace_id)
+                item['execution_result'] = {'reload_event': reload_event, 'reload_result': reload_result}
+                if not isinstance(reload_result, dict) or reload_result.get('workspace_id') != workspace_id or reload_result.get('ok') is not True or (reload_result.get('failed') != 0) or (reload_result.get('historical_pending', 0) != 0):
+                    raise RuntimeError('Reload repair processing incomplete or failed.')
+                confirmed = reload_event.get('status') == 'processed' or any((isinstance(event, dict) and event.get('event_id') == reload_event['event_id'] and (event.get('operation_id') == reload_operation) and (event.get('status') == 'processed') for event in reload_result.get('events', [])))
+                if not confirmed:
+                    raise RuntimeError('Specific reload repair event remains unconfirmed.')
+                item['refresh_execution_certified'] = False
+                mark_repair_escalated(item, reason='Reload request recorded; actual refresh execution unverified.')
+                skipped.append(item)
+                continue
+            elif repair_type == 'membership_repair':
+                mark_repair_escalated(item, reason='Membership repair requires an approved execution contract.')
+                skipped.append(item)
+                continue
+            elif repair_type == 'pool_repair':
+                mark_repair_escalated(item, reason='Retired Upload Phrase Pool repair; canonical repair reconciliation required.')
+                item['retirement_status'] = 'legacy_repair_not_executed'
+                skipped.append(item)
+                continue
+            elif repair_type == 'runtime_refresh':
+                mark_repair_escalated(item, reason='Runtime refresh execution is not implemented in this repair branch.')
+                skipped.append(item)
+                continue
+            else:
+                mark_repair_escalated(item, reason=f'Unknown repair type cannot be executed automatically: {repair_type}')
+                skipped.append(item)
+                continue
+            if repair_type == 'rebuild_repair':
                 validation_report = run_rebuild_complete_governance_check(workspace_id)
-            elif repair_type == "reload_repair":
+            elif repair_type == 'reload_repair':
                 validation_report = run_reload_complete_governance_check(workspace_id)
             else:
                 validation_report = run_workspace_open_governance_check(workspace_id)
-
-            item["validation_report"] = validation_report
-
-            validation_failed = bool(
-                (validation_report.get("drift") or {}).get("drift_detected")
-                or int((validation_report.get("drift") or {}).get("blocking_issue_count") or 0) > 0
-                or str(validation_report.get("status") or "").upper() in {
-                    "DRIFTED",
-                    "REPAIR_REQUIRED",
-                    "CRITICAL",
-                }
-            )
-
+            item['validation_report'] = validation_report
+            validation_failed = bool((validation_report.get('drift') or {}).get('drift_detected') or int((validation_report.get('drift') or {}).get('blocking_issue_count') or 0) > 0 or str(validation_report.get('status') or '').upper() in {'DRIFTED', 'REPAIR_REQUIRED', 'CRITICAL'})
             if validation_failed:
-                item["failed_validation_at"] = utc_now_iso()
-
+                item['failed_validation_at'] = utc_now_iso()
                 if should_escalate_repair(item):
-                    mark_repair_escalated(
-                        item,
-                        reason=f"Repair failed validation after {get_repair_attempt_count(item)} attempt(s).",
-                    )
+                    mark_repair_escalated(item, reason=f'Repair failed validation after {get_repair_attempt_count(item)} attempt(s).')
                 else:
-                    item["status"] = "queued"
-                    item["retry_reason"] = "post_repair_validation_failed"
-                    item["next_retry_allowed"] = True
-
+                    item['status'] = 'queued'
+                    item['retry_reason'] = 'post_repair_validation_failed'
+                    item['next_retry_allowed'] = True
                 skipped.append(item)
                 continue
-
-            # mark as completed only after validation passes
-            item["status"] = "completed"
-            item["completed_at"] = utc_now_iso()
-
+            item['status'] = 'completed'
+            item['completed_at'] = utc_now_iso()
             processed.append(item)
-
         except Exception as e:
-            item["error"] = str(e)
-            item["last_failed_at"] = utc_now_iso()
-
+            item['error'] = str(e)
+            item['last_failed_at'] = utc_now_iso()
             if should_escalate_repair(item):
-                mark_repair_escalated(
-                    item,
-                    reason=f"Repair failed after {get_repair_attempt_count(item)} attempt(s): {e}",
-                )
+                mark_repair_escalated(item, reason=f'Repair failed after {get_repair_attempt_count(item)} attempt(s): {e}')
             else:
-                item["status"] = "queued"
-                item["retry_reason"] = str(e)
-                item["next_retry_allowed"] = True
-
+                item['status'] = 'queued'
+                item['retry_reason'] = str(e)
+                item['next_retry_allowed'] = True
             skipped.append(item)
-
-    # update queue state
     save_workspace_repair_queue(workspace_id, queue)
-
-    # update workspace state
-    state["last_repair_execution_run"] = utc_now_iso()
-    state["last_repair_processed_count"] = len(processed)
-    state["last_repair_skipped_count"] = len(skipped)
-
+    state['last_repair_execution_run'] = utc_now_iso()
+    state['last_repair_processed_count'] = len(processed)
+    state['last_repair_skipped_count'] = len(skipped)
     save_workspace_state(workspace_id, state)
-
-    return {
-        "workspace_id": workspace_id,
-        "processed": processed,
-        "skipped": skipped,
-        "processed_count": len(processed),
-        "checked_at": utc_now_iso(),
-    }
+    return {'workspace_id': workspace_id, 'processed': processed, 'skipped': skipped, 'processed_count': len(processed), 'checked_at': utc_now_iso()}
 
 
 import threading

@@ -13,6 +13,10 @@ from backend.server.pipelines.connect_domain.website_knowledge_pipeline.coordina
     _normalize_domain,
 )
 
+from backend.server.pipelines.connect_domain.website_knowledge_pipeline.site_sources_inventory_handoff import (
+    persist_website_knowledge_inventory_from_site_sources,
+)
+
 
 SITE_SOURCES_STAGE_SCHEMA_VERSION = "site_sources_stage_v1"
 DEFAULT_MAXIMUM_SITEMAPS = 250
@@ -179,10 +183,12 @@ def execute_site_sources_stage(
     http_get: HttpGetter | None = None,
     sitemap_expander: SitemapExpander | None = None,
     site_sources_writer: SiteSourcesWriter | None = None,
+    knowledge_inventory_writer: Callable[..., Any] | None = None,
     maximum_sitemaps: int = DEFAULT_MAXIMUM_SITEMAPS,
     maximum_candidates: int = DEFAULT_MAXIMUM_CANDIDATES,
 ) -> SiteSourcesStageResult:
     """Discover and persist raw website-provided source URLs only."""
+    from copy import deepcopy as _f06_deepcopy
 
     normalized_workspace_id = str(
         workspace_id or ""
@@ -225,6 +231,29 @@ def execute_site_sources_stage(
     ):
         raise SiteSourcesStageError(
             "maximum_candidates must be between 1 and 256."
+        )
+
+    # Resolve the independent inventory handoff only
+    # for the canonical persistence pathway unless
+    # an isolated writer is explicitly supplied.
+    using_canonical_site_sources_writer = (
+        site_sources_writer is None
+    )
+
+    if (
+        knowledge_inventory_writer is None
+        and using_canonical_site_sources_writer
+    ):
+        knowledge_inventory_writer = (
+            persist_website_knowledge_inventory_from_site_sources
+        )
+
+    if (
+        knowledge_inventory_writer is not None
+        and not callable(knowledge_inventory_writer)
+    ):
+        raise SiteSourcesStageError(
+            "knowledge_inventory_writer must be callable."
         )
 
     if (
@@ -414,10 +443,7 @@ def execute_site_sources_stage(
     }
 
     try:
-        site_sources_writer(
-            normalized_workspace_id,
-            payload,
-        )
+        site_sources_writer(normalized_workspace_id, _f06_deepcopy(payload))
     except Exception as exc:
         raise SiteSourcesStageError(
             "Site Sources persistence failed: "
@@ -425,6 +451,51 @@ def execute_site_sources_stage(
             + ": "
             + str(exc)
         ) from exc
+
+    # F06: Construct and persist the independent
+    # Website Knowledge inventory using the original,
+    # successfully persisted Site Sources payload.
+    #
+    # Do not substitute filtered Site Pages.
+    # Do not report success if the configured
+    # inventory handoff fails.
+    if knowledge_inventory_writer is not None:
+
+        try:
+
+            inventory_result = knowledge_inventory_writer(
+                payload,
+                workspace_id=normalized_workspace_id,
+                domain=normalized_domain,
+            )
+
+            if (
+                not isinstance(inventory_result, dict)
+                or inventory_result.get("ok") is not True
+                or inventory_result.get("persisted") is not True
+                or inventory_result.get("workspace_id")
+                != normalized_workspace_id
+                or inventory_result.get("domain")
+                != normalized_domain
+                or inventory_result.get("source")
+                != "site_sources"
+                or inventory_result.get("classification_authority")
+                != "website_knowledge_pipeline.url_cleaner"
+                or inventory_result.get("schema_version")
+                != "website_knowledge_url_inventory_v2"
+            ):
+
+                raise RuntimeError(
+                    "Invalid Website Knowledge inventory handoff result."
+                )
+
+        except Exception as exc:
+
+            raise SiteSourcesStageError(
+                "Website Knowledge inventory persistence failed "
+                "after Site Sources persistence: "
+                + type(exc).__name__
+            ) from exc
 
     return SiteSourcesStageResult(
         schema_version=SITE_SOURCES_STAGE_SCHEMA_VERSION,

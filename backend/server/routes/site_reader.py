@@ -43,7 +43,6 @@ from backend.server.pipelines.connect_domain.linking_target_pipeline.active_targ
     save_active_target_set as save_canonical_active_target_set,
 )
 from backend.server.site_reader.html_extract import extract_headings_and_body
-from backend.server.stores.upload_phrase_pool_builder import build_upload_phrase_pool
 from backend.server.site_reader.phrase_generators import (
     generate_phrase_bundle_for_page,
 )
@@ -653,87 +652,53 @@ def rebuild_all_target_pools(
     if err:
         return err
 
-    results: Dict[str, Any] = {
-    "document_registry": None,
-    "draft": None,
-    "imported": None,
-    "live_domain": None,
-    "upload": None,
-}
-
-    try:
-        doc_out = build_document_registry_pool(ws)
-        results["document_registry"] = {
-            "ok": True,
-            "counts": doc_out.get("counts", {}),
-            "path": f"backend/server/data/target_pools/document_registry/document_registry_{ws}.json",
-        }
-    except Exception as e:
-        results["document_registry"] = {
-            "ok": False,
-            "error": str(e)[:200],
-        }
-
-    try:
-        draft_out = build_draft_target_pool(ws)
-        results["draft"] = {
-            "ok": True,
-            "counts": draft_out.get("counts", {}),
-            "path": f"backend/server/data/target_pools/draft/draft_target_pool_{ws}.json",
-        }
-    except Exception as e:
-        results["draft"] = {
-            "ok": False,
-            "error": str(e)[:200],
-        }
-
-    try:
-        imported_out = build_imported_target_pool(ws)
-        results["imported"] = {
-            "ok": True,
-            "counts": imported_out.get("counts", {}),
-            "path": f"backend/server/data/target_pools/imported/imported_target_pool_{ws}.json",
-        }
-    except Exception as e:
-        results["imported"] = {
-            "ok": False,
-            "error": str(e)[:200],
-        }
+    results = {}
 
     try:
         live_out = _build_canonical_live_domain_pool_for_route(ws)
+
+        if not isinstance(live_out, dict) or not live_out:
+            raise RuntimeError("Invalid Live Domain builder result.")
+
+        if "ok" in live_out and live_out["ok"] is not True:
+            raise RuntimeError("Live Domain builder reported failure.")
+
+        if "success" in live_out and live_out["success"] is not True:
+            raise RuntimeError("Live Domain builder reported failure.")
+
+        if live_out.get("error") or live_out.get("errors"):
+            raise RuntimeError("Live Domain builder returned errors.")
+
+        if "workspace_id" in live_out and live_out["workspace_id"] != ws:
+            raise RuntimeError("Live Domain workspace mismatch.")
+
+        counts = live_out.get("counts")
+
+        if not isinstance(counts, dict):
+            raise RuntimeError("Live Domain counts are unavailable.")
+
         results["live_domain"] = {
             "ok": True,
-            "counts": live_out.get("counts", {}),
-            "path": f"backend/server/data/target_pools/live_domain/live_domain_target_pool_{ws}.json",
+            "counts": counts,
+            "path": f"backend/server/data/target_pools/live_domain/live_domain_target_pool_{ws}.json"
         }
-    except Exception as e:
+
+    except Exception as exc:
         results["live_domain"] = {
             "ok": False,
-            "error": str(e)[:200],
+            "error": str(exc)[:200]
         }
-
-    try:
-        upload_out = build_upload_phrase_pool(ws)
-        results["upload"] = {
-            "ok": True,
-            "counts": {
-                "phrase_count": upload_out.get("phrase_count", 0),
-            },
-            "path": f"backend/server/data/phrase_pools/upload/upload_phrase_pool_{ws}.json",
-        }
-    except Exception as e:
-        results["upload"] = {
-            "ok": False,
-            "error": str(e)[:200],
-        }
-
-    overall_ok = all(v and v.get("ok") for v in results.values())
 
     return {
-        "ok": overall_ok,
+        "ok": results["live_domain"]["ok"],
         "workspace_id": ws,
         "results": results,
+        "retired_pools": [
+            "document_registry",
+            "draft",
+            "imported",
+            "upload"
+        ]
     }
 
 
@@ -1086,43 +1051,19 @@ def preview_draft_target_pool(
 # -------------------------
 # Target Pools: Upload
 # -------------------------
-@router.get("/target_pools/upload/preview")
-def preview_upload_target_pool(
-    workspace_id: str = Query(..., description="Workspace scope (must start with ws_)"),
-    limit: int = Query(20, ge=1, le=200),
-    offset: int = Query(0, ge=0, le=200000),
-):
+@router.get('/target_pools/upload/preview')
+def preview_upload_target_pool(workspace_id: str=Query(..., description='Workspace scope (must start with ws_)'), limit: int=Query(20, ge=1, le=200), offset: int=Query(0, ge=0, le=200000)):
     ws, err = _ws_or_error(workspace_id)
     if err:
         return err
 
-    fp = Path(f"backend/server/data/phrase_pools/upload/upload_phrase_pool_{ws}.json")
-    if not fp.exists():
-        return {"ok": False, "workspace_id": ws, "error": "pool_file_missing"}
-
-    obj = json.loads(fp.read_text(encoding="utf-8"))
-    phrases = obj.get("phrases") or {}
-    if not isinstance(phrases, dict):
-        phrases = {}
-
-    phrase_keys = list(phrases.keys())
-    slice_keys = phrase_keys[offset : offset + limit]
-
-    items = []
-    for k in slice_keys:
-        rec = phrases.get(k)
-        if isinstance(rec, dict):
-            items.append(rec)
-
     return {
-        "ok": True,
+        "ok": False,
         "workspace_id": ws,
         "pool": "upload",
-        "total": len(phrases),
-        "limit": limit,
-        "offset": offset,
-        "items": items,
-        "phrase_count": int(obj.get("phrase_count", len(phrases))),
+        "status": "RETIRED",
+        "error": "upload_phrase_pool_retired",
+        "message": "This legacy pool is no longer operational."
     }
 
 

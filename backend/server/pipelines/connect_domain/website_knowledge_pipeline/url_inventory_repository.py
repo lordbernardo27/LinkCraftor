@@ -1,4 +1,4 @@
-﻿"""Independent Website Knowledge URL inventory storage."""
+"""Independent Website Knowledge URL inventory storage."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ DEFAULT_ROOT = Path(
     "backend/server/data/website_knowledge_url_inventory"
 )
 
-SCHEMA = "website_knowledge_url_inventory_v1"
+SCHEMA = "website_knowledge_url_inventory_v2"
 
 
 def _safe_workspace(workspace_id):
@@ -27,11 +27,13 @@ def inventory_path(workspace_id, *, data_root=DEFAULT_ROOT):
     workspace_id = _safe_workspace(workspace_id)
     return (
         Path(data_root)
-        / f"website_knowledge_urls_{workspace_id}.json"
+        / f"website_knowledge_urls_v2_{workspace_id}.json"
     )
 
 
 def _validate(payload, workspace_id):
+    import hashlib
+
     if not isinstance(payload, dict):
         raise ValueError("Inventory must be an object")
 
@@ -42,25 +44,59 @@ def _validate(payload, workspace_id):
         raise ValueError("Inventory workspace mismatch")
 
     if payload.get("source") != "site_sources":
-        raise ValueError("Inventory provenance mismatch")
+        raise ValueError("Inventory source mismatch")
+
+    if payload.get("classification_authority") != (
+        "website_knowledge_pipeline.url_cleaner"
+    ):
+        raise ValueError("Cleaner authority mismatch")
 
     domain = payload.get("domain")
-    if not isinstance(domain, str) or not domain:
-        raise ValueError("Inventory domain missing")
-
-    if not isinstance(payload.get("counts"), dict):
-        raise ValueError("Inventory counts invalid")
+    if not isinstance(domain, str) or not re.fullmatch(
+        r"[a-z0-9.-]+", domain
+    ):
+        raise ValueError("Inventory domain invalid")
 
     items = payload.get("items")
+    evidence = payload.get("rejection_evidence")
+    counts = payload.get("counts")
+
     if not isinstance(items, list):
         raise ValueError("Inventory items invalid")
+    if not isinstance(evidence, list):
+        raise ValueError("Rejection evidence invalid")
+    if not isinstance(counts, dict):
+        raise ValueError("Inventory counts invalid")
 
-    seen = set()
-    eligibility_counts = {
-        "candidate": 0,
-        "review": 0,
-        "excluded": 0,
-    }
+    seen_urls = set()
+    seen_occurrences = set()
+    totals = {"ACCEPT": 0, "REVIEW": 0, "REJECT": 0}
+    total_occurrences = 0
+
+    def verify_occurrence(value):
+        if not isinstance(value, dict):
+            raise ValueError("Occurrence must be an object")
+
+        indices = (
+            value.get("source_index"),
+            value.get("url_index"),
+        )
+        if any(
+            type(index) is not int or index < 0
+            for index in indices
+        ):
+            raise ValueError("Occurrence indices invalid")
+
+        fingerprint = value.get("original_url_sha256")
+        if not isinstance(fingerprint, str) or not re.fullmatch(
+            r"[0-9a-f]{64}", fingerprint
+        ):
+            raise ValueError("Occurrence fingerprint invalid")
+
+        if indices in seen_occurrences:
+            raise ValueError("Duplicate source occurrence")
+
+        seen_occurrences.add(indices)
 
     for item in items:
         if not isinstance(item, dict):
@@ -70,38 +106,92 @@ def _validate(payload, workspace_id):
             item.get("workspace_id") != workspace_id
             or item.get("domain") != domain
         ):
-            raise ValueError("Inventory record identity mismatch")
+            raise ValueError("Record identity mismatch")
 
-        eligibility = item.get("eligibility")
-        if eligibility not in eligibility_counts:
-            raise ValueError("Inventory eligibility invalid")
+        decision = item.get("decision")
+        if decision not in totals:
+            raise ValueError("Unknown URL decision")
+
+        if not isinstance(item.get("reason"), str) or not item["reason"]:
+            raise ValueError("Missing decision reason")
+
+        if not isinstance(item.get("category"), str):
+            raise ValueError("Invalid URL category")
 
         url = item.get("url")
-        if not isinstance(url, str):
-            raise ValueError("Inventory URL invalid")
+        if not isinstance(url, str) or not url:
+            raise ValueError("Invalid inventory URL")
 
-        parsed = urlsplit(url)
-        if (
-            parsed.scheme not in ("http", "https")
-            or (parsed.hostname or "").lower().removeprefix("www.")
-            != domain
-            or parsed.username
-            or parsed.password
-            or parsed.port not in (None, 80, 443)
-        ):
-            raise ValueError("Inventory URL domain mismatch")
+        try:
+            parsed = urlsplit(url)
+            valid_url = (
+                parsed.scheme == "https"
+                and parsed.hostname == domain
+                and parsed.port is None
+                and not parsed.username
+                and not parsed.password
+                and not parsed.fragment
+                and item.get("normalized_key") == url
+            )
+        except ValueError:
+            valid_url = False
 
-        key = item.get("normalized_key")
-        if not isinstance(key, str) or not key or key in seen:
-            raise ValueError("Inventory URL identity invalid")
+        if not valid_url or url in seen_urls:
+            raise ValueError("Canonical URL invalid or duplicated")
 
-        seen.add(key)
-        eligibility_counts[eligibility] += 1
+        seen_urls.add(url)
 
-    counts = payload["counts"]
-    for category, count in eligibility_counts.items():
-        if counts.get(category + "_count", 0) != count:
-            raise ValueError("Inventory classification count mismatch")
+        occurrences = item.get("occurrences")
+        if not isinstance(occurrences, list) or not occurrences:
+            raise ValueError("Missing URL provenance")
+
+        for occurrence in occurrences:
+            verify_occurrence(occurrence)
+
+        total_occurrences += len(occurrences)
+        totals[decision] += 1
+
+    for entry in evidence:
+        if not isinstance(entry, dict):
+            raise ValueError("Rejection record invalid")
+
+        if entry.get("decision") != "REJECT":
+            raise ValueError("Rejection decision invalid")
+
+        if not isinstance(entry.get("reason"), str) or not entry["reason"]:
+            raise ValueError("Rejection reason missing")
+
+        verify_occurrence(entry)
+
+    def count(name):
+        value = counts.get(name, 0)
+        if type(value) is not int or value < 0:
+            raise ValueError("Inventory count invalid")
+        return value
+
+    if count("unique_count") != len(items):
+        raise ValueError("Unique URL count mismatch")
+
+    for decision, total in totals.items():
+        if count(decision.lower() + "_count") != total:
+            raise ValueError("Decision count mismatch")
+
+    if count("duplicate_count") != total_occurrences - len(items):
+        raise ValueError("Duplicate count mismatch")
+
+    if count("unresolved_rejection_count") != len(evidence):
+        raise ValueError("Rejection evidence count mismatch")
+
+    if count("input_count") != total_occurrences + len(evidence):
+        raise ValueError("Input count mismatch")
+
+    expected_keys = {
+        "input_count", "unique_count", "duplicate_count",
+        "unresolved_rejection_count",
+        "accept_count", "review_count", "reject_count",
+    }
+    if set(counts) - expected_keys:
+        raise ValueError("Unexpected count fields")
 
     return payload
 

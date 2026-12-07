@@ -51,18 +51,102 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+
+def _validate_upload_phrase_source(obj):
+
+    if not isinstance(obj, dict):
+
+        raise ValueError(
+            "Upload phrase source must contain a dictionary."
+        )
+
+    if "phrases" not in obj:
+
+        raise ValueError(
+            "Upload phrase source is missing its phrases field."
+        )
+
+    phrases = obj["phrases"]
+
+    if not isinstance(phrases, dict):
+
+        raise ValueError(
+            "Upload phrase source phrases must be a dictionary."
+        )
+
+    for phrase, record in phrases.items():
+
+        if not isinstance(phrase, str):
+
+            raise ValueError(
+                "Upload phrase source contains an invalid key."
+            )
+
+        if not isinstance(record, dict):
+
+            raise ValueError(
+                "Upload phrase source contains a malformed record."
+            )
+
+    return obj
+
 def _safe_read_json(fp: Path) -> Any:
+    if fp.is_symlink():
+        raise RuntimeError('Upload phrase source symbolic links are not permitted.')
     try:
-        if not fp.exists():
-            return None
-        return json.loads(fp.read_text(encoding="utf-8"))
-    except Exception:
+        raw = fp.read_text(encoding='utf-8')
+    except FileNotFoundError:
+        if fp.exists() or fp.is_symlink():
+            raise RuntimeError('Existing upload phrase source cannot be accessed.')
         return None
+    except (OSError, UnicodeError) as exc:
+        raise RuntimeError('Existing upload phrase source is unreadable.') from exc
+
+    def reject_nonfinite(value):
+        raise ValueError(f'Unsupported JSON numeric constant: {value}')
+
+    def reject_duplicate_keys(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError('Duplicate upload phrase source JSON key.')
+            result[key] = value
+        return result
+    try:
+        obj = json.loads(raw, parse_constant=reject_nonfinite, object_pairs_hook=reject_duplicate_keys)
+        return _validate_upload_phrase_source(obj)
+    except (ValueError, TypeError) as exc:
+        raise RuntimeError('Existing upload phrase source is invalid.') from exc
 
 
 def _write_json(fp: Path, obj: Any) -> None:
+    import os
+    import tempfile
+    if not isinstance(obj, dict):
+        raise ValueError('Upload phrase pool output must be a dictionary.')
+    if fp.is_symlink():
+        raise RuntimeError('Upload phrase pool destination symbolic links are not permitted.')
+    payload = json.dumps(obj, ensure_ascii=False, indent=2, allow_nan=False)
+    if json.loads(payload) != obj:
+        raise ValueError('Upload phrase pool serialization changed its content.')
+    encoded = payload.encode('utf-8')
     fp.parent.mkdir(parents=True, exist_ok=True)
-    fp.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary_path = None
+    try:
+        fd, filename = tempfile.mkstemp(prefix='.upload_phrase_pool_', suffix='.tmp', dir=fp.parent)
+        temporary_path = Path(filename)
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if temporary_path.read_bytes() != encoded:
+            raise RuntimeError('Temporary upload phrase pool verification failed.')
+        os.replace(temporary_path, fp)
+        if fp.read_bytes() != encoded:
+            raise RuntimeError('Persisted upload phrase pool verification failed.')
+    finally:
+        if temporary_path is not None and temporary_path.exists():
+            temporary_path.unlink()
 
 
 def _clean_text(s: Any) -> str:
@@ -714,18 +798,115 @@ def _filter_by_active_membership(
     phrases: Dict[str, Any],
     usable_active_ids: Set[str],
 ) -> Dict[str, Any]:
+
+    import copy
+
     filtered: Dict[str, Any] = {}
 
+    allowed = {
+        value
+        for value in usable_active_ids
+        if isinstance(value, str) and value
+    }
+
+    if not allowed:
+        return filtered
+
     for phrase, rec in phrases.items():
+
         if not isinstance(rec, dict):
             continue
 
-        docs = rec.get("docs") if isinstance(rec.get("docs"), dict) else {}
+        docs = rec.get("docs")
 
-        if any(str(doc_id) in usable_active_ids for doc_id in docs.keys()):
-            gated_phrase = _light_normalize_phrase(phrase)
-            if gated_phrase:
-                filtered[gated_phrase] = rec
+        if not isinstance(docs, dict):
+            continue
+
+        selected_docs = {}
+
+        for doc_id, count in docs.items():
+
+            if not isinstance(doc_id, str):
+                continue
+
+            if doc_id not in allowed:
+                continue
+
+            if type(count) is not int or count <= 0:
+
+                raise RuntimeError(
+                    "Invalid document occurrence count."
+                )
+
+            selected_docs[doc_id] = count
+
+        if not selected_docs:
+            continue
+
+        gated_phrase = _light_normalize_phrase(phrase)
+
+        if not gated_phrase:
+            continue
+
+        projected = copy.deepcopy(rec)
+
+        projected["docs"] = selected_docs
+
+        projected["count_total"] = sum(
+            selected_docs.values()
+        )
+
+        selected_examples = []
+
+        examples = rec.get("examples")
+
+        if isinstance(examples, list):
+
+            for example in examples:
+
+                if not isinstance(example, dict):
+                    continue
+
+                doc_id = example.get("doc_id")
+
+                if (
+                    isinstance(doc_id, str)
+                    and doc_id in selected_docs
+                ):
+
+                    selected_examples.append(
+                        copy.deepcopy(example)
+                    )
+
+        projected["examples"] = selected_examples
+
+        section_ids = []
+
+        for example in selected_examples:
+
+            section = example.get("section_id")
+
+            if (
+                isinstance(section, str)
+                and section.strip()
+                and section not in section_ids
+            ):
+
+                section_ids.append(section)
+
+        projected["sections"] = section_ids
+
+        if gated_phrase in filtered:
+
+            projected = _merge_phrase_records(
+                gated_phrase,
+                [
+                    filtered[gated_phrase],
+                    projected,
+                ]
+            )
+
+        filtered[gated_phrase] = projected
 
     return filtered
 
@@ -778,224 +959,834 @@ def _matches_builder_noise_pattern(phrase: str) -> bool:
     return any(re.search(pattern, text) for pattern in patterns)
 
 
-def build_upload_phrase_pool(ws: str) -> Dict[str, Any]:
-    ws = _ws_safe(ws)
 
-    src_path = _upload_phrase_index_path(ws)
-    pool_path = _upload_phrase_pool_path(ws)
 
-    src = _safe_read_json(src_path) or {}
-    raw_phrases = src.get("phrases") if isinstance(src.get("phrases"), dict) else {}
 
-    phrases: Dict[str, Any] = {}
+def _generation_read_json_v1(path):
 
-    for k, v in raw_phrases.items():
-        nk = _clean_text(k)
+    def unique_keys(pairs):
 
-        if not nk or not isinstance(v, dict):
-            continue
+        result = {}
 
-        clean_rec = dict(v)
-        source_type = _clean_text(clean_rec.get("source_type") or "")
+        for key, value in pairs:
 
-        phrase_text = _light_normalize_phrase(_clean_text(clean_rec.get("phrase") or nk))
-        if not phrase_text:
-            continue
+            if key in result:
+                raise ValueError("Duplicate JSON key.")
 
-        gate_result = _quality_gate_phrase_with_metadata(
-            phrase_text,
-            source_type=source_type or "",
-            snippet=_extract_record_snippet(clean_rec),
+            result[key] = value
+
+        return result
+
+    def invalid_constant(value):
+        raise ValueError("Invalid JSON numeric constant.")
+
+    if path.is_symlink():
+        raise RuntimeError("Generation symbolic link prohibited.")
+
+    try:
+
+        raw = path.read_bytes()
+
+        obj = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=unique_keys,
+            parse_constant=invalid_constant,
         )
 
-        gate_reason = str(gate_result.get("reason") or "")
+    except (ValueError, OSError, UnicodeError) as exc:
 
-        hard_pool_reject = gate_reason in {
-            "malformed_wrapper",
-            "malformed_wrapper_validation_failed",
-            "orphan_tail",
-            "orphan_tail_start",
-            "boundary_spillover",
-            "prefix_suffix_spillover",
-            "sentence_fragment",
-            "sentence_fragment_phrase",
-            "semantic_anchor_validation_failed",
-            "semantic_closure_incomplete",
-            "standalone_semantic_integrity_failed",
-        }
+        raise RuntimeError(
+            "Generation file unavailable or invalid."
+        ) from exc
 
-        if not gate_result.get("keep") and hard_pool_reject:
-            continue
+    if not isinstance(obj, dict):
+        raise RuntimeError("Invalid generation object.")
 
-        phrase_text = _light_normalize_phrase(str(gate_result.get("phrase") or phrase_text))
-        if not phrase_text:
-           continue
+    return raw, obj
 
-        if _matches_builder_noise_pattern(phrase_text):
-           continue
 
-        canonical_text = _light_normalize_phrase(_clean_text(clean_rec.get("canonical") or phrase_text))
-        if not canonical_text:
-            canonical_text = phrase_text
+def _generation_fingerprint_v1(payload):
 
-        _preserve_intelligence_metadata(clean_rec, gate_result)
+    import hashlib
 
-        clean_rec["phrase"] = phrase_text
-        clean_rec["canonical"] = canonical_text
+    try:
 
-        strength_score = _extract_strength_score(clean_rec)
-        if "score" not in clean_rec or not _safe_float(clean_rec.get("score"), 0.0):
-            clean_rec["score"] = strength_score
+        raw = json.dumps(
+            payload,
+            sort_keys=True,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
 
-        if isinstance(clean_rec.get("aliases"), list):
-            clean_aliases: List[str] = []
-            seen_aliases: Set[str] = set()
+    except (ValueError, TypeError, UnicodeError) as exc:
 
-            for x in clean_rec["aliases"]:
-                ax = _light_normalize_phrase(str(x or ""))
+        raise RuntimeError(
+            "Invalid fingerprint payload."
+        ) from exc
 
-                if not ax or ax == phrase_text or ax in seen_aliases:
-                    continue
+    return hashlib.sha256(raw).hexdigest()
 
-                clean_aliases.append(ax)
-                seen_aliases.add(ax)
 
-            clean_rec["aliases"] = clean_aliases[:5]
+def _generation_paths_v1(workspace_id):
+
+    import re
+
+    ws = _ws_safe(workspace_id)
+
+    if not isinstance(ws, str) or not re.fullmatch(
+        r"[A-Za-z0-9_-]+", ws
+    ):
+        raise RuntimeError("Invalid workspace identity.")
+
+    pool = Path(_upload_phrase_pool_path(ws))
+
+    if pool.is_symlink():
+        raise RuntimeError("Invalid workspace pool path.")
+
+    pool = pool.resolve()
+
+    manifest = pool.parent / (
+        f"upload_generation_{ws}.json"
+    )
+
+    return ws, pool, manifest
+
+
+def load_committed_upload_phrase_pool_v1(
+    workspace_id,
+    document_id=None,
+):
+
+    raise RuntimeError('RETIRED_COMPONENT: upload_phrase_pool_builder.py::load_committed_upload_phrase_pool_v1')
+    import re
+
+    ws, workspace_path, manifest_path = (
+        _generation_paths_v1(workspace_id)
+    )
+
+    folder = workspace_path.parent
+
+    initial, manifest = (
+        _generation_read_json_v1(manifest_path)
+    )
+
+    if manifest.get("schema_version") != (
+        "upload_phrase_generation_v1"
+    ):
+        raise RuntimeError("Invalid generation schema.")
+
+    if manifest.get("workspace_id") != ws:
+        raise RuntimeError("Manifest workspace mismatch.")
+
+    generation_id = manifest.get("generation_id")
+
+    if (
+        not isinstance(generation_id, str)
+        or not re.fullmatch(
+            r"[0-9a-f]{32}", generation_id
+        )
+    ):
+        raise RuntimeError("Invalid generation identity.")
+
+    if manifest.get("status") != "COMMITTED":
+        raise RuntimeError("Generation is not committed.")
+
+    if (
+        not isinstance(manifest.get("committed_at"), str)
+        or not manifest["committed_at"]
+    ):
+        raise RuntimeError("Completion evidence missing.")
+
+    entries = manifest.get("files")
+
+    if not isinstance(entries, list) or not entries:
+        raise RuntimeError("Generation inventory missing.")
+
+    if (
+        type(manifest.get("output_count")) is not int
+        or manifest["output_count"] != len(entries)
+    ):
+        raise RuntimeError("Output count mismatch.")
+
+    if (
+        type(manifest.get("document_count")) is not int
+        or manifest["document_count"] != len(entries) - 1
+    ):
+        raise RuntimeError("Document count mismatch.")
+
+    seen_paths = set()
+    seen_documents = set()
+    workspace_count = 0
+    requested = None
+
+    for entry in entries:
+
+        if not isinstance(entry, dict):
+            raise RuntimeError("Invalid manifest entry.")
+
+        filename = entry.get("filename")
+        doc = entry.get("document_id")
+        expected_hash = entry.get("sha256")
+
+        if (
+            not isinstance(filename, str)
+            or not filename
+            or "/" in filename
+            or "\\" in filename
+            or ":" in filename
+            or filename in {".", ".."}
+        ):
+            raise RuntimeError("Invalid output filename.")
+
+        if (
+            not isinstance(expected_hash, str)
+            or not re.fullmatch(
+                r"[0-9a-f]{64}", expected_hash
+            )
+        ):
+            raise RuntimeError("Invalid output fingerprint.")
+
+        path = folder / filename
+
+        if path.is_symlink():
+            raise RuntimeError("Output symbolic link prohibited.")
+
+        path = path.resolve()
+
+        if path.parent != folder or path in seen_paths:
+            raise RuntimeError("Invalid or duplicate output path.")
+
+        seen_paths.add(path)
+
+        if doc is None:
+
+            workspace_count += 1
+            expected = workspace_path
+
         else:
-            clean_rec["aliases"] = []
 
-        if isinstance(clean_rec.get("sections"), list):
-            clean_rec["sections"] = [_clean_text(x) for x in clean_rec["sections"] if _clean_text(x)]
-        else:
-            clean_rec["sections"] = []
+            if (
+                not isinstance(doc, str)
+                or not doc.strip()
+                or doc in seen_documents
+            ):
+                raise RuntimeError("Invalid document identity.")
 
-        if isinstance(clean_rec.get("examples"), list):
-            clean_rec["examples"] = _clean_examples(clean_rec["examples"])
-        else:
-            clean_rec["examples"] = []
+            seen_documents.add(doc)
 
-        clean_rec["builder_intelligence"] = _build_builder_intelligence(clean_rec)
-        clean_rec["builder_score"] = clean_rec["builder_intelligence"]["builder_score"]
-        clean_rec["ranking_priority"] = clean_rec["builder_intelligence"]["ranking_priority"]
+            expected = Path(
+                _upload_phrase_pool_doc_path(ws, doc)
+            ).resolve()
 
-        existing = phrases.get(phrase_text)
+        if path != expected:
+            raise RuntimeError("Output identity mismatch.")
 
-        if existing and isinstance(existing, dict):
-            existing_score = _safe_float(existing.get("builder_score"), 0.0)
-            new_score = _safe_float(clean_rec.get("builder_score"), 0.0)
+        _, payload = _generation_read_json_v1(path)
 
-            if new_score > existing_score:
-                phrases[phrase_text] = clean_rec
-        else:
-            phrases[phrase_text] = clean_rec
+        if payload.get("workspace_id") != ws:
+            raise RuntimeError("Pool workspace mismatch.")
 
-    active = load_active_phrase_set(ws)
-    active_doc_ids = active.get("active_upload_ids") if isinstance(active.get("active_upload_ids"), list) else []
+        if payload.get("document_id") != doc:
+            raise RuntimeError("Pool document mismatch.")
 
-    if not active_doc_ids:
-        active_doc_ids = active.get("active_document_ids") if isinstance(active.get("active_document_ids"), list) else []
+        phrases = payload.get("phrases")
 
-    active_doc_ids = [str(x).strip() for x in active_doc_ids if str(x).strip()]
-    active_doc_set = set(active_doc_ids)
+        if not isinstance(phrases, dict):
+            raise RuntimeError("Invalid phrase mapping.")
 
-    indexed_doc_ids = _extract_indexed_doc_ids(phrases)
-    usable_active_ids = active_doc_set.intersection(indexed_doc_ids)
+        if any(
+            not isinstance(value, dict)
+            for value in phrases.values()
+        ):
+            raise RuntimeError("Invalid phrase record.")
 
-    active_phrase_set_used = False
-    active_filter_reason = "no_active_document_ids"
+        if (
+            type(payload.get("phrase_count")) is not int
+            or payload["phrase_count"] != len(phrases)
+        ):
+            raise RuntimeError("Phrase count mismatch.")
 
-    # Main workspace upload pool must include all indexed upload phrases.
-    # Per-document isolation is handled later by document-specific pool files.
-    filtered = _copy_all_phrases(phrases)
-    active_phrase_set_used = False
+        if (
+            _generation_fingerprint_v1(payload)
+            != expected_hash
+        ):
+            raise RuntimeError("Output fingerprint mismatch.")
 
-    if active_doc_set and usable_active_ids:
-        active_filter_reason = "workspace_pool_all_indexed_phrases_active_docs_ignored"
-    elif active_doc_set and not usable_active_ids:
-        active_filter_reason = "workspace_pool_all_indexed_phrases_stale_active_membership_ignored"
-    else:
-        active_filter_reason = "workspace_pool_all_indexed_phrases_no_active_membership"
+        if doc == document_id:
+            requested = payload
 
-    filtered = _canonical_merge_phrases(filtered)
-    filtered = _sort_phrase_dict(filtered)
+    if workspace_count != 1:
+        raise RuntimeError("Workspace population mismatch.")
 
-    priority_counts = {"HIGH": 0, "MEDIUM": 0, "LOW": 0}
-    for rec in filtered.values():
-        if not isinstance(rec, dict):
-            continue
-        priority = str(rec.get("ranking_priority") or "LOW")
-        if priority not in priority_counts:
-            priority = "LOW"
-        priority_counts[priority] += 1
+    if len(seen_documents) != manifest["document_count"]:
+        raise RuntimeError("Document population mismatch.")
 
-    obj = {
-        "workspace_id": ws,
-        "updated_at": _now_iso(),
-        "source_phrase_count": len(raw_phrases),
-        "quality_filtered_source_count": len(phrases),
-        "phrase_count": len(filtered),
-        "active_phrase_set_used": active_phrase_set_used,
-        "active_filter_reason": active_filter_reason,
-        "active_document_ids_count": len(active_doc_set),
-        "usable_active_document_ids_count": len(usable_active_ids),
-        "indexed_document_ids_count": len(indexed_doc_ids),
-        "builder_intelligence_summary": {
-            "enabled": True,
-            "mode": "exact_anchor_preserving_membership_safe_universal_builder",
-            "ranking_priority_counts": priority_counts,
-            "layers": [
-                "temporal_reasoning",
-                "entity_map",
-                "topic_coherence",
-                "cross_document_reasoning",
-                "long_context_compression",
-                "semantic_completeness_intelligence",
-                "cross_knowledge_fusion",
-                "ontology_alignment",
-                "intelligent_data_compression",
-                "workspace_isolation",
-                "stale_active_membership_recovery",
-                "explainability",
-                "qa_regression_readiness",
-            ],
-        },
-        "phrases": filtered,
+    final, _ = _generation_read_json_v1(manifest_path)
+
+    if final != initial:
+        raise RuntimeError("Generation changed during reading.")
+
+    if requested is None:
+        raise RuntimeError("Requested pool is not committed.")
+
+    return requested
+
+
+def inspect_upload_phrase_generation_v1(workspace_id):
+
+    return {'workspace_id': _ws_safe(workspace_id), 'status': 'RETIRED', 'verified': False, 'generation_id': None, 'operationally_eligible': False, 'historical_evidence_retained': True}
+    result = {
+        "workspace_id": _ws_safe(workspace_id),
+        "status": "INVALID",
+        "verified": False,
+        "generation_id": None,
     }
 
-    _write_json(pool_path, obj)
+    try:
 
-    for indexed_doc_id in sorted(indexed_doc_ids):
-        doc_filtered = _filter_by_active_membership(phrases, {indexed_doc_id})
-        doc_filtered = _canonical_merge_phrases(doc_filtered)
-        doc_filtered = _sort_phrase_dict(doc_filtered)
-
-        doc_priority_counts = {"HIGH": 0, "MEDIUM": 0, "LOW": 0}
-        for rec in doc_filtered.values():
-            if not isinstance(rec, dict):
-                continue
-            priority = str(rec.get("ranking_priority") or "LOW")
-            if priority not in doc_priority_counts:
-                priority = "LOW"
-            doc_priority_counts[priority] += 1
-
-        doc_obj = dict(obj)
-        doc_obj["phrase_count"] = len(doc_filtered)
-        doc_obj["active_phrase_set_used"] = False
-        doc_obj["active_filter_reason"] = "document_specific_pool_by_doc_id"
-        doc_obj["active_document_ids_count"] = 1
-        doc_obj["usable_active_document_ids_count"] = 1
-        doc_obj["document_specific_pool"] = True
-        doc_obj["document_id"] = indexed_doc_id
-        doc_obj["builder_intelligence_summary"] = dict(obj.get("builder_intelligence_summary") or {})
-        doc_obj["builder_intelligence_summary"]["ranking_priority_counts"] = doc_priority_counts
-        doc_obj["phrases"] = doc_filtered
-
-        _write_json(
-            _upload_phrase_pool_doc_path(ws, indexed_doc_id),
-            doc_obj,
+        ws, pool, manifest_path = (
+            _generation_paths_v1(workspace_id)
         )
 
-    return obj
+        if manifest_path.is_symlink():
+            return result
+
+        try:
+            manifest_path.stat()
+
+        except FileNotFoundError:
+
+            result["status"] = (
+                "UNVERIFIED_LEGACY"
+                if pool.exists()
+                else "ABSENT"
+            )
+
+            return result
+
+        initial, manifest = (
+            _generation_read_json_v1(manifest_path)
+        )
+
+        if (
+            manifest.get("workspace_id") != ws
+            or manifest.get("schema_version")
+                != "upload_phrase_generation_v1"
+        ):
+            return result
+
+        result["generation_id"] = (
+            manifest.get("generation_id")
+        )
+
+        status = manifest.get("status")
+
+        if not isinstance(status, str):
+            return result
+
+        if status in {
+            "PUBLISHING", "FAILED", "INVALIDATED"
+        }:
+
+            result["status"] = status
+            return result
+
+        if status != "COMMITTED":
+            return result
+
+        load_committed_upload_phrase_pool_v1(ws)
+
+        final, _ = _generation_read_json_v1(manifest_path)
+
+        if final != initial:
+
+            result["status"] = "CHANGED"
+            return result
+
+        result["status"] = "COMMITTED"
+        result["verified"] = True
+
+    except (RuntimeError, ValueError, OSError):
+
+        result["status"] = "INVALID"
+
+    return result
+
+
+import threading as _upload_generation_threading
+
+_UPLOAD_GENERATION_MUTEXES = {}
+_UPLOAD_GENERATION_MUTEX_GUARD = (
+    _upload_generation_threading.Lock()
+)
+_UPLOAD_GENERATION_LOCAL = (
+    _upload_generation_threading.local()
+)
+
+
+def upload_phrase_generation_transaction_v1(workspace_id):
+
+    import os
+    import time
+
+    from contextlib import contextmanager
+
+    ws, pool, manifest = (
+        _generation_paths_v1(workspace_id)
+    )
+
+    lock_path = pool.parent / (
+        f"upload_generation_{ws}.lock"
+    )
+
+    key = os.path.normcase(str(lock_path))
+
+    @contextmanager
+    def transaction():
+
+        active = getattr(
+            _UPLOAD_GENERATION_LOCAL,
+            "active",
+            None
+        )
+
+        if active is None:
+
+            active = set()
+            _UPLOAD_GENERATION_LOCAL.active = active
+
+        if key in active:
+            yield
+            return
+
+        with _UPLOAD_GENERATION_MUTEX_GUARD:
+
+            mutex = _UPLOAD_GENERATION_MUTEXES.setdefault(
+                key,
+                _upload_generation_threading.RLock()
+            )
+
+        if not mutex.acquire(timeout=30):
+
+            raise TimeoutError(
+                "Generation thread lock timeout."
+            )
+
+        try:
+
+            lock_path.parent.mkdir(
+                parents=True,
+                exist_ok=True
+            )
+
+            if lock_path.is_symlink():
+                raise RuntimeError("Invalid lock path.")
+
+            with lock_path.open("a+b") as handle:
+
+                acquired = False
+                deadline = time.monotonic() + 30
+
+                try:
+
+                    if os.name == "nt":
+
+                        import msvcrt
+
+                        while not acquired:
+
+                            try:
+
+                                handle.seek(0)
+
+                                msvcrt.locking(
+                                    handle.fileno(),
+                                    msvcrt.LK_NBLCK,
+                                    1
+                                )
+
+                                acquired = True
+
+                            except OSError:
+
+                                if time.monotonic() >= deadline:
+                                    raise TimeoutError(
+                                        "Generation process lock timeout."
+                                    )
+
+                                time.sleep(0.05)
+
+                    else:
+
+                        import fcntl
+
+                        while not acquired:
+
+                            try:
+
+                                fcntl.flock(
+                                    handle.fileno(),
+                                    fcntl.LOCK_EX |
+                                    fcntl.LOCK_NB
+                                )
+
+                                acquired = True
+
+                            except BlockingIOError:
+
+                                if time.monotonic() >= deadline:
+                                    raise TimeoutError(
+                                        "Generation process lock timeout."
+                                    )
+
+                                time.sleep(0.05)
+
+                    handle.seek(0, os.SEEK_END)
+
+                    if handle.tell() == 0:
+
+                        handle.write(b"\0")
+                        handle.flush()
+
+                    active.add(key)
+
+                    try:
+                        yield
+
+                    finally:
+                        active.discard(key)
+
+                finally:
+
+                    if acquired:
+
+                        if os.name == "nt":
+
+                            handle.seek(0)
+
+                            msvcrt.locking(
+                                handle.fileno(),
+                                msvcrt.LK_UNLCK,
+                                1
+                            )
+
+                        else:
+
+                            fcntl.flock(
+                                handle.fileno(),
+                                fcntl.LOCK_UN
+                            )
+
+        finally:
+
+            mutex.release()
+
+    return transaction()
+
+
+def invalidate_upload_phrase_generation_v1(
+    workspace_id,
+    *,
+    reason,
+    expected_pool_path=None,
+):
+
+    raise RuntimeError('RETIRED_COMPONENT: upload_phrase_pool_builder.py::invalidate_upload_phrase_generation_v1')
+    import uuid
+
+    from datetime import datetime, timezone
+
+    ws, pool, manifest = (
+        _generation_paths_v1(workspace_id)
+    )
+
+    if expected_pool_path is not None:
+
+        if pool != Path(expected_pool_path).resolve():
+            raise RuntimeError("Session pool path mismatch.")
+
+    with upload_phrase_generation_transaction_v1(ws):
+
+        marker = {
+            "schema_version": "upload_phrase_generation_v1",
+            "workspace_id": ws,
+            "generation_id": uuid.uuid4().hex,
+            "status": "INVALIDATED",
+            "reason": str(reason),
+            "invalidated_at": datetime.now(
+                timezone.utc
+            ).isoformat(),
+            "output_count": 0,
+            "document_count": 0,
+            "files": [],
+        }
+
+        _write_json(manifest, marker)
+
+        return marker
+
+def _publish_upload_phrase_generation_v1(workspace_id, outputs):
+    """Publish prepared pools with explicit generation evidence.
+
+    Existing pool paths and payload schemas are retained.
+    The manifest contains metadata and fingerprints only.
+
+    Consumers must independently enforce manifest status
+    and fingerprints before treating a generation as valid.
+    """
+    import hashlib
+    import os
+    import time
+    import uuid
+    from datetime import datetime, timezone
+    ws = _ws_safe(workspace_id)
+    if not isinstance(outputs, list) or not outputs:
+        raise ValueError('No prepared phrase pool outputs.')
+    workspace_path = Path(_upload_phrase_pool_path(ws)).resolve()
+    folder = workspace_path.parent
+    manifest_path = folder / f'upload_generation_{ws}.json'
+    lock_path = folder / f'upload_generation_{ws}.lock'
+
+    def timestamp():
+        return datetime.now(timezone.utc).isoformat()
+
+    def fingerprint(payload):
+        encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8')
+        return hashlib.sha256(encoded).hexdigest()
+    prepared = []
+    seen_paths = set()
+    seen_documents = set()
+    workspace_outputs = 0
+    for path, payload in outputs:
+        path = Path(path)
+        if path.is_symlink():
+            raise RuntimeError('Phrase pool symbolic links are prohibited.')
+        path = path.resolve()
+        if path.parent != folder:
+            raise ValueError('Phrase pool output escaped its storage directory.')
+        if path in seen_paths:
+            raise ValueError('Duplicate phrase pool output path.')
+        if not isinstance(payload, dict):
+            raise ValueError('Invalid phrase pool output.')
+        if payload.get('workspace_id') != ws:
+            raise ValueError('Phrase pool workspace identity mismatch.')
+        phrases = payload.get('phrases')
+        if not isinstance(phrases, dict):
+            raise ValueError('Invalid phrase pool phrase mapping.')
+        if payload.get('phrase_count') != len(phrases):
+            raise ValueError('Phrase pool count mismatch.')
+        document_id = payload.get('document_id')
+        if path == workspace_path:
+            if document_id:
+                raise ValueError('Workspace pool contains document identity.')
+            workspace_outputs += 1
+        else:
+            if not isinstance(document_id, str) or not document_id.strip():
+                raise ValueError('Document pool identity missing.')
+            expected_path = Path(_upload_phrase_pool_doc_path(ws, document_id)).resolve()
+            if path != expected_path:
+                raise ValueError('Document pool path identity mismatch.')
+            if document_id in seen_documents:
+                raise ValueError('Duplicate document pool identity.')
+            seen_documents.add(document_id)
+        encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+        detached = json.loads(encoded)
+        if detached != payload:
+            raise ValueError('Phrase pool serialization changed content.')
+        prepared.append({'path': path, 'payload': detached, 'document_id': document_id, 'sha256': fingerprint(detached)})
+        seen_paths.add(path)
+    if workspace_outputs != 1:
+        raise ValueError('Exactly one workspace pool is required.')
+    prepared.sort(key=lambda item: (item['path'] != workspace_path, item['path'].name))
+    folder.mkdir(parents=True, exist_ok=True)
+    if manifest_path.is_symlink() or lock_path.is_symlink():
+        raise RuntimeError('Generation metadata symbolic links are prohibited.')
+    with upload_phrase_generation_transaction_v1(ws):
+        generation_id = uuid.uuid4().hex
+        manifest = {'schema_version': 'upload_phrase_generation_v1', 'workspace_id': ws, 'generation_id': generation_id, 'status': 'PUBLISHING', 'started_at': timestamp(), 'output_count': len(prepared), 'document_count': len(seen_documents), 'files': [{'filename': item['path'].name, 'document_id': item['document_id'], 'sha256': item['sha256']} for item in prepared]}
+        _write_json(manifest_path, manifest)
+        try:
+            for item in prepared:
+                _write_json(item['path'], item['payload'])
+            for item in prepared:
+                actual = json.loads(item['path'].read_text(encoding='utf-8'))
+                if fingerprint(actual) != item['sha256']:
+                    raise RuntimeError('Published phrase pool fingerprint mismatch.')
+            manifest['status'] = 'COMMITTED'
+            manifest['committed_at'] = timestamp()
+            _write_json(manifest_path, manifest)
+        except Exception:
+            manifest['status'] = 'FAILED'
+            manifest.pop('committed_at', None)
+            manifest['failed_at'] = timestamp()
+            try:
+                _write_json(manifest_path, manifest)
+            except Exception:
+                pass
+            raise
+        return manifest
+
+def _validate_upload_source_workspace_v1(
+    workspace_id,
+    source,
+):
+
+    ws = _ws_safe(workspace_id)
+
+    if source is None:
+
+        return {"phrases": {}}
+
+    source = _validate_upload_phrase_source(source)
+
+    identity = source.get("workspace_id")
+
+    if "workspace_id" in source:
+
+        if (
+            not isinstance(identity, str)
+            or identity != ws
+        ):
+
+            raise RuntimeError(
+                "Upload phrase source workspace mismatch."
+            )
+
+    elif source["phrases"]:
+
+        raise RuntimeError(
+            "Nonempty upload phrase source lacks workspace identity."
+        )
+
+    return source
+
+
+def build_upload_phrase_pool(ws: str) -> Dict[str, Any]:
+    raise RuntimeError('RETIRED_COMPONENT: upload_phrase_pool_builder.py::build_upload_phrase_pool')
+    with upload_phrase_generation_transaction_v1(ws):
+        _generation_outputs = []
+        ws = _ws_safe(ws)
+        src_path = _upload_phrase_index_path(ws)
+        pool_path = _upload_phrase_pool_path(ws)
+        src = _validate_upload_source_workspace_v1(ws, _safe_read_json(src_path))
+        raw_phrases = src.get('phrases') if isinstance(src.get('phrases'), dict) else {}
+        phrases: Dict[str, Any] = {}
+        for k, v in raw_phrases.items():
+            nk = _clean_text(k)
+            if not nk or not isinstance(v, dict):
+                continue
+            clean_rec = dict(v)
+            source_type = _clean_text(clean_rec.get('source_type') or '')
+            phrase_text = _light_normalize_phrase(_clean_text(clean_rec.get('phrase') or nk))
+            if not phrase_text:
+                continue
+            gate_result = _quality_gate_phrase_with_metadata(phrase_text, source_type=source_type or '', snippet=_extract_record_snippet(clean_rec))
+            gate_reason = str(gate_result.get('reason') or '')
+            hard_pool_reject = gate_reason in {'malformed_wrapper', 'malformed_wrapper_validation_failed', 'orphan_tail', 'orphan_tail_start', 'boundary_spillover', 'prefix_suffix_spillover', 'sentence_fragment', 'sentence_fragment_phrase', 'semantic_anchor_validation_failed', 'semantic_closure_incomplete', 'standalone_semantic_integrity_failed'}
+            if not gate_result.get('keep') and hard_pool_reject:
+                continue
+            phrase_text = _light_normalize_phrase(str(gate_result.get('phrase') or phrase_text))
+            if not phrase_text:
+                continue
+            if _matches_builder_noise_pattern(phrase_text):
+                continue
+            canonical_text = _light_normalize_phrase(_clean_text(clean_rec.get('canonical') or phrase_text))
+            if not canonical_text:
+                canonical_text = phrase_text
+            _preserve_intelligence_metadata(clean_rec, gate_result)
+            clean_rec['phrase'] = phrase_text
+            clean_rec['canonical'] = canonical_text
+            strength_score = _extract_strength_score(clean_rec)
+            if 'score' not in clean_rec or not _safe_float(clean_rec.get('score'), 0.0):
+                clean_rec['score'] = strength_score
+            if isinstance(clean_rec.get('aliases'), list):
+                clean_aliases: List[str] = []
+                seen_aliases: Set[str] = set()
+                for x in clean_rec['aliases']:
+                    ax = _light_normalize_phrase(str(x or ''))
+                    if not ax or ax == phrase_text or ax in seen_aliases:
+                        continue
+                    clean_aliases.append(ax)
+                    seen_aliases.add(ax)
+                clean_rec['aliases'] = clean_aliases[:5]
+            else:
+                clean_rec['aliases'] = []
+            if isinstance(clean_rec.get('sections'), list):
+                clean_rec['sections'] = [_clean_text(x) for x in clean_rec['sections'] if _clean_text(x)]
+            else:
+                clean_rec['sections'] = []
+            if isinstance(clean_rec.get('examples'), list):
+                clean_rec['examples'] = _clean_examples(clean_rec['examples'])
+            else:
+                clean_rec['examples'] = []
+            clean_rec['builder_intelligence'] = _build_builder_intelligence(clean_rec)
+            clean_rec['builder_score'] = clean_rec['builder_intelligence']['builder_score']
+            clean_rec['ranking_priority'] = clean_rec['builder_intelligence']['ranking_priority']
+            existing = phrases.get(phrase_text)
+            if existing and isinstance(existing, dict):
+                existing_score = _safe_float(existing.get('builder_score'), 0.0)
+                new_score = _safe_float(clean_rec.get('builder_score'), 0.0)
+                if new_score > existing_score:
+                    phrases[phrase_text] = clean_rec
+            else:
+                phrases[phrase_text] = clean_rec
+        active = load_active_phrase_set(ws)
+        active_doc_ids = active.get('active_upload_ids') if isinstance(active.get('active_upload_ids'), list) else []
+        if not active_doc_ids:
+            active_doc_ids = active.get('active_document_ids') if isinstance(active.get('active_document_ids'), list) else []
+        active_doc_ids = [str(x).strip() for x in active_doc_ids if str(x).strip()]
+        active_doc_set = set(active_doc_ids)
+        indexed_doc_ids = _extract_indexed_doc_ids(phrases)
+        usable_active_ids = active_doc_set.intersection(indexed_doc_ids)
+        active_phrase_set_used = False
+        active_filter_reason = 'no_active_document_ids'
+        filtered = _copy_all_phrases(phrases)
+        active_phrase_set_used = False
+        if active_doc_set and usable_active_ids:
+            active_filter_reason = 'workspace_pool_all_indexed_phrases_active_docs_ignored'
+        elif active_doc_set and (not usable_active_ids):
+            active_filter_reason = 'workspace_pool_all_indexed_phrases_stale_active_membership_ignored'
+        else:
+            active_filter_reason = 'workspace_pool_all_indexed_phrases_no_active_membership'
+        filtered = _canonical_merge_phrases(filtered)
+        filtered = _sort_phrase_dict(filtered)
+        priority_counts = {'HIGH': 0, 'MEDIUM': 0, 'LOW': 0}
+        for rec in filtered.values():
+            if not isinstance(rec, dict):
+                continue
+            priority = str(rec.get('ranking_priority') or 'LOW')
+            if priority not in priority_counts:
+                priority = 'LOW'
+            priority_counts[priority] += 1
+        obj = {'workspace_id': ws, 'updated_at': _now_iso(), 'source_phrase_count': len(raw_phrases), 'quality_filtered_source_count': len(phrases), 'phrase_count': len(filtered), 'active_phrase_set_used': active_phrase_set_used, 'active_filter_reason': active_filter_reason, 'active_document_ids_count': len(active_doc_set), 'usable_active_document_ids_count': len(usable_active_ids), 'indexed_document_ids_count': len(indexed_doc_ids), 'builder_intelligence_summary': {'enabled': True, 'mode': 'exact_anchor_preserving_membership_safe_universal_builder', 'ranking_priority_counts': priority_counts, 'layers': ['temporal_reasoning', 'entity_map', 'topic_coherence', 'cross_document_reasoning', 'long_context_compression', 'semantic_completeness_intelligence', 'cross_knowledge_fusion', 'ontology_alignment', 'intelligent_data_compression', 'workspace_isolation', 'stale_active_membership_recovery', 'explainability', 'qa_regression_readiness']}, 'phrases': filtered}
+        _generation_outputs.append((pool_path, obj))
+        for indexed_doc_id in sorted(indexed_doc_ids):
+            doc_filtered = _filter_by_active_membership(phrases, {indexed_doc_id})
+            doc_filtered = _canonical_merge_phrases(doc_filtered)
+            doc_filtered = _sort_phrase_dict(doc_filtered)
+            doc_priority_counts = {'HIGH': 0, 'MEDIUM': 0, 'LOW': 0}
+            for rec in doc_filtered.values():
+                if not isinstance(rec, dict):
+                    continue
+                priority = str(rec.get('ranking_priority') or 'LOW')
+                if priority not in doc_priority_counts:
+                    priority = 'LOW'
+                doc_priority_counts[priority] += 1
+            doc_obj = dict(obj)
+            doc_obj['phrase_count'] = len(doc_filtered)
+            doc_obj['active_phrase_set_used'] = False
+            doc_obj['active_filter_reason'] = 'document_specific_pool_by_doc_id'
+            doc_obj['active_document_ids_count'] = 1
+            doc_obj['usable_active_document_ids_count'] = 1
+            doc_obj['document_specific_pool'] = True
+            doc_obj['document_id'] = indexed_doc_id
+            doc_obj['builder_intelligence_summary'] = dict(obj.get('builder_intelligence_summary') or {})
+            doc_obj['builder_intelligence_summary']['ranking_priority_counts'] = doc_priority_counts
+            doc_obj['phrases'] = doc_filtered
+            _generation_outputs.append((_upload_phrase_pool_doc_path(ws, indexed_doc_id), doc_obj))
+        _publish_upload_phrase_generation_v1(ws, _generation_outputs)
+        return obj
 
 
 

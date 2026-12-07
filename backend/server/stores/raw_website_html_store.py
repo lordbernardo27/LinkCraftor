@@ -93,6 +93,13 @@ def save_raw_website_html_store_v1(
     workspace_id: str,
     store: Dict[str, Any],
 ) -> Path:
+
+    # Whole-store replacement is internal to the transaction guard.
+    from backend.server.stores.raw_html_transaction_guard import (
+        _require_authorized_canonical_save,
+    )
+    _require_authorized_canonical_save(workspace_id)
+
     path = _store_path_v1(workspace_id)
 
     store["updated_at_utc"] = (
@@ -149,6 +156,7 @@ def save_raw_website_html_store_v1(
     return path
 
 
+
 def upsert_raw_website_html_v1(
     *,
     workspace_id: str,
@@ -159,7 +167,10 @@ def upsert_raw_website_html_v1(
     content_type: str = "",
     metadata: Dict[str, Any] | None = None,
 ) -> Dict[str, Any]:
-    store = load_raw_website_html_store_v1(workspace_id)
+    """Guarded insert; conflicting refresh requires separate approval."""
+    from backend.server.stores.raw_html_transaction_guard import (
+        commit_raw_html_records_v1,
+    )
 
     html_id = html_id_for_url_v1(url)
     now = datetime.now(timezone.utc).isoformat()
@@ -178,12 +189,13 @@ def upsert_raw_website_html_v1(
         "source_type": "raw_website_html",
     }
 
-    store.setdefault("pages", {})
-    store["pages"][html_id] = record
-
-    save_raw_website_html_store_v1(workspace_id, store)
+    commit_raw_html_records_v1(
+        workspace_id,
+        {html_id: record},
+    )
 
     return record
+
 
 
 def get_raw_website_html_v1(

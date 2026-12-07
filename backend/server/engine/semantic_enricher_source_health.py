@@ -84,7 +84,7 @@ def assess_enricher_source_health(
             health = "degraded"
             degraded.append(name)
         elif unknown_status or status in (
-            "pending", "not_executed", "not_queried"
+            "pending", "not_executed", "not_queried", "source_unavailable"
         ):
             health = "unknown"
             unknown.append(name)
@@ -101,7 +101,7 @@ def assess_enricher_source_health(
             "original_status": status,
             "execution_status": (
                 "not_executed"
-                if status in ("pending", "not_executed", "not_queried")
+                if status in ("pending", "not_executed", "not_queried", "source_unavailable")
                 else "unknown"
                 if unknown_status
                 else "reported"

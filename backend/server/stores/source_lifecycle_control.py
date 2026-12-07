@@ -214,8 +214,25 @@ def load_lifecycle_control(workspace_id: str) -> Dict[str, Any]:
 
 
 def save_lifecycle_control(workspace_id: str, registry: Dict[str, Any]) -> Path:
+    """Commit lifecycle state and independently verify persisted bytes."""
     registry["updated_at"] = _now_iso()
-    return _write_json(lifecycle_control_path(workspace_id), registry)
+    path = lifecycle_control_path(workspace_id)
+
+    expected_payload = json.dumps(
+        registry,
+        indent=2,
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+    _write_json(path, registry)
+
+    if not path.is_file():
+        raise OSError("LIFECYCLE_REGISTRY_COMMIT_MISSING")
+
+    if path.read_bytes() != expected_payload:
+        raise OSError("LIFECYCLE_REGISTRY_COMMIT_UNVERIFIED")
+
+    return path
 
 
 def _source_key(source_type: str, source_id: str) -> str:
@@ -407,75 +424,33 @@ def editor_delete_source(
 
 
 @_lifecycle_mutation
-def update_source_version(
-    *,
-    workspace_id: str,
-    source_type: str,
-    source_id: str,
-    document_ids: List[str] | None = None,
-    snapshot_id: str = "",
-    asset_version_id: str = "",
-    content_hash: str = "",
-    reason: str = "",
-) -> Dict[str, Any]:
+def update_source_version(*, workspace_id: str, source_type: str, source_id: str, document_ids: List[str] | None=None, snapshot_id: str='', asset_version_id: str='', content_hash: str='', reason: str='') -> Dict[str, Any]:
     registry = load_lifecycle_control(workspace_id)
     key = _source_key(source_type, source_id)
-
-    existing = registry.get("sources", {}).get(key)
-    if isinstance(existing, dict):
-        if (
-            existing.get("status") in ("disconnected", "deleted")
-            or existing.get("physical_delete_pending_explicit_purge")
-            is True
-        ):
-            raise ValueError(
-                "Version update cannot reactivate a disconnected "
-                "or deleted source. Explicit restoration is required."
-            )
-
-    source = registry.setdefault("sources", {}).setdefault(key, {
-        "source_key": key,
-        "source_type": source_type,
-        "source_id": source_id,
-        "source_name": "",
-        "document_ids": [],
-        "metadata": {},
-        "created_at": _now_iso(),
-    })
-
-    if document_ids:
-        source["document_ids"] = sorted(set((source.get("document_ids") or []) + document_ids))
-
-    versions = source.setdefault("versions", [])
-    version_record = {
-        "snapshot_id": snapshot_id or _event_id("snapshot", source_type, source_id, content_hash),
-        "asset_version_id": asset_version_id or _event_id("asset", source_type, source_id, content_hash),
-        "content_hash": content_hash,
-        "document_ids": document_ids or [],
-        "created_at": _now_iso(),
-    }
-
+    sources = registry.get('sources')
+    if not isinstance(sources, dict):
+        raise ValueError('INVALID_LIFECYCLE_SOURCE_REGISTRY')
+    existing = sources.get(key)
+    _protect_existing_source_version_permissions_v1(existing)
+    plan = _plan_source_version_registration_v1(registry=registry, source_type=source_type, source_id=source_id, document_ids=document_ids, content_hash=content_hash, snapshot_id=snapshot_id, asset_version_id=asset_version_id)
+    version_record = plan['version']
+    if plan['action'] == 'REUSED':
+        return {'ok': True, 'source': existing, 'event': None, 'version': version_record, 'version_action': 'REUSED', 'version_role': plan['version_role']}
+    source = sources.setdefault(key, {'source_key': key, 'source_type': source_type, 'source_id': source_id, 'source_name': '', 'document_ids': [], 'metadata': {}, 'created_at': _now_iso()})
+    source['document_ids'] = sorted(set((source.get('document_ids') or []) + version_record['document_ids']))
+    versions = source.setdefault('versions', [])
+    _require_current_version_metadata_alignment_v1(source, version_record)
     versions.append(version_record)
-
-    source["status"] = "active"
-    source["sync_allowed"] = True
-    source["latest_snapshot_id"] = version_record["snapshot_id"]
-    source["latest_asset_version_id"] = version_record["asset_version_id"]
-    source["version_status"] = "VERSION_REGISTRY_ALIGNED"
-    source["updated_at"] = _now_iso()
-
-    event = _record_event(
-        registry,
-        event_type="source_updated",
-        source_type=source_type,
-        source_id=source_id,
-        document_ids=document_ids or [],
-        reason=reason,
-        metadata=version_record,
-    )
-
+    source['status'] = 'active'
+    source.setdefault('sync_allowed', True)
+    source['latest_snapshot_id'] = version_record['snapshot_id']
+    source['latest_asset_version_id'] = version_record['asset_version_id']
+    source['version_status'] = 'VERSION_REGISTRY_ALIGNED'
+    source['updated_at'] = _now_iso()
+    _inspect_source_version_registry_v1(source)
+    event = _record_event(registry, event_type='source_updated', source_type=source_type, source_id=source_id, document_ids=version_record['document_ids'], reason=reason, metadata=version_record)
     save_lifecycle_control(workspace_id, registry)
-    return {"ok": True, "source": source, "event": event, "version": version_record}
+    return {'ok': True, 'source': source, 'event': event, 'version': version_record, 'version_action': 'VERSION_REGISTERED', 'version_role': 'CURRENT'}
 
 
 @_lifecycle_mutation
@@ -799,79 +774,65 @@ def authorize_semantic_processing(
     return {"ok": True, "source": source, "event": event}
 
 
-def evaluate_source_semantic_readiness(
-    *,
-    workspace_id: str,
-    source_type: str,
-    source_id: str,
-    document_id: str = "",
-    content_hash: str = "",
-) -> Dict[str, Any]:
+def evaluate_source_semantic_readiness(*, workspace_id: str, source_type: str, source_id: str, document_id: str='', content_hash: str='') -> Dict[str, Any]:
     registry = load_lifecycle_control(workspace_id)
     key = _source_key(source_type, source_id)
-    source = registry.get("sources", {}).get(key)
-
+    source = registry.get('sources', {}).get(key)
     reasons: List[str] = []
-
+    version_role = 'UNRESOLVED'
+    matched_snapshot_id = None
+    matched_asset_version_id = None
+    version_integrity_error = None
     if not isinstance(source, dict):
-        reasons.append("SOURCE_NOT_REGISTERED")
+        reasons.append('SOURCE_NOT_REGISTERED')
         source = {}
     else:
-        if source.get("status") != "active":
-            reasons.append("SOURCE_NOT_ACTIVE")
-
-        if source.get("authorization_status") != "AUTHORIZED":
-            reasons.append("SOURCE_NOT_AUTHORIZED")
-
-        if source.get("workspace_authorized") is not True:
-            reasons.append("WORKSPACE_NOT_AUTHORIZED")
-
-        if not str(source.get("latest_snapshot_id") or "").strip():
-            reasons.append("SOURCE_SNAPSHOT_REFERENCE_MISSING")
-
-        if not str(source.get("latest_asset_version_id") or "").strip():
-            reasons.append("VERSION_ASSET_REFERENCE_MISSING")
-
-        if source.get("version_status") != "VERSION_REGISTRY_ALIGNED":
-            reasons.append("VERSION_REGISTRY_NOT_ALIGNED")
-
-        if source.get("semantic_processing_authorized") is not True:
-            reasons.append("SEMANTIC_PROCESSING_NOT_AUTHORIZED")
-
-        if source.get("semantic_authorization_status") != "AUTHORIZED":
-            reasons.append("SEMANTIC_AUTHORIZATION_NOT_AUTHORIZED")
-
-        if document_id and document_id not in (source.get("document_ids") or []):
-            reasons.append("DOCUMENT_NOT_REGISTERED_TO_SOURCE")
-
-        if content_hash:
-            versions = source.get("versions") or []
-            matching_version = any(
-                isinstance(version, dict)
-                and version.get("content_hash") == content_hash
-                and (
-                    not document_id
-                    or document_id in (version.get("document_ids") or [])
-                )
-                for version in versions
-            )
-            if not matching_version:
-                reasons.append("CONTENT_VERSION_NOT_REGISTERED")
-
+        if source.get('status') != 'active':
+            reasons.append('SOURCE_NOT_ACTIVE')
+        if source.get('authorization_status') != 'AUTHORIZED':
+            reasons.append('SOURCE_NOT_AUTHORIZED')
+        if source.get('workspace_authorized') is not True:
+            reasons.append('WORKSPACE_NOT_AUTHORIZED')
+        if not str(source.get('latest_snapshot_id') or '').strip():
+            reasons.append('SOURCE_SNAPSHOT_REFERENCE_MISSING')
+        if not str(source.get('latest_asset_version_id') or '').strip():
+            reasons.append('VERSION_ASSET_REFERENCE_MISSING')
+        if source.get('version_status') != 'VERSION_REGISTRY_ALIGNED':
+            reasons.append('VERSION_REGISTRY_NOT_ALIGNED')
+        if source.get('active_semantic_processing') is not True:
+            reasons.append('ACTIVE_SEMANTIC_PROCESSING_DISABLED')
+        if source.get('semantic_processing_authorized') is not True:
+            reasons.append('SEMANTIC_PROCESSING_NOT_AUTHORIZED')
+        if source.get('semantic_authorization_status') != 'AUTHORIZED':
+            reasons.append('SEMANTIC_AUTHORIZATION_NOT_AUTHORIZED')
+        if document_id and document_id not in (source.get('document_ids') or []):
+            reasons.append('DOCUMENT_NOT_REGISTERED_TO_SOURCE')
+        try:
+            inspected_versions = _inspect_source_version_registry_v1(source)
+            if inspected_versions['latest'] is not None:
+                _require_current_version_metadata_alignment_v1(source, inspected_versions['latest'])
+            if inspected_versions['latest'] is None:
+                reasons.append('CURRENT_SOURCE_VERSION_UNAVAILABLE')
+            elif not document_id and (not content_hash):
+                version_role = 'SOURCE_LEVEL'
+            elif not document_id or not content_hash:
+                reasons.append('EXACT_VERSION_IDENTITY_REQUIRED')
+            else:
+                resolved = resolve_source_version_v1(source, document_id=document_id, content_hash=content_hash)
+                version_role = resolved['version_role']
+                if resolved['matched'] is not True:
+                    reasons.append('CONTENT_VERSION_NOT_REGISTERED')
+                else:
+                    matched_version = resolved['version']
+                    matched_snapshot_id = matched_version['snapshot_id']
+                    matched_asset_version_id = matched_version['asset_version_id']
+                    if version_role != 'CURRENT':
+                        reasons.append('HISTORICAL_SOURCE_VERSION')
+        except (ValueError, TypeError) as exc:
+            reasons.append('SOURCE_VERSION_INTEGRITY_INVALID')
+            version_integrity_error = str(exc)
     eligible = len(reasons) == 0
-
-    return {
-        "schema_version": "source_semantic_readiness_v1",
-        "workspace_id": _safe_ws(workspace_id),
-        "source_key": key,
-        "source_type": source_type,
-        "source_id": source_id,
-        "document_id": document_id,
-        "eligible": eligible,
-        "readiness_status": "READY" if eligible else "BLOCKED",
-        "reasons": reasons,
-        "source": source,
-    }
+    return {'schema_version': 'source_semantic_readiness_v1', 'workspace_id': _safe_ws(workspace_id), 'source_key': key, 'source_type': source_type, 'source_id': source_id, 'document_id': document_id, 'eligible': eligible, 'readiness_status': 'READY' if eligible else 'BLOCKED', 'reasons': reasons, 'source': source, 'version_role': version_role, 'snapshot_id': matched_snapshot_id, 'asset_version_id': matched_asset_version_id, 'version_integrity_error': version_integrity_error, 'is_current_version': version_role == 'CURRENT'}
 
 def explain_source_lifecycle_control_v1() -> Dict[str, Any]:
     return {
@@ -893,3 +854,653 @@ def explain_source_lifecycle_control_v1() -> Dict[str, Any]:
         },
         "next_stage": "Verification 6G — Universal Article Body Store",
     }
+
+def evaluate_source_synchronization_readiness_v1(
+    *,
+    workspace_id: str,
+    source_type: str,
+    source_id: str,
+) -> Dict[str, Any]:
+
+    registry = load_lifecycle_control(workspace_id)
+
+    key = _source_key(source_type, source_id)
+
+    source = registry.get("sources", {}).get(key)
+
+    reasons = []
+
+    if not isinstance(source, dict):
+
+        reasons.append("SOURCE_NOT_REGISTERED")
+        source = {}
+
+    else:
+
+        if source.get("status") != "active":
+            reasons.append("SOURCE_NOT_ACTIVE")
+
+        if source.get("authorization_status") != "AUTHORIZED":
+            reasons.append("SOURCE_NOT_AUTHORIZED")
+
+        if source.get("workspace_authorized") is not True:
+            reasons.append("WORKSPACE_NOT_AUTHORIZED")
+
+        if source.get("sync_allowed") is not True:
+            reasons.append("SOURCE_SYNCHRONIZATION_DISABLED")
+
+        if source.get(
+            "physical_delete_pending_explicit_purge"
+        ) is True:
+
+            reasons.append("SOURCE_PENDING_EXPLICIT_PURGE")
+
+    eligible = not reasons
+
+    return {
+        "schema_version": "source_sync_readiness_v1",
+        "workspace_id": _safe_ws(workspace_id),
+        "source_key": key,
+        "source_type": source_type,
+        "source_id": source_id,
+        "eligible": eligible,
+        "readiness_status": (
+            "READY" if eligible else "BLOCKED"
+        ),
+        "reasons": reasons,
+    }
+
+
+def _protect_existing_source_version_permissions_v1(
+    source
+):
+
+    if source is None:
+        return
+
+    if not isinstance(source, dict):
+        raise ValueError("Invalid existing source record.")
+
+    if source.get("status") != "active":
+        raise ValueError(
+            "Version update cannot reactivate an inactive source."
+        )
+
+    if source.get(
+        "physical_delete_pending_explicit_purge"
+    ) is True:
+
+        raise ValueError(
+            "Version update prohibited for source pending purge."
+        )
+
+    established = bool(
+        source.get("versions")
+        or source.get("latest_snapshot_id")
+        or source.get("latest_asset_version_id")
+        or source.get("version_status")
+        == "VERSION_REGISTRY_ALIGNED"
+    )
+
+    # Explicit denial must never be overridden.
+    # Established sources must have valid permission.
+
+    if (
+        "sync_allowed" in source
+        or established
+    ) and source.get("sync_allowed") is not True:
+
+        raise ValueError(
+            "SOURCE_SYNCHRONIZATION_DISABLED"
+        )
+
+    if established:
+
+        if source.get("authorization_status") != "AUTHORIZED":
+            raise ValueError("SOURCE_NOT_AUTHORIZED")
+
+        if source.get("workspace_authorized") is not True:
+            raise ValueError("WORKSPACE_NOT_AUTHORIZED")
+
+def _validate_version_content_hash_v1(content_hash):
+
+    if (
+        not isinstance(content_hash, str)
+        or len(content_hash) != 64
+        or any(
+            character not in "0123456789abcdef"
+            for character in content_hash
+        )
+    ):
+
+        raise ValueError("INVALID_VERSION_CONTENT_HASH")
+
+    return content_hash
+
+
+def _validate_version_document_ids_v1(document_ids):
+
+    if (
+        not isinstance(document_ids, list)
+        or not document_ids
+        or any(
+            not isinstance(value, str)
+            or not value
+            or value != value.strip()
+            for value in document_ids
+        )
+    ):
+
+        raise ValueError("INVALID_VERSION_DOCUMENT_MEMBERSHIP")
+
+    if len(set(document_ids)) != len(document_ids):
+
+        raise ValueError("DUPLICATE_VERSION_DOCUMENT_MEMBERSHIP")
+
+    return sorted(document_ids)
+
+
+def _validate_version_identity_v1(value, label):
+
+    if (
+        not isinstance(value, str)
+        or not value
+        or value != value.strip()
+        or len(value) > 256
+    ):
+
+        raise ValueError("INVALID_" + label)
+
+    return value
+
+
+def _inspect_source_version_registry_v1(source):
+
+    if not isinstance(source, dict):
+
+        raise ValueError("INVALID_SOURCE_RECORD")
+
+    versions = source.get("versions", [])
+
+    if not isinstance(versions, list):
+
+        raise ValueError("INVALID_SOURCE_VERSION_REGISTRY")
+
+    snapshots = set()
+    assets = set()
+    hashes = set()
+    documents = set()
+
+    previous_timestamp = None
+
+    for version in versions:
+
+        if not isinstance(version, dict):
+
+            raise ValueError("INVALID_SOURCE_VERSION_RECORD")
+
+        timestamp = _validate_version_creation_timestamp_v1(
+            version.get("created_at")
+        )
+
+        if previous_timestamp is not None and timestamp < previous_timestamp:
+            raise ValueError("SOURCE_VERSION_CHRONOLOGY_CONFLICT")
+
+        previous_timestamp = timestamp
+
+        snapshot = _validate_version_identity_v1(
+            version.get("snapshot_id"),
+            "SNAPSHOT_ID"
+        )
+
+        asset = _validate_version_identity_v1(
+            version.get("asset_version_id"),
+            "ASSET_VERSION_ID"
+        )
+
+        content_hash = _validate_version_content_hash_v1(
+            version.get("content_hash")
+        )
+
+        document_ids = _validate_version_document_ids_v1(
+            version.get("document_ids")
+        )
+
+        if snapshot in snapshots:
+
+            raise ValueError("DUPLICATE_SNAPSHOT_IDENTITY")
+
+        if asset in assets:
+
+            raise ValueError("DUPLICATE_ASSET_VERSION_IDENTITY")
+
+        if content_hash in hashes:
+
+            raise ValueError("AMBIGUOUS_CONTENT_VERSION")
+
+        if documents.intersection(document_ids):
+
+            raise ValueError(
+                "DOCUMENT_REFERENCED_BY_MULTIPLE_VERSIONS"
+            )
+
+        snapshots.add(snapshot)
+        assets.add(asset)
+        hashes.add(content_hash)
+        documents.update(document_ids)
+
+    latest_snapshot = source.get("latest_snapshot_id")
+    latest_asset = source.get("latest_asset_version_id")
+
+    if not versions:
+
+        if (
+            latest_snapshot
+            or latest_asset
+            or source.get("version_status")
+            == "VERSION_REGISTRY_ALIGNED"
+        ):
+
+            raise ValueError(
+                "EMPTY_VERSION_REGISTRY_WITH_LATEST_REFERENCE"
+            )
+
+        return {
+            "versions": versions,
+            "latest": None,
+        }
+
+    matches = [
+        version
+        for version in versions
+        if (
+            version["snapshot_id"] == latest_snapshot
+            and version["asset_version_id"] == latest_asset
+        )
+    ]
+
+    if len(matches) != 1:
+
+        raise ValueError("LATEST_VERSION_REFERENCE_CONFLICT")
+
+    if matches[0] is not versions[-1]:
+
+        raise ValueError("LATEST_VERSION_ORDER_CONFLICT")
+
+    if source.get("version_status") != "VERSION_REGISTRY_ALIGNED":
+
+        raise ValueError("VERSION_REGISTRY_NOT_ALIGNED")
+
+    membership = source.get("document_ids")
+
+    if (
+        not isinstance(membership, list)
+        or any(
+            not isinstance(value, str)
+            or not value
+            for value in membership
+        )
+        or len(set(membership)) != len(membership)
+        or not documents.issubset(set(membership))
+    ):
+
+        raise ValueError("SOURCE_VERSION_MEMBERSHIP_CONFLICT")
+
+    return {
+        "versions": versions,
+        "latest": matches[0],
+    }
+
+
+def resolve_source_version_v1(
+    source,
+    *,
+    document_id,
+    content_hash,
+):
+
+    _validate_version_identity_v1(
+        document_id,
+        "DOCUMENT_ID"
+    )
+
+    _validate_version_content_hash_v1(content_hash)
+
+    inspected = _inspect_source_version_registry_v1(
+        source
+    )
+
+    matches = [
+        version
+        for version in inspected["versions"]
+        if (
+            version["content_hash"] == content_hash
+            and document_id in version["document_ids"]
+        )
+    ]
+
+    if len(matches) > 1:
+
+        raise ValueError("AMBIGUOUS_SOURCE_VERSION")
+
+    if not matches:
+
+        return {
+            "matched": False,
+            "version": None,
+            "version_role": "NOT_REGISTERED",
+        }
+
+    version = matches[0]
+
+    return {
+        "matched": True,
+        "version": version,
+        "version_role": (
+            "CURRENT"
+            if version is inspected["latest"]
+            else "HISTORICAL"
+        ),
+    }
+
+
+def _plan_source_version_registration_v1(
+    *,
+    registry,
+    source_type,
+    source_id,
+    document_ids,
+    content_hash,
+    snapshot_id="",
+    asset_version_id="",
+):
+
+    _validate_version_identity_v1(
+        source_type,
+        "SOURCE_TYPE"
+    )
+
+    _validate_version_identity_v1(
+        source_id,
+        "SOURCE_ID"
+    )
+
+    if source_type not in (
+        "website",
+        "uploaded_document",
+    ):
+
+        raise ValueError("UNSUPPORTED_VERSION_SOURCE_TYPE")
+
+    document_ids = _validate_version_document_ids_v1(
+        document_ids
+    )
+
+    content_hash = _validate_version_content_hash_v1(
+        content_hash
+    )
+
+    if snapshot_id != "":
+
+        _validate_version_identity_v1(
+            snapshot_id,
+            "SNAPSHOT_ID"
+        )
+
+    if asset_version_id != "":
+
+        _validate_version_identity_v1(
+            asset_version_id,
+            "ASSET_VERSION_ID"
+        )
+
+    if not isinstance(registry, dict):
+
+        raise ValueError("INVALID_LIFECYCLE_REGISTRY")
+
+    sources = registry.get("sources")
+
+    if not isinstance(sources, dict):
+
+        raise ValueError("INVALID_LIFECYCLE_SOURCE_REGISTRY")
+
+    key = _source_key(source_type, source_id)
+
+    if key in sources and not isinstance(
+        sources[key], dict
+    ):
+
+        raise ValueError("INVALID_EXISTING_SOURCE_RECORD")
+
+    existing = sources.get(key)
+
+    if existing is not None:
+
+        if (
+            existing.get("source_key") != key
+            or existing.get("source_type") != source_type
+            or existing.get("source_id") != source_id
+        ):
+
+            raise ValueError("SOURCE_VERSION_IDENTITY_CONFLICT")
+
+    inspected = _inspect_source_version_registry_v1(
+        existing if existing is not None else {}
+    )
+
+    versions = inspected["versions"]
+
+    identical = [
+        version for version in versions
+        if (
+            version["content_hash"] == content_hash
+            and set(version["document_ids"])
+            == set(document_ids)
+        )
+    ]
+
+    if len(identical) > 1:
+
+        raise ValueError("AMBIGUOUS_SOURCE_VERSION")
+
+    reusable = identical[0] if identical else None
+
+    if reusable is not None:
+
+        if (
+            snapshot_id
+            and snapshot_id != reusable["snapshot_id"]
+        ):
+
+            raise ValueError("SNAPSHOT_IDENTITY_CONFLICT")
+
+        if (
+            asset_version_id
+            and asset_version_id != reusable["asset_version_id"]
+        ):
+
+            raise ValueError("ASSET_VERSION_IDENTITY_CONFLICT")
+
+        planned = reusable
+
+    else:
+
+        for version in versions:
+
+            if version["content_hash"] == content_hash:
+
+                raise ValueError(
+                    "CONTENT_VERSION_MEMBERSHIP_CONFLICT"
+                )
+
+            if set(version["document_ids"]).intersection(
+                document_ids
+            ):
+
+                raise ValueError(
+                    "DOCUMENT_VERSION_CONTENT_CONFLICT"
+                )
+
+        planned = {
+            "snapshot_id": (
+                snapshot_id
+                or _event_id(
+                    "snapshot",
+                    source_type,
+                    source_id,
+                    content_hash
+                )
+            ),
+            "asset_version_id": (
+                asset_version_id
+                or _event_id(
+                    "asset",
+                    source_type,
+                    source_id,
+                    content_hash
+                )
+            ),
+            "content_hash": content_hash,
+            "document_ids": document_ids,
+            "created_at": _now_iso(),
+        }
+
+    # Validate identity ownership across the loaded
+    # workspace registry before any version mutation.
+
+    for owner_key, owner in sources.items():
+
+        if not isinstance(owner, dict):
+
+            raise ValueError("INVALID_VERSION_OWNER")
+
+        owner_versions = owner.get("versions", [])
+
+        if not isinstance(owner_versions, list):
+
+            raise ValueError("INVALID_VERSION_OWNER_REGISTRY")
+
+        for version in owner_versions:
+
+            if not isinstance(version, dict):
+
+                raise ValueError("INVALID_VERSION_OWNER_RECORD")
+
+            if (
+                owner_key == key
+                and version is reusable
+            ):
+
+                continue
+
+            if (
+                version.get("snapshot_id")
+                == planned["snapshot_id"]
+            ):
+
+                raise ValueError("SNAPSHOT_IDENTITY_ALREADY_OWNED")
+
+            if (
+                version.get("asset_version_id")
+                == planned["asset_version_id"]
+            ):
+
+                raise ValueError(
+                    "ASSET_VERSION_IDENTITY_ALREADY_OWNED"
+                )
+
+            if owner_key != key:
+
+                owner_documents = (
+                    version.get("document_ids")
+                )
+
+                if not isinstance(owner_documents, list):
+
+                    raise ValueError(
+                        "INVALID_VERSION_OWNER_MEMBERSHIP"
+                    )
+
+                if set(owner_documents).intersection(
+                    document_ids
+                ):
+
+                    raise ValueError(
+                        "DOCUMENT_VERSION_OWNED_BY_ANOTHER_SOURCE"
+                    )
+
+    if reusable is not None:
+
+        return {
+            "action": "REUSED",
+            "version": reusable,
+            "version_role": (
+                "CURRENT"
+                if reusable is inspected["latest"]
+                else "HISTORICAL"
+            ),
+        }
+
+    return {
+        "action": "VERSION_REGISTERED",
+        "version": planned,
+        "version_role": "CURRENT",
+    }
+
+
+def _require_current_version_metadata_alignment_v1(source, version):
+    """Reject stale version-specific metadata without inventing references."""
+    metadata = source.get("metadata", {})
+
+    if not isinstance(metadata, dict):
+        raise ValueError("INVALID_SOURCE_VERSION_METADATA")
+
+    binding_fields = (
+        "content_ref",
+        "body_ref",
+    )
+
+    has_refs = any(field in metadata for field in binding_fields)
+    has_hash = "content_hash" in metadata
+
+    if not has_hash and not has_refs:
+        if metadata.get("registration_basis") == "persisted_and_verified_uucd":
+            raise ValueError("SOURCE_VERSION_METADATA_BINDING_MISSING")
+        return
+
+    if not has_hash:
+        raise ValueError("SOURCE_VERSION_METADATA_HASH_MISSING")
+
+    digest = _validate_version_content_hash_v1(
+        metadata["content_hash"]
+    )
+
+    if digest != version["content_hash"]:
+        raise ValueError("SOURCE_VERSION_METADATA_HASH_CONFLICT")
+
+    if has_refs or metadata.get("registration_basis") == "persisted_and_verified_uucd":
+        for field in binding_fields:
+            value = metadata.get(field)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError("SOURCE_VERSION_METADATA_REFERENCE_MISSING")
+
+
+def _validate_version_creation_timestamp_v1(value):
+    """Validate a timezone-aware version registration timestamp."""
+    from datetime import datetime
+
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("INVALID_VERSION_CREATION_TIMESTAMP")
+
+    try:
+        timestamp = datetime.fromisoformat(value)
+
+        if timestamp.tzinfo is None or timestamp.utcoffset() is None:
+            raise ValueError("Timezone information required.")
+
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise ValueError(
+            "INVALID_VERSION_CREATION_TIMESTAMP"
+        ) from exc
+
+    return timestamp

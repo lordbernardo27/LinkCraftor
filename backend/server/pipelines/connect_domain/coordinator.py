@@ -86,11 +86,49 @@ def _persist_workspace_profile(
             loaded = json.loads(
                 profile_path.read_text(encoding="utf-8-sig")
             )
+        except (OSError, ValueError, UnicodeError) as exc:
+            raise HTTPException(
+                status_code=409,
+                detail="Existing workspace profile is unreadable",
+            ) from exc
 
-            if isinstance(loaded, dict):
-                existing = loaded
-        except Exception:
-            existing = {}
+        if not isinstance(loaded, dict):
+            raise HTTPException(
+                status_code=409,
+                detail="Existing workspace profile is invalid",
+            )
+
+        if loaded.get("workspace_id") != workspace_id:
+            raise HTTPException(
+                status_code=409,
+                detail="Existing workspace identity mismatch",
+            )
+
+        existing_domain = loaded.get("domain")
+
+        if not isinstance(existing_domain, str):
+            raise HTTPException(
+                status_code=409,
+                detail="Existing workspace domain is missing",
+            )
+
+        try:
+            canonical_existing_domain = _normalize_domain(
+                existing_domain
+            )
+        except HTTPException as exc:
+            raise HTTPException(
+                status_code=409,
+                detail="Existing workspace domain is invalid",
+            ) from exc
+
+        if canonical_existing_domain != domain:
+            raise HTTPException(
+                status_code=409,
+                detail="Workspace ID belongs to another domain",
+            )
+
+        existing = loaded
 
     now = _now_iso()
 
@@ -105,7 +143,7 @@ def _persist_workspace_profile(
         "source_type": "domain",
         "connection_status": "processing",
         "created_at": existing.get("created_at") or now,
-        "connected_at": existing.get("connected_at") or now,
+        "connected_at": None,
         "updated_at": now,
     }
 
@@ -388,9 +426,41 @@ def coordinate_connect_domain_pipeline(
             f"{type(exc).__name__}: {exc}"
         ) from exc
 
-    canonical_site_url = str(site_url or "").strip()
-    if not canonical_site_url:
-        canonical_site_url = f"https://{clean_domain}"
+    # F10: Domain, site_url and url must identify one website.
+    from urllib.parse import urlsplit as _f10_urlsplit
+
+    for supplied_value in (domain, site_url, url):
+        if not str(supplied_value or "").strip():
+            continue
+
+        supplied_domain = _normalize_domain(supplied_value)
+
+        if supplied_domain != clean_domain:
+            raise ConnectedDomainPipelineCoordinatorError(
+                "Connect Domain hostname conflicts with "
+                "the supplied website URL."
+            )
+
+    preferred_url = str(
+        site_url or url or domain or ""
+    ).strip()
+
+    if "://" not in preferred_url:
+        preferred_url = "https://" + preferred_url
+
+    try:
+        parsed_site_url = _f10_urlsplit(preferred_url)
+
+        if parsed_site_url.scheme.lower() not in ("http", "https"):
+            raise ValueError("Unsupported URL scheme")
+
+        canonical_site_url = (
+            f"{parsed_site_url.scheme.lower()}://{clean_domain}/"
+        )
+    except ValueError as exc:
+        raise ConnectedDomainPipelineCoordinatorError(
+            "Invalid Connect Domain website URL."
+        ) from exc
 
     supplied_payloads = dict(payload_by_stage or {})
     unknown_stages = sorted(set(supplied_payloads) - set(CONNECTED_DOMAIN_STAGE_IDS))

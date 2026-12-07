@@ -34,6 +34,32 @@ class ConnectedDomainActivationError(RuntimeError):
     pass
 
 
+
+class ConnectedDomainPartialActivationError(
+    ConnectedDomainActivationError
+):
+    """Activation stopped after a workflow record existed."""
+
+    def __init__(
+        self,
+        *,
+        phase: str,
+        submission_confirmed: bool | None,
+    ) -> None:
+        self.phase = phase
+        self.workflow_record_exists = True
+        self.submission_confirmed = submission_confirmed
+        super().__init__(
+            "Connected Domain activation stopped during " + phase
+            + "; verify persisted state before retrying."
+        )
+
+
+class ConnectedDomainActivationConflictError(ConnectedDomainActivationError):
+    """Pre-submission workspace identity conflict."""
+    pass
+
+
 def _plain(value: Any) -> Any:
     if value is None or isinstance(value, (str, int, float, bool)):
         return value
@@ -83,7 +109,8 @@ def activate_connected_domain_pipeline(
             RUNTIME_PAYLOAD_HYDRATOR_KEY: CONNECTED_DOMAIN_HYDRATOR_REF,
         }
 
-    intent = coordinate_connect_domain_pipeline(
+    # F20.2: Validate the request before writing an identity claim.
+    _f20_preflight = coordinate_connect_domain_pipeline(
         workspace_id=workspace_id,
         workspace_name=workspace_name,
         domain=domain,
@@ -96,6 +123,66 @@ def activate_connected_domain_pipeline(
             "hydration_authority": CONNECTED_DOMAIN_HYDRATOR_REF,
         },
     )
+    from pathlib import Path as _F20Path
+    from backend.server.pipelines.connect_domain.workspace_identity_allocator import (
+        select_workspace_id as _f20_select_workspace_id,
+        WorkspaceIdentityConflict as _F20IdentityConflict,
+    )
+    from backend.server.pipelines.connect_domain.workspace_identity_reservation import (
+        reserve_workspace_identity as _f20_reserve_workspace_identity,
+    )
+
+    _f20_data_root = _F20Path("backend/server/data").resolve()
+
+    try:
+        _f20_selected_id = _f20_select_workspace_id(
+            _f20_preflight.domain,
+            _f20_data_root,
+        )
+
+        if (
+            workspace_id is not None
+            and workspace_id != _f20_selected_id
+        ):
+            raise _F20IdentityConflict(
+                "Supplied workspace ID conflicts with canonical ownership"
+            )
+    except _F20IdentityConflict as exc:
+        raise ConnectedDomainActivationConflictError(
+            "Workspace identity selection conflict."
+        ) from exc
+
+    # Revalidate all stage payloads against the selected identity.
+    intent = coordinate_connect_domain_pipeline(
+        workspace_id=_f20_selected_id,
+        workspace_name=workspace_name,
+        domain=domain,
+        site_url=site_url,
+        url=url,
+        payload_by_stage=hydrated_payloads,
+        metadata={
+            **dict(metadata or {}),
+            "activation_authority": "activate_connected_domain_pipeline",
+            "hydration_authority": CONNECTED_DOMAIN_HYDRATOR_REF,
+        },
+    )
+    # Reserve only after authoritative coordination validation.
+    # Recheck under the cross-process lock to reject allocation races.
+    try:
+        _f20_reserved_id = _f20_reserve_workspace_identity(
+            intent.domain,
+            _f20_data_root,
+            expected_workspace_id=_f20_selected_id,
+        )
+    except _F20IdentityConflict as exc:
+        raise ConnectedDomainActivationConflictError(
+            "Workspace identity reservation conflict."
+        ) from exc
+
+    if _f20_reserved_id != intent.workspace_id:
+        raise ConnectedDomainActivationConflictError(
+            "Reserved identity differs from coordination intent."
+        )
 
     # A3.2: Validate the canonical workspace profile identity
     # before creating or submitting runtime work.
@@ -152,7 +239,7 @@ def activate_connected_domain_pipeline(
             or _existing_profile.get("workspace_mode")
             not in ("domain", "connect_domain")
         ):
-            raise ConnectedDomainActivationError(
+            raise ConnectedDomainActivationConflictError(
                 "Existing workspace identity conflicts with "
                 "Connected Domain activation."
             )
@@ -200,49 +287,61 @@ def activate_connected_domain_pipeline(
             or persisted_workflow.correlation_id != intent.correlation_id
             or persisted_workflow.workflow_type != coordinator_contract.workflow_type
         ):
-            raise ConnectedDomainActivationError(
+            raise ConnectedDomainActivationConflictError(
                 "Existing workflow identity conflicts with Connect Domain request."
             )
         persistence = existing.evidence
         workflow_created = False
 
-    connection = connect_connected_domain_to_universal_coordination(
-        runtime_gateway=runtime_gateway,
-        execution_plan=manifest.execution_plan,
-        stage_references=manifest.stage_references,
-        workspace_id=intent.workspace_id,
-        workspace_name=intent.workspace_name,
-        domain=intent.domain,
-        site_url=intent.site_url,
-        workflow_id=intent.workflow_id,
-        correlation_id=intent.correlation_id,
-        payload_by_stage=hydrated_payloads,
-        metadata=dict(intent.metadata),
-        execution_semantics="dependency_ordered",
-    )
-    submission = connection.runtime_submission
+    try:
+        connection = connect_connected_domain_to_universal_coordination(
+            runtime_gateway=runtime_gateway,
+            execution_plan=manifest.execution_plan,
+            stage_references=manifest.stage_references,
+            workspace_id=intent.workspace_id,
+            workspace_name=intent.workspace_name,
+            domain=intent.domain,
+            site_url=intent.site_url,
+            workflow_id=intent.workflow_id,
+            correlation_id=intent.correlation_id,
+            payload_by_stage=hydrated_payloads,
+            metadata=dict(intent.metadata),
+            execution_semantics="dependency_ordered",
+        )
+        submission = connection.runtime_submission
+    except Exception as exc:
+        raise ConnectedDomainPartialActivationError(
+            phase="runtime_submission",
+            submission_confirmed=None,
+        ) from exc
 
     # Persist the workspace identity only after the canonical
     # runtime submission has returned successfully.
     # Never overwrite an existing customer workspace profile.
-    if _existing_profile is None:
-        if _profile_path.exists():
-            raise ConnectedDomainActivationError(
-                "Workspace profile appeared during activation; "
-                "refusing to overwrite it."
+    try:
+        if _existing_profile is None:
+            if _profile_path.exists():
+                raise ConnectedDomainActivationError(
+                    "Workspace profile appeared during activation; "
+                    "refusing to overwrite it."
+                )
+
+            from backend.server.pipelines.connect_domain.coordinator import (
+                _persist_workspace_profile,
             )
 
-        from backend.server.pipelines.connect_domain.coordinator import (
-            _persist_workspace_profile,
-        )
-
-        _persist_workspace_profile(
-            workspace_id=intent.workspace_id,
-            workspace_name=intent.workspace_name,
-            workspace_mode="domain",
-            domain=intent.domain,
-            site_url=intent.site_url,
-        )
+            _persist_workspace_profile(
+                workspace_id=intent.workspace_id,
+                workspace_name=intent.workspace_name,
+                workspace_mode="domain",
+                domain=intent.domain,
+                site_url=intent.site_url,
+            )
+    except Exception as exc:
+        raise ConnectedDomainPartialActivationError(
+            phase="workspace_profile_persistence",
+            submission_confirmed=True,
+        ) from exc
 
     # Successful submission means processing, not completed.
     job_ids = tuple(getattr(submission, "job_ids", ()) or ())

@@ -5,17 +5,7 @@ from dataclasses import dataclass, asdict
 from typing import Any, Dict, List
 
 
-DEFAULT_ENABLED_MODULES = [
-    "internal_linking",
-    "external_linking",
-    "semantic_linking",
-    "batch_processing",
-    "upload_phrase_pool",
-    "live_domain_sync",
-    "draft_pool",
-    "imported_pool",
-    "tms",
-]
+DEFAULT_ENABLED_MODULES = ['internal_linking', 'external_linking', 'semantic_linking', 'batch_processing', 'live_domain_sync', 'draft_pool', 'imported_pool', 'tms']
 
 
 DEFAULT_FEATURE_FLAGS = {

@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import html
 import re
@@ -7,6 +7,11 @@ from typing import Any
 from backend.server.stores.raw_website_html_store import (
     load_raw_website_html_store_v1,
 )
+
+from backend.server.pipelines.connect_domain.website_knowledge_pipeline.raw_html_eligibility import (
+    require_knowledge_raw_html_eligible,
+)
+
 from backend.server.stores.universal_dom_article_reconstruction_engine import (
     reconstruct_universal_dom_article_v1,
 )
@@ -209,6 +214,57 @@ def run_certified_website_article_batch_v1(
                     "missing_raw_html_record",
             })
 
+            continue
+
+        # Website Knowledge eligibility boundary.
+        # Leave unrelated legacy Raw HTML records unchanged.
+        knowledge_metadata = record.get("metadata")
+
+        if (
+            isinstance(knowledge_metadata, dict)
+            and (
+                knowledge_metadata.get("input_source")
+                == "website_knowledge_url_inventory_v2"
+                or "review_pending" in knowledge_metadata
+                or (
+                    isinstance(
+                        knowledge_metadata.get("site_pages_record"),
+                        dict,
+                    )
+                    and knowledge_metadata[
+                        "site_pages_record"
+                    ].get("source")
+                    == "website_knowledge_url_inventory_v2"
+                )
+            )
+        ):
+            if (
+                knowledge_metadata.get("input_source")
+                != "website_knowledge_url_inventory_v2"
+                or knowledge_metadata.get("decision") != "ACCEPT"
+                or knowledge_metadata.get("review_pending") is not False
+            ):
+                failed += 1
+                errors.append({
+                    "html_id": html_id,
+                    "error_type": "knowledge_url_not_approved",
+                })
+                continue
+
+        # Reconcile against authoritative Website Knowledge inventory.
+        # A failure must prevent reconstruction and certification.
+        try:
+            require_knowledge_raw_html_eligible(
+                workspace_id,
+                record,
+            )
+        except Exception as exc:
+            failed += 1
+            errors.append({
+                "html_id": html_id,
+                "error_type": "knowledge_inventory_reconciliation_failed",
+                "error": f"{type(exc).__name__}: {exc}",
+            })
             continue
 
         url = str(

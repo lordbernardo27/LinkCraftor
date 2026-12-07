@@ -2629,11 +2629,52 @@ btnClearSession?.addEventListener("click", async () => {
 
      // Clear backend uploaded document session.
   try {
-    await fetch(`${API_BASE}/api/files/clear_session?workspace_id=${encodeURIComponent(ws)}`, {
-      method: "POST",
-    });
+    if (!ws || !String(ws).trim()) {
+      throw new Error("Workspace identity is required.");
+    }
+
+    const clearResponse = await fetch(
+      `${API_BASE}/api/files/clear_session?workspace_id=${encodeURIComponent(ws)}`,
+      { method: "POST" }
+    );
+
+    const clearResult = await clearResponse.json().catch(() => null);
+
+    const codes = Array.isArray(clearResult?.errors)
+      ? clearResult.errors
+          .map(item => item?.code)
+          .filter(code => typeof code === "string")
+          .join(", ")
+      : "";
+
+    if (!clearResponse.ok) {
+      throw new Error(
+        codes || `Session cleanup HTTP ${clearResponse.status}`
+      );
+    }
+
+    if (
+      !clearResult ||
+      typeof clearResult !== "object" ||
+      Array.isArray(clearResult) ||
+      clearResult.ok !== true
+    ) {
+      throw new Error(
+        codes || "Backend session cleanup was unsuccessful."
+      );
+    }
   } catch (e) {
     console.warn("[ClearSession] uploaded file session clear failed:", e);
+
+    try {
+      showToast?.(
+        errorBox,
+        "Session cleanup incomplete: " + (e?.message || String(e)),
+        4000
+      );
+    } catch {}
+
+    return;
   }
 
   // Clear backend imported sitemap URLs.
@@ -6010,10 +6051,6 @@ await fetch(`${API_BASE}/api/site/target_pools/active_target_set/save`, {
 // Update the single combined badge
 await updateUnifiedImportCount(ws);
 
-await fetch(
-  `${API_BASE}/api/site/target_pools/rebuild_all?workspace_id=${encodeURIComponent(ws)}`,
-  { method: "POST" }
-);
 
 
   try {
@@ -6451,18 +6488,8 @@ try {
         throw new Error(saveData?.detail || saveData?.error || `active_target_set/save failed: HTTP ${saveRes.status}`);
       }
 
-      const rebuildRes = await fetch(
-        `${API_BASE}/api/site/target_pools/rebuild_all?workspace_id=${encodeURIComponent(ws)}`,
-        { method: "POST" }
-      );
-
-      const rebuildData = await rebuildRes.json().catch(() => ({}));
-      if (!rebuildRes.ok) {
-        throw new Error(rebuildData?.detail || rebuildData?.error || `rebuild_all failed: HTTP ${rebuildRes.status}`);
-      }
 
       console.log("[SITEMAP->ACTIVE] save result:", saveData);
-      console.log("[SITEMAP->ACTIVE] rebuild result:", rebuildData);
 
       console.log("[SITEMAP->ACTIVE] activated imported URLs:", importedUrls.length);
     } catch (err) {
@@ -6534,7 +6561,6 @@ function updateConnectionStatus(domain = "", status = "") {
   // Display-only state. Never use this indicator as authorization.
   const connectionDot = document.getElementById("connectionDot");
   const connectionText = document.getElementById("connectionText");
-  const connectionSwitch = document.getElementById("btnConnectionSwitch");
 
   if (!connectionDot || !connectionText) return;
 
@@ -6564,19 +6590,6 @@ function updateConnectionStatus(domain = "", status = "") {
     effectiveStatus === "disconnected" ? "Disconnected" :
     "Pending verification";
 
-  if (connectionSwitch) {
-    const connected = effectiveStatus === "connected";
-    connectionSwitch.classList.toggle("is-connected", connected);
-    connectionSwitch.setAttribute(
-      "aria-pressed",
-      connected ? "true" : "false"
-    );
-    connectionSwitch.title =
-      effectiveStatus === "connected" ? "Disconnect workspace domain" :
-      effectiveStatus === "processing" ? "Domain processing in progress" :
-      effectiveStatus === "pending" ? "Domain connection pending verification" :
-      "Connect workspace domain";
-  }
 }
 
 
@@ -6628,6 +6641,85 @@ document.addEventListener("DOMContentLoaded", () => {
   const btnConnectDomain = document.getElementById("btnConnectDomain");
   const workspaceNameInput = document.getElementById("workspaceNameInput");
 
+  // A3_2_10_2_1B_WORKSPACE_NAME_RESTORE
+  const activeWorkspaceNameLabel = document.querySelector(
+    ".actionbar-workspace-name"
+  );
+
+  function displayActiveWorkspaceName(name) {
+    const cleanName = String(name || "").trim();
+    if (!activeWorkspaceNameLabel) return;
+    activeWorkspaceNameLabel.textContent = cleanName || "Workspaces";
+  }
+
+  async function restoreActiveWorkspaceName(workspaceId) {
+    if (!workspaceId) {
+      displayActiveWorkspaceName("");
+      return;
+    }
+
+    const key = "lc_workspace_name_" + workspaceId;
+    const cached = localStorage.getItem(key);
+
+    if (cached) {
+      // Display immediately, then synchronize with the saved name.
+      displayActiveWorkspaceName(cached);
+    }
+
+    // Existing Work Folder endpoint is used only to recover
+    // the display name for an older saved workspace.
+    try {
+      const base = String(window.LINKCRAFTOR_API_BASE || "");
+      const response = await fetch(
+        base + "/api/workspace/workspace-folder"
+      );
+
+      if (!response.ok) return;
+
+      const result = await response.json();
+      const items = Array.isArray(result.workspaces)
+        ? result.workspaces
+        : [];
+
+      const match = items.find(
+        item => item.workspace_id === workspaceId
+      );
+
+      if (!match || !match.workspace_name) return;
+
+      // Prevent a late response from updating another workspace.
+      if (localStorage.getItem("lc_workspace_id") !== workspaceId) {
+        return;
+      }
+
+      const name = String(match.workspace_name).trim();
+      if (!name) return;
+
+      localStorage.setItem(key, name);
+      displayActiveWorkspaceName(name);
+    } catch (error) {
+      console.warn(
+        "[Workspace Name] Display restoration unavailable:",
+        error
+      );
+    }
+  }
+
+  // F16_4_3_UNCERTAIN_SUBMISSION_GUARD
+  // This is a browser retry guard, NOT backend status authority.
+  const connectAttemptKey = "lc_connect_domain_unverified_attempt_v1";
+  let connectAttemptUncertain = Boolean(
+    localStorage.getItem(connectAttemptKey)
+  );
+
+  function protectUncertainConnectAttempt() {
+    // A3.2_9_7_9_STALE_BROWSER_LOCK_CORRECTION
+    // A historical browser flag must not permanently disable Connect.
+    // The backend remains responsible for authoritative conflict checks.
+    // The button is disabled separately during an active request.
+    return false;
+  }
+
   // LC_WORKSPACE_RESTORE_ON_REFRESH_6_9
   const savedWorkspaceId = localStorage.getItem("lc_workspace_id") || "";
   const savedDomain = localStorage.getItem("lc_domain") || "";
@@ -6636,11 +6728,15 @@ document.addEventListener("DOMContentLoaded", () => {
     : "";
 
   if (savedWorkspaceId) {
+    restoreActiveWorkspaceName(savedWorkspaceId);
     window.LINKCRAFTOR_WORKSPACE_ID = savedWorkspaceId;
     window.CURRENT_WORKSPACE_ID = savedWorkspaceId;
     window.LC_WORKSPACE_ID = savedWorkspaceId;
 
-    updateConnectionStatus(savedDomain, savedConnectionStatus);
+    // F18_2_REFRESH_STATUS_FAIL_CLOSED
+    // Cached browser status is not backend authority.
+    // Preserve workspace identity, but require verification.
+    updateConnectionStatus(savedDomain, "pending");
 
     if (domainModal) {
       domainModal.style.display = "none";
@@ -6672,6 +6768,8 @@ document.addEventListener("DOMContentLoaded", () => {
       domainModal.style.display = "none";
     });
   }
+
+  protectUncertainConnectAttempt();
 
   btnConnectDomain.addEventListener("click", async () => {
     // F01_DUPLICATE_SUBMISSION_GUARD
@@ -6752,13 +6850,20 @@ document.addEventListener("DOMContentLoaded", () => {
     const domain = hostname.startsWith("www.")
       ? hostname.slice(4)
       : hostname;
-    const siteUrl = parsedWebsite.origin + "/";
+    const siteUrl = `${parsedWebsite.protocol}//${domain}/`;
 
     const previousButtonText = btnConnectDomain.textContent;
     btnConnectDomain.disabled = true;
     btnConnectDomain.textContent = "Connecting...";
 
     try {
+      // Persist before dispatch: a closed tab may lose the response.
+      localStorage.setItem(
+        connectAttemptKey,
+        JSON.stringify({ domain, site_url: siteUrl })
+      );
+      connectAttemptUncertain = true;
+
       const res = await fetch(
         `${window.LINKCRAFTOR_API_BASE}/api/site/workspace/connect_domain`,
         {
@@ -6777,7 +6882,22 @@ document.addEventListener("DOMContentLoaded", () => {
       const data = await res.json();
 
       if (!res.ok || !data.ok) {
-        alert("Could not connect domain");
+        // These responses are emitted before runtime activation.
+        if (res.status === 409) {
+          localStorage.removeItem(connectAttemptKey);
+          connectAttemptUncertain = false;
+          alert(
+            "This domain has a workspace identity conflict. " +
+            "The existing workspace must be verified before it " +
+            "can be opened. Do not submit another connection request."
+          );
+        } else if ([400, 422, 503].includes(res.status)) {
+          localStorage.removeItem(connectAttemptKey);
+          connectAttemptUncertain = false;
+          alert("Connection request rejected before activation. Check the request or service availability.");
+        } else {
+          alert("Connection outcome is uncertain. Verify the workspace with the backend before retrying.");
+        }
         return;
       }
 
@@ -6795,8 +6915,17 @@ document.addEventListener("DOMContentLoaded", () => {
           return;
         }
 
+        // The canonical backend response confirms submission.
+        localStorage.removeItem(connectAttemptKey);
+        connectAttemptUncertain = false;
+
         localStorage.setItem("lc_workspace_id", workspaceId);
         localStorage.setItem("lc_domain", cleanDomain);
+        localStorage.setItem(
+          "lc_workspace_name_" + workspaceId,
+          workspaceName
+        );
+        displayActiveWorkspaceName(workspaceName);
         // LC_STORE_DOMAIN_WORKSPACE_MODE_1_3
         localStorage.setItem("lc_workspace_mode", "domain");
         localStorage.setItem("lc_active_session_id_" + workspaceId, sessionId);
@@ -6841,192 +6970,16 @@ document.addEventListener("DOMContentLoaded", () => {
         "status before trying again."
       );
     } finally {
-      btnConnectDomain.disabled = false;
-      btnConnectDomain.textContent = previousButtonText;
+      if (!protectUncertainConnectAttempt()) {
+        btnConnectDomain.disabled = false;
+        btnConnectDomain.textContent = previousButtonText;
+      }
     }
   });
 });
 // ===============================
 
 
-
-
-// LC_CONNECTION_TOGGLE_SMALL_POPUP_6_2_FIX
-document.addEventListener("DOMContentLoaded", function(){
-  const switchBtn = document.getElementById("btnConnectionSwitch");
-  const modal = document.getElementById("connectLaterModal");
-  const input = document.getElementById("connectLaterDomainInput");
-  const cancelBtn = document.getElementById("btnConnectLaterCancel");
-  const submitBtn = document.getElementById("btnConnectLaterSubmit");
-
-  function getCurrentWorkspaceIdSafe(){
-    return String(
-      window.LC_WORKSPACE_ID ||
-      window.CURRENT_WORKSPACE_ID ||
-      window.LINKCRAFTOR_WORKSPACE_ID ||
-      localStorage.getItem("lc_workspace_id") ||
-      ""
-    ).trim();
-  }
-
-  function openConnectLaterModal(){
-    if (!modal) return;
-    modal.style.display = "flex";
-    if (input) {
-      input.value = "";
-      setTimeout(() => input.focus(), 50);
-    }
-  }
-
-  function closeConnectLaterModal(){
-    if (modal) modal.style.display = "none";
-  }
-
-  if (cancelBtn) {
-    cancelBtn.addEventListener("click", closeConnectLaterModal);
-  }
-
-  if (modal) {
-    modal.addEventListener("click", function(e){
-      if (e.target === modal) closeConnectLaterModal();
-    });
-  }
-
-  if (switchBtn) {
-    switchBtn.addEventListener("click", function(){
-      const currentDomain = String(
-        window.LC_CONNECTED_DOMAIN ||
-        window.CURRENT_DOMAIN ||
-        localStorage.getItem("lc_domain") ||
-        ""
-      ).trim();
-
-      if (currentDomain) {
-        // LC_DOMAIN_WORKSPACE_LOCKED_CONNECTION_1_3
-        const currentMode = String(
-          window.LC_WORKSPACE_MODE ||
-          localStorage.getItem("lc_workspace_mode") ||
-          ""
-        ).trim().toLowerCase();
-
-        if (currentMode === "domain") {
-          alert("This is a Domain Workspace. The domain connection is locked for this workspace type.");
-          return;
-        }
-
-        // LC_CONNECTION_TOGGLE_DISCONNECT_6_5
-        const workspaceId = getCurrentWorkspaceIdSafe();
-
-        if (!workspaceId) {
-          alert("No active workspace found.");
-          return;
-        }
-
-        if (!confirm("Disconnect this domain from the current workspace? Your documents, imports, and drafts will remain.")) {
-          return;
-        }
-
-        switchBtn.disabled = true;
-
-        fetch("/api/workspace/disconnect_domain", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ workspace_id: workspaceId })
-        })
-          .then(res => res.json().then(data => ({ ok: res.ok, data })))
-          .then(({ ok, data }) => {
-            if (!ok || !data.ok) {
-              throw new Error(data.detail || "Could not disconnect domain");
-            }
-
-            localStorage.removeItem("lc_domain");
-            window.LC_CONNECTED_DOMAIN = "";
-            window.CURRENT_DOMAIN = "";
-
-            updateConnectionStatus("");
-            console.log("[Connect Later] disconnected domain:", data);
-          })
-          .catch(err => {
-            console.error("[Connect Later] disconnect failed:", err);
-            alert("Could not disconnect domain.");
-          })
-          .finally(() => {
-            switchBtn.disabled = false;
-          });
-
-        return;
-      }
-
-      openConnectLaterModal();
-    });
-  }
-
-  if (submitBtn) {
-    submitBtn.addEventListener("click", async function(){
-      const workspaceId = getCurrentWorkspaceIdSafe();
-      const domain = String(input?.value || "").trim();
-
-      if (!workspaceId) {
-        alert("No active workspace found.");
-        return;
-      }
-
-      if (!domain) {
-        alert("Please enter a domain.");
-        return;
-      }
-
-      submitBtn.disabled = true;
-      submitBtn.textContent = "Connecting...";
-
-      try {
-        const res = await fetch(`${window.LINKCRAFTOR_API_BASE}/api/site/workspace/connect_domain`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            workspace_id: workspaceId,
-            domain: domain
-          })
-        });
-
-        const data = await res.json().catch(() => ({}));
-
-        if (!res.ok || !data.ok) {
-          throw new Error(data.error || data.detail || "Could not connect domain");
-        }
-
-        const cleanDomain = data.domain || domain;
-
-        localStorage.setItem("lc_domain", cleanDomain);
-        window.LC_CONNECTED_DOMAIN = cleanDomain;
-        window.CURRENT_DOMAIN = cleanDomain;
-
-        const connectionStatus = String(
-          data.connection_status || "pending"
-        ).trim().toLowerCase();
-
-        localStorage.setItem(
-          "lc_connection_status_" + workspaceId,
-          connectionStatus
-        );
-
-        updateConnectionStatus(cleanDomain, connectionStatus);
-        closeConnectLaterModal();
-
-        console.log("[Connect Later] connected domain:", {
-          workspaceId,
-          cleanDomain
-        });
-      } catch (err) {
-        console.error("[Connect Later] failed:", err);
-        alert("Could not connect domain.");
-      } finally {
-        submitBtn.disabled = false;
-        submitBtn.textContent = "Connect";
-      }
-    });
-  }
-});
 
 
 // TMS Customer Support Tab Shell
@@ -7521,19 +7474,62 @@ if (!window.__tmsReplyComposerBound) {
         (window.LINKCRAFTOR_API_BASE || "http://127.0.0.1:8001")
         .replace(/\/+$/, "");
 
-      await fetch(
+      const sweepResponse = await fetch(
         `${API_BASE}/api/rebuild/sweep/${encodeURIComponent(ws)}`,
-        {
-          method: "POST"
-        }
+        { method: "POST" }
       );
 
-      await fetch(
+      if (!sweepResponse.ok) {
+        throw new Error("Rebuild sweep HTTP " + sweepResponse.status);
+      }
+
+      const sweepData = await sweepResponse.json();
+
+      if (
+        sweepData?.ok !== true ||
+        !sweepData.sweep ||
+        sweepData.sweep.ok === false ||
+        sweepData.sweep.result?.ok === false
+      ) {
+        throw new Error("Rebuild sweep response not confirmed.");
+      }
+
+      const processResponse = await fetch(
         `${API_BASE}/api/rebuild/process/${encodeURIComponent(ws)}?limit=20`,
-        {
-          method: "POST"
-        }
+        { method: "POST" }
       );
+
+      if (!processResponse.ok) {
+        throw new Error("Rebuild process HTTP " + processResponse.status);
+      }
+
+      const processData = await processResponse.json();
+      const result = processData?.result;
+
+      if (
+        !result ||
+        result.workspace_id !== ws ||
+        !Number.isInteger(result.processed) ||
+        !Number.isInteger(result.failed) ||
+        !Number.isInteger(result.remaining)
+      ) {
+        throw new Error("Invalid rebuild processor response.");
+      }
+
+      if (processData.ok !== true || result.ok !== true) {
+        console.warn("[REBUILD_PROCESS_INCOMPLETE]", {
+          workspace_id: ws,
+          processed: result.processed,
+          failed: result.failed,
+          remaining: result.remaining,
+          historical_pending: result.historical_pending || 0
+        });
+      } else if (result.remaining > 0) {
+        console.info("[REBUILD_PROCESS_PENDING]", {
+          workspace_id: ws,
+          remaining: result.remaining
+        });
+      }
 
     } catch (e) {
       console.warn(
@@ -7568,95 +7564,180 @@ if (!window.__tmsReplyComposerBound) {
 
   window.__LC_RELOAD_ORCHESTRATOR_STARTED = true;
 
-  async function executeReloadActions(source = "reload_governance", layers = null) {
+  async function executeReloadActions(
+    source = "reload_governance",
+    layers = null,
+    expectedWorkspace = null
+  ) {
+    const ws = getCurrentWorkspaceId("");
 
-    try {
-      const ws = getCurrentWorkspaceId("default");
+    const result = {
+      ok: false,
+      source,
+      workspace_id: ws,
+      completed_actions: [],
+      failed_actions: [],
+      refresh_execution_certified: false
+    };
 
-      const requestedLayers = layers && typeof layers === "object" ? layers : {};
-      const hasLayer = (name) => {
-        if (!requestedLayers || !Object.keys(requestedLayers).length) return true;
-        return !!requestedLayers[name];
-      };
+    const knownLayers = [
+      "backend_state_reload",
+      "runtime_refresh",
+      "panel_refresh",
+      "highlight_repaint"
+    ];
 
-      if (hasLayer("backend_state_reload")) {
-        try {
-          if (typeof window.__LC_reloadFromBackend === "function") {
-            await window.__LC_reloadFromBackend();
-          } else if (typeof window.reloadFromBackend === "function") {
-            await window.reloadFromBackend();
-          }
-        } catch (e) {
-          console.warn("[RELOAD_GOVERNANCE] backend_state_reload failed", e?.message || e);
-        }
-      }
+    const fail = (name, error) => {
+      result.failed_actions.push({
+        action: name,
+        error: String(error?.message || error)
+      });
+    };
 
-      if (hasLayer("runtime_refresh")) {
-        try {
-          if (typeof loadImportsFromBackend === "function") {
-            await loadImportsFromBackend();
-          }
-        } catch (e) {
-          console.warn("[RELOAD_GOVERNANCE] loadImportsFromBackend failed", e?.message || e);
-        }
+    const sameWorkspace = () =>
+      getCurrentWorkspaceId("") === ws;
 
-        try {
-          if (typeof loadDraftsFromBackend === "function") {
-            await loadDraftsFromBackend(ws);
-          }
-        } catch (e) {
-          console.warn("[RELOAD_GOVERNANCE] loadDraftsFromBackend failed", e?.message || e);
-        }
-      }
-
-      if (hasLayer("panel_refresh")) {
-        try {
-          if (typeof refreshDropdown === "function") {
-            refreshDropdown();
-          }
-        } catch (e) {
-          console.warn("[RELOAD_GOVERNANCE] refreshDropdown failed", e?.message || e);
-        }
-      }
-
-      if (hasLayer("highlight_repaint")) {
-        try {
-          if (typeof underlineLinkedPhrases === "function") {
-            underlineLinkedPhrases();
-          }
-        } catch (e) {
-          console.warn("[RELOAD_GOVERNANCE] underlineLinkedPhrases failed", e?.message || e);
-        }
-
-        try {
-          if (typeof highlightBucketKeywords === "function") {
-            highlightBucketKeywords();
-          }
-        } catch (e) {
-          console.warn("[RELOAD_GOVERNANCE] highlightBucketKeywords failed", e?.message || e);
-        }
-      }
-
-      if (hasLayer("panel_refresh")) {
-        try {
-          if (typeof rebuildEngineHighlightsPanel === "function") {
-            rebuildEngineHighlightsPanel();
-          }
-        } catch (e) {
-          console.warn("[RELOAD_GOVERNANCE] rebuildEngineHighlightsPanel failed", e?.message || e);
-        }
-      }
-
-      window.__LC_LAST_RELOAD_GOVERNANCE_RUN = {
-        source,
-        workspace_id: ws,
-        ran_at: new Date().toISOString()
-      };
-
-    } catch (e) {
-      console.warn("[RELOAD_GOVERNANCE] reload orchestrator failed", e?.message || e);
+    if (!ws || (expectedWorkspace && expectedWorkspace !== ws)) {
+      fail("workspace_identity", "Workspace mismatch.");
+      return result;
     }
 
+    if (
+      layers !== null &&
+      (typeof layers !== "object" || Array.isArray(layers))
+    ) {
+      fail("layer_contract", "Invalid reload layers.");
+      return result;
+    }
+
+    const requestedLayers = layers || {};
+
+    if (
+      Object.keys(requestedLayers).some(
+        name => !knownLayers.includes(name)
+      )
+    ) {
+      fail("layer_contract", "Unknown reload layer.");
+      return result;
+    }
+
+    const hasLayer = name =>
+      !Object.keys(requestedLayers).length ||
+      !!requestedLayers[name];
+
+    async function runAction(name, fn) {
+      if (!sameWorkspace()) {
+        fail(name, "Workspace changed.");
+        return;
+      }
+
+      if (typeof fn !== "function") {
+        fail(name, "Required action unavailable.");
+        return;
+      }
+
+      try {
+        const response = await fn();
+
+        if (
+          response === false ||
+          response?.ok === false ||
+          response?.success === false ||
+          response?.error ||
+          (Array.isArray(response?.errors) &&
+            response.errors.length > 0)
+        ) {
+          throw new Error("Action reported failure.");
+        }
+
+        if (!sameWorkspace()) {
+          throw new Error("Workspace changed during action.");
+        }
+
+        result.completed_actions.push(name);
+
+      } catch (error) {
+        fail(name, error);
+        console.warn(
+          "[RELOAD_GOVERNANCE_ACTION_FAILED]",
+          name,
+          error?.message || error
+        );
+      }
+    }
+
+    if (hasLayer("backend_state_reload")) {
+      const backendReload =
+        typeof window.__LC_reloadFromBackend === "function"
+          ? () => window.__LC_reloadFromBackend()
+          : typeof window.reloadFromBackend === "function"
+            ? () => window.reloadFromBackend()
+            : null;
+
+      await runAction("backend_state_reload", backendReload);
+    }
+
+    if (hasLayer("runtime_refresh")) {
+      await runAction(
+        "loadImportsFromBackend",
+        typeof loadImportsFromBackend === "function"
+          ? () => loadImportsFromBackend()
+          : null
+      );
+
+      await runAction(
+        "loadDraftsFromBackend",
+        typeof loadDraftsFromBackend === "function"
+          ? () => loadDraftsFromBackend(ws)
+          : null
+      );
+    }
+
+    if (hasLayer("panel_refresh")) {
+      await runAction(
+        "refreshDropdown",
+        typeof refreshDropdown === "function"
+          ? () => refreshDropdown()
+          : null
+      );
+    }
+
+    if (hasLayer("highlight_repaint")) {
+      await runAction(
+        "underlineLinkedPhrases",
+        typeof underlineLinkedPhrases === "function"
+          ? () => underlineLinkedPhrases()
+          : null
+      );
+
+      await runAction(
+        "highlightBucketKeywords",
+        typeof highlightBucketKeywords === "function"
+          ? () => highlightBucketKeywords()
+          : null
+      );
+    }
+
+    if (hasLayer("panel_refresh")) {
+      await runAction(
+        "rebuildEngineHighlightsPanel",
+        typeof rebuildEngineHighlightsPanel === "function"
+          ? () => rebuildEngineHighlightsPanel()
+          : null
+      );
+    }
+
+    result.ok =
+      sameWorkspace() &&
+      result.failed_actions.length === 0 &&
+      result.completed_actions.length > 0;
+
+    window.__LC_LAST_RELOAD_GOVERNANCE_RUN = {
+      ...result,
+      ran_at: new Date().toISOString()
+    };
+
+    return result;
   }
 
   window.__LC_executeReloadGovernance = executeReloadActions;
@@ -7677,63 +7758,137 @@ if (!window.__tmsReplyComposerBound) {
 
   window.__LC_RELOAD_POLLER_STARTED = true;
 
+  let reloadPollerInFlight = false;
+
   async function checkReloadState() {
+    if (reloadPollerInFlight) return;
+
+    const ws = getCurrentWorkspaceId("");
+    if (!ws) return;
+
+    reloadPollerInFlight = true;
 
     try {
-
-      const ws = getCurrentWorkspaceId("");
-
-      if (!ws) {
-        return;
-      }
-
       const API_BASE =
         (window.LINKCRAFTOR_API_BASE || "http://127.0.0.1:8001")
-        .replace(/\/+$/, "");
+          .replace(/\/+$/, "");
 
       const res = await fetch(
         `${API_BASE}/api/reload/state/${encodeURIComponent(ws)}`
       );
 
       if (!res.ok) {
-        return;
+        throw new Error("Reload state HTTP " + res.status);
       }
 
       const data = await res.json();
 
-      const lastReloadAt =
-        data?.state?.last_reload_at || null;
+      if (
+        data?.ok !== true ||
+        !data.state ||
+        data.state.workspace_id !== ws
+      ) {
+        throw new Error("Invalid reload state response.");
+      }
 
-      if (!lastReloadAt) {
+      if (getCurrentWorkspaceId("") !== ws) return;
+
+      const lastReloadAt = data.state.last_reload_at;
+
+      if (lastReloadAt === null || lastReloadAt === undefined) {
         return;
       }
 
-      const lastProcessed =
-        window.__LC_LAST_RELOAD_STATE_PROCESSED || null;
+      if (
+        typeof lastReloadAt !== "string" ||
+        !lastReloadAt ||
+        !Number.isFinite(Date.parse(lastReloadAt))
+      ) {
+        throw new Error("Invalid reload timestamp.");
+      }
 
-      if (lastProcessed === lastReloadAt) {
+      const previous = window.__LC_LAST_RELOAD_STATE_PROCESSED;
+
+      if (
+        !previous ||
+        typeof previous !== "object" ||
+        Array.isArray(previous)
+      ) {
+        window.__LC_LAST_RELOAD_STATE_PROCESSED =
+          Object.create(null);
+      }
+
+      const acknowledgements =
+        window.__LC_LAST_RELOAD_STATE_PROCESSED;
+
+      if (
+        Object.prototype.hasOwnProperty.call(
+          acknowledgements, ws
+        ) &&
+        acknowledgements[ws] === lastReloadAt
+      ) {
         return;
       }
 
-      window.__LC_LAST_RELOAD_STATE_PROCESSED = lastReloadAt;
+      const layers = data.state.layers;
 
-      const layers = data?.state?.layers || {};
+      if (
+        !layers ||
+        typeof layers !== "object" ||
+        Array.isArray(layers) ||
+        Object.keys(layers).length === 0
+      ) {
+        throw new Error("Invalid persisted reload layers.");
+      }
 
-      if (typeof window.__LC_executeReloadGovernance === "function") {
+      if (
+        typeof window.__LC_executeReloadGovernance !== "function"
+      ) {
+        throw new Error("Reload action executor unavailable.");
+      }
+
+      const result =
         await window.__LC_executeReloadGovernance(
           "reload_state_poller",
-          layers
+          layers,
+          ws
         );
+
+      if (
+        getCurrentWorkspaceId("") !== ws ||
+        window.__LC_LAST_RELOAD_STATE_PROCESSED !== acknowledgements
+      ) {
+        return;
       }
 
-    } catch (e) {
+      if (
+        result?.ok !== true ||
+        result.workspace_id !== ws ||
+        !Array.isArray(result.failed_actions) ||
+        result.failed_actions.length !== 0 ||
+        !Array.isArray(result.completed_actions) ||
+        result.completed_actions.length === 0
+      ) {
+        console.warn(
+          "[RELOAD_STATE_UNACKNOWLEDGED]",
+          result
+        );
+        return;
+      }
+
+      // Acknowledge only after successful action dispatch.
+      acknowledgements[ws] = lastReloadAt;
+
+    } catch (error) {
       console.warn(
         "[RELOAD_STATE_POLLER]",
-        e?.message || e
+        error?.message || error
       );
+    } finally {
+      reloadPollerInFlight = false;
     }
-
   }
+
 
   checkReloadState();
 
@@ -7815,11 +7970,51 @@ if (!window.__tmsReplyComposerBound) {
 
       if (ws) {
         try {
-          await fetch(`${API_BASE}/api/files/clear_session?workspace_id=${encodeURIComponent(ws)}`, {
-            method: "POST",
-          });
+          if (!ws || !String(ws).trim()) {
+            throw new Error("Workspace identity is required.");
+          }
+
+          const clearResponse = await fetch(
+            `${API_BASE}/api/files/clear_session?workspace_id=${encodeURIComponent(ws)}`,
+            { method: "POST" }
+          );
+
+          const clearResult = await clearResponse.json().catch(() => null);
+
+          const codes = Array.isArray(clearResult?.errors)
+            ? clearResult.errors
+                .map(item => item?.code)
+                .filter(code => typeof code === "string")
+                .join(", ")
+            : "";
+
+          if (!clearResponse.ok) {
+            throw new Error(
+              codes || `Session cleanup HTTP ${clearResponse.status}`
+            );
+          }
+
+          if (
+            !clearResult ||
+            typeof clearResult !== "object" ||
+            Array.isArray(clearResult) ||
+            clearResult.ok !== true
+          ) {
+            throw new Error(
+              codes || "Backend session cleanup was unsuccessful."
+            );
+          }
         } catch (e) {
           console.warn("[Logout] file session clear failed:", e?.message || e);
+
+          // Cleanup failure must not prevent logout.
+          try {
+            showToast?.(
+              errorBox,
+              "Session cleanup incomplete. Signing out.",
+              4000
+            );
+          } catch {}
         }
 
         try {
@@ -7920,8 +8115,31 @@ if (!window.__tmsReplyComposerBound) {
         }
       } catch {}
 
+      // A3.2_9_7_4_CREATE_WORKSPACE_MODAL_RESET
+      const workspaceNameInput = document.getElementById(
+        "workspaceNameInput"
+      );
+      const connectButton = document.getElementById("btnConnectDomain");
+
+      if (workspaceNameInput) {
+        workspaceNameInput.value = "";
+      }
+
       if (domainInput) {
         domainInput.value = "";
+      }
+
+      if (connectButton) {
+        const uncertain = Boolean(
+          localStorage.getItem(
+            "lc_connect_domain_unverified_attempt_v1"
+          )
+        );
+
+        // Reopening the modal must not inherit a stale disabled state.
+        // Active request protection remains in the click handler.
+        connectButton.disabled = false;
+        connectButton.textContent = "Connect Domain";
       }
 
       if (domainModal) {

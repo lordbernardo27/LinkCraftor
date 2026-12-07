@@ -146,14 +146,102 @@ def _is_inside(
         return False
 
 
+def _reject_body_path_redirection_v1(
+    *,
+    project_root: Path,
+    candidate: Path,
+) -> None:
+    """Reject lexical path escapes and filesystem redirection."""
+    import stat
+
+    root = Path(project_root)
+    supplied = Path(candidate)
+
+    if not supplied.is_absolute():
+        supplied = root / supplied
+
+    if ".." in supplied.parts:
+        raise BodyStoreContractError(
+            "Body Store parent traversal is prohibited."
+        )
+
+    try:
+        relative = supplied.relative_to(root)
+    except ValueError as exc:
+        raise BodyStoreContractError(
+            "Body Store path escapes the project root."
+        ) from exc
+
+    current = root
+
+    for component in relative.parts:
+
+        current = current / component
+
+        try:
+            metadata = current.lstat()
+
+        except FileNotFoundError:
+            continue
+
+        except OSError as exc:
+            raise BodyStoreContractError(
+                "Body Store path could not be safely inspected."
+            ) from exc
+
+        attributes = getattr(
+            metadata,
+            "st_file_attributes",
+            0,
+        )
+
+        reparse_flag = getattr(
+            stat,
+            "FILE_ATTRIBUTE_REPARSE_POINT",
+            0x400,
+        )
+
+        if (
+            stat.S_ISLNK(metadata.st_mode)
+            or bool(attributes & reparse_flag)
+        ):
+            raise BodyStoreContractError(
+                "Body Store symbolic links and filesystem "
+                "reparse points are prohibited."
+            )
+
+
 def _canonical_body_ref(
     *,
     project_root: Path,
     workspace_id: str,
     supplied_body_ref: str,
 ) -> tuple[Path, Path]:
-    project_root_resolved = (
-        project_root.resolve()
+
+    project_root_resolved = project_root.resolve()
+
+    expected_root = (
+        project_root_resolved
+        / BODY_STORE_ROOT_RELATIVE
+        / workspace_id
+        / "bodies"
+    )
+
+    _reject_body_path_redirection_v1(
+        project_root=project_root_resolved,
+        candidate=expected_root,
+    )
+
+    supplied_path = Path(supplied_body_ref)
+
+    if not supplied_path.is_absolute():
+        supplied_path = (
+            project_root_resolved / supplied_path
+        )
+
+    _reject_body_path_redirection_v1(
+        project_root=project_root_resolved,
+        candidate=supplied_path,
     )
 
     canonical_store_root = (
@@ -167,20 +255,7 @@ def _canonical_body_ref(
         / "bodies"
     ).resolve()
 
-    supplied_path = Path(
-        supplied_body_ref
-    )
-
-    if supplied_path.is_absolute():
-        resolved_body_path = (
-            supplied_path.resolve()
-        )
-
-    else:
-        resolved_body_path = (
-            project_root_resolved
-            / supplied_path
-        ).resolve()
+    resolved_body_path = supplied_path.resolve()
 
     if not _is_inside(
         resolved_body_path,
@@ -190,26 +265,18 @@ def _canonical_body_ref(
             "body_ref escapes the canonical workspace Body Store."
         )
 
-    if (
-        resolved_body_path.parent
-        != workspace_body_root
-    ):
+    if resolved_body_path.parent != workspace_body_root:
         raise BodyStoreContractError(
-            "body_ref must point directly inside the workspace bodies directory."
+            "body_ref must point directly inside "
+            "the workspace bodies directory."
         )
 
-    if (
-        resolved_body_path.suffix.casefold()
-        != ".txt"
-    ):
+    if resolved_body_path.suffix.casefold() != ".txt":
         raise BodyStoreContractError(
             "Body Store files must use the .txt extension."
         )
 
-    return (
-        workspace_body_root,
-        resolved_body_path,
-    )
+    return workspace_body_root, resolved_body_path
 
 
 def _validate_body_payload(

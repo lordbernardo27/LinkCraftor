@@ -1,4 +1,4 @@
-﻿"""
+"""
 LinkCraftor Universal Runtime
 Phase 6.18 — Execution Engine Certification
 
@@ -92,6 +92,10 @@ class ComponentCertificationResult:
     failed_checks: tuple[str, ...]
 
     authority_boundary: str
+
+    checks: Mapping[str, bool] = field(
+        default_factory=dict,
+    )
 
     schema_version: str = field(
         default=EXECUTION_ENGINE_CERTIFICATION_SCHEMA_VERSION,
@@ -521,6 +525,7 @@ def certify_component(
             checks
         ),
         failed_checks=failed_checks,
+        checks=MappingProxyType(dict(checks)),
         authority_boundary=str(
             report.get(
                 "authority_boundary",
@@ -901,6 +906,17 @@ def run_adversarial_whole_engine_regression(
         "6.17"
     ]
 
+    def scenario_pass(
+        phase: str,
+        check_name: str,
+    ) -> bool:
+        component = by_phase.get(phase)
+        return bool(
+            component is not None
+            and component.certified is True
+            and component.checks.get(check_name) is True
+        )
+
     checks = {
         "permission_fencing_regression_passed":
             permission.certified,
@@ -921,34 +937,34 @@ def run_adversarial_whole_engine_regression(
             evidence.certified,
 
         "lost_lease_adversarial_path_covered":
-            True,
+            scenario_pass("6.16", "lost_lease_protection"),
 
         "stale_worker_adversarial_path_covered":
-            True,
+            scenario_pass("6.16", "stale_worker_result_rejection"),
 
         "stale_attempt_adversarial_path_covered":
-            True,
+            scenario_pass("6.16", "stale_attempt_result_rejection"),
 
         "late_result_adversarial_path_covered":
-            True,
+            scenario_pass("6.16", "late_result_rejection"),
 
         "concurrent_duplicate_adversarial_path_covered":
-            True,
+            scenario_pass("6.7", "concurrent_duplicate_blocked"),
 
         "terminal_reentry_adversarial_path_covered":
-            True,
+            scenario_pass("6.16", "terminal_state_reentry_protection"),
 
         "unauthorized_decision_adversarial_path_covered":
-            True,
+            scenario_pass("6.14", "unauthorized_handoff_rejected"),
 
         "invalid_checkpoint_adversarial_path_covered":
-            True,
+            scenario_pass("6.8", "invalid_checkpoint_handled"),
 
         "failed_cancellation_adversarial_path_covered":
-            True,
+            scenario_pass("6.13", "active_work_cancellation_failure_rejected"),
 
         "evidence_identity_mismatch_adversarial_path_covered":
-            True,
+            scenario_pass("6.17", "mismatched_fence_rejected"),
 
         "whole_engine_component_sweep_passed":
             all(

@@ -111,86 +111,53 @@ def _is_entity_candidate(phrase: str) -> bool:
 
 
 def build_entity_ownership_v2(workspace_id: str) -> Dict[str, Any]:
+    raise RuntimeError('RETIRED_COMPONENT: entity_ownership_v2.py::build_entity_ownership_v2')
     ws = _ws_safe(workspace_id)
-
     pool_path = _upload_phrase_pool_path(ws)
-    pool = _read_json(pool_path, {"workspace_id": ws, "phrases": {}})
-
-    phrases = pool.get("phrases", {})
+    from backend.server.stores.upload_phrase_pool_builder import load_committed_upload_phrase_pool_v1
+    pool = load_committed_upload_phrase_pool_v1(ws)
+    phrases = pool.get('phrases', {})
     if not isinstance(phrases, dict):
         phrases = {}
-
     entities: Dict[str, Dict[str, Any]] = {}
-
     for phrase_key, payload in phrases.items():
         if not isinstance(payload, dict):
             continue
-
-        phrase = _norm_text(payload.get("phrase") or phrase_key)
-
+        phrase = _norm_text(payload.get('phrase') or phrase_key)
         if not phrase or not _is_entity_candidate(phrase):
             continue
-
-        docs = payload.get("docs", {})
+        docs = payload.get('docs', {})
         if not isinstance(docs, dict):
             docs = {}
-
-        examples = payload.get("examples", [])
+        examples = payload.get('examples', [])
         if not isinstance(examples, list):
             examples = []
-
         entity = phrase
-
         rec = entities.get(entity)
         if not isinstance(rec, dict):
-            rec = {
-                "entity": entity,
-                "source": "derived_from_upload_phrase_pool_v2",
-                "docs": {},
-                "phrases": [],
-                "examples": [],
-                "mentions_total": 0,
-                "first_seen": payload.get("first_seen") or _now_iso(),
-                "last_seen": payload.get("last_seen") or _now_iso(),
-            }
+            rec = {'entity': entity, 'source': 'derived_from_upload_phrase_pool_v2', 'docs': {}, 'phrases': [], 'examples': [], 'mentions_total': 0, 'first_seen': payload.get('first_seen') or _now_iso(), 'last_seen': payload.get('last_seen') or _now_iso()}
             entities[entity] = rec
-
-        if phrase not in rec["phrases"]:
-            rec["phrases"].append(phrase)
-
+        if phrase not in rec['phrases']:
+            rec['phrases'].append(phrase)
         for doc_id, count in docs.items():
-            did = str(doc_id or "").strip()
+            did = str(doc_id or '').strip()
             if not did:
                 continue
-
             c = int(count or 0)
-            rec["docs"][did] = int(rec["docs"].get(did) or 0) + c
-            rec["mentions_total"] = int(rec.get("mentions_total") or 0) + c
-
+            rec['docs'][did] = int(rec['docs'].get(did) or 0) + c
+            rec['mentions_total'] = int(rec.get('mentions_total') or 0) + c
         for ex in examples[:3]:
-            if isinstance(ex, dict) and len(rec["examples"]) < 5:
-                rec["examples"].append(ex)
-
-    output = {
-        "workspace_id": ws,
-        "type": "entity_ownership_v2",
-        "generated_at": _now_iso(),
-        "source_file": str(pool_path),
-        "source_file_exists": pool_path.exists(),
-        "entity_count": len(entities),
-        "entities": entities,
-        "runtime_effect": "read_only_no_runtime_injection",
-        "layer": "1.6.2.4_entity_ownership_v2",
-    }
-
+            if isinstance(ex, dict) and len(rec['examples']) < 5:
+                rec['examples'].append(ex)
+    output = {'workspace_id': ws, 'type': 'entity_ownership_v2', 'generated_at': _now_iso(), 'source_file': str(pool_path), 'source_file_exists': pool_path.exists(), 'entity_count': len(entities), 'entities': entities, 'runtime_effect': 'read_only_no_runtime_injection', 'layer': '1.6.2.4_entity_ownership_v2'}
     _write_json_atomic(_entity_ownership_path(ws), output)
-
     return output
 
 def build_entity_document_mapping_v2(
     workspace_id: str,
 ) -> Dict[str, Any]:
 
+    raise RuntimeError('RETIRED_COMPONENT: entity_ownership_v2.py::build_entity_document_mapping_v2')
     ownership = build_entity_ownership_v2(
         workspace_id
     )
@@ -303,6 +270,7 @@ def build_entity_phrase_support_v2(
     workspace_id: str,
 ) -> Dict[str, Any]:
 
+    raise RuntimeError('RETIRED_COMPONENT: entity_ownership_v2.py::build_entity_phrase_support_v2')
     mapping = build_entity_document_mapping_v2(
         workspace_id
     )
@@ -424,6 +392,7 @@ def build_cross_document_entity_overlap_v2(
     workspace_id: str,
 ) -> Dict[str, Any]:
 
+    raise RuntimeError('RETIRED_COMPONENT: entity_ownership_v2.py::build_cross_document_entity_overlap_v2')
     mapping = build_entity_document_mapping_v2(
         workspace_id
     )
@@ -555,6 +524,7 @@ def build_entity_relationship_summary_v2(
     workspace_id: str,
 ) -> Dict[str, Any]:
 
+    raise RuntimeError('RETIRED_COMPONENT: entity_ownership_v2.py::build_entity_relationship_summary_v2')
     ownership = build_entity_ownership_v2(
         workspace_id
     )

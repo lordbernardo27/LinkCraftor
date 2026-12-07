@@ -161,28 +161,12 @@ def _upload_phrase_pool_doc_path(ws: str, doc_id: str) -> str:
 
 
 def _resolve_pool_path(ws: str, doc_id: str) -> Tuple[str, str]:
-    doc_pool_path = _upload_phrase_pool_doc_path(ws, doc_id)
-    if os.path.exists(doc_pool_path):
-        return doc_pool_path, "document_specific"
+    """Inactive historical phrase pool resolver.
 
-    # Support timestamped document-specific pool filenames like:
-    # upload_phrase_pool_<ws>_20260606_003745_<doc_id>.json
-    safe_ws = _ws_safe(ws)
-    safe_doc = _doc_safe(doc_id)
-    upload_dir = os.path.join(_data_dir(), "phrase_pools", "upload")
-    pattern = os.path.join(upload_dir, f"upload_phrase_pool_{safe_ws}_*{safe_doc}*.json")
-
-    matches = [
-        p for p in glob.glob(pattern)
-        if os.path.isfile(p)
-    ]
-
-    if matches:
-        matches.sort(key=lambda p: os.path.getmtime(p), reverse=True)
-        return matches[0], "document_specific_glob_match"
-
-    fallback_pool_path = _upload_phrase_pool_path(ws)
-    return fallback_pool_path, "workspace_upload_fallback"
+Do not use filename-based pool resolution as
+authoritative source identity.
+"""
+    raise RuntimeError('Legacy Upload Phrase Pool resolution is disabled.')
 
 
 def _safe_read_json(path: str) -> Any:
@@ -195,58 +179,12 @@ def _safe_read_json(path: str) -> Any:
 
 
 def _load_workspace_upload_pool_fallback(ws: str) -> Dict[str, Any]:
-    safe_ws = _ws_safe(ws)
-    folder = os.path.join(_data_dir(), "phrase_pools", "upload")
-    pattern = os.path.join(folder, f"upload_phrase_pool_{safe_ws}_*.json")
+    """Inactive historical document pool aggregation.
 
-    merged_phrases = []
-    seen = set()
-    files_loaded = 0
-
-    for file_path in sorted(glob.glob(pattern)):
-        data = _safe_read_json(file_path)
-        if not isinstance(data, dict):
-            continue
-
-        phrases = data.get("phrases", {})
-
-        if isinstance(phrases, dict):
-            phrases = list(phrases.values())
-
-        if not isinstance(phrases, list):
-            continue
-
-        files_loaded += 1
-
-        for item in phrases:
-            if isinstance(item, dict):
-                phrase_text = str(
-                    item.get("phrase")
-                    or item.get("text")
-                    or item.get("label")
-                    or item.get("title")
-                    or ""
-                ).strip()
-            else:
-                phrase_text = str(item or "").strip()
-
-            key = phrase_text.lower()
-            if not key or key in seen:
-                continue
-
-            seen.add(key)
-            merged_phrases.append(item)
-
-    if not merged_phrases:
-        return {}
-
-    return {
-        "workspace_id": ws,
-        "document_specific_fallback": True,
-        "fallback_files_loaded": files_loaded,
-        "phrase_count": len(merged_phrases),
-        "phrases": merged_phrases,
-    }
+Historical document files must not be merged
+without authoritative source governance.
+"""
+    return {}
 
 
 def _normalize_spaces(text: str) -> str:

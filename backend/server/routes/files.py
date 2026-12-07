@@ -320,65 +320,207 @@ def _safe_read_index(path: Path) -> List[Dict[str, Any]]:
         return []
 
 
-def _strict_read_index_for_update(path: Path) -> List[Dict[str, Any]]:
-    """
-    Fail-closed registry reader for every read-modify-write transaction.
+def _require_safe_upload_storage_path_v1(
+    path, *, directory=False, allow_missing=False
+):
+    import stat
 
-    A missing registry is a valid empty workspace. An existing registry must
-    be valid JSON, must be a list, and every record must be an object.
-    """
-    if not path.exists():
-        return []
+    path = Path(path).absolute()
+
+    if ".." in path.parts:
+        raise RuntimeError("Upload storage traversal prohibited.")
+
+    for component in (*reversed(path.parents), path):
+
+        try:
+            info = component.lstat()
+
+        except FileNotFoundError:
+            if allow_missing:
+                continue
+            raise RuntimeError("Required storage path missing.") from None
+
+        except OSError as exc:
+            raise RuntimeError("Storage path inaccessible.") from exc
+
+        if (
+            stat.S_ISLNK(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & 0x400
+        ):
+            raise RuntimeError("Upload storage redirection prohibited.")
+
+        if component != path or directory:
+            if not stat.S_ISDIR(info.st_mode):
+                raise RuntimeError("Invalid storage directory.")
+        elif not stat.S_ISREG(info.st_mode):
+            raise RuntimeError("Invalid storage file.")
+
+    return path
+
+
+def _validate_upload_index_records_v1(items):
+
+    if not isinstance(items, list):
+        raise RuntimeError("Invalid upload registry container.")
+
+    ids = set()
+    names = set()
+
+    for record in items:
+
+        if not isinstance(record, dict):
+            raise RuntimeError("Invalid upload registry record.")
+
+        doc = record.get("doc_id")
+        name = record.get("stored_name")
+
+        if (
+            not isinstance(doc, str)
+            or not doc
+            or doc != doc.strip()
+            or any(c in doc for c in '/\\:<>|"*?')
+            or any(ord(c) < 32 for c in doc)
+        ):
+            raise RuntimeError("Invalid document identity.")
+
+        if (
+            not isinstance(name, str)
+            or not name
+            or name != name.strip()
+            or name.endswith(".")
+            or any(c in name for c in '/\\:<>|"*?')
+            or any(ord(c) < 32 for c in name)
+            or Path(name).name != name
+            or not name.startswith(doc + "__")
+            or len(name) <= len(doc) + 2
+        ):
+            raise RuntimeError("Invalid stored-file identity.")
+
+        if doc.casefold() in ids:
+            raise RuntimeError("Duplicate document identity.")
+
+        if name.casefold() in names:
+            raise RuntimeError("Shared stored-file identity.")
+
+        ids.add(doc.casefold())
+        names.add(name.casefold())
+
+    return items
+
+
+def _decode_upload_index_v1(raw):
+
+    def pairs_hook(pairs):
+        result = {}
+
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("Duplicate JSON key.")
+            result[key] = value
+
+        return result
+
+    def reject_constant(value):
+        raise ValueError("Invalid JSON constant.")
 
     try:
-        data = json.loads(
-            path.read_text(encoding="utf-8")
-        )
-    except Exception as exc:
-        raise RuntimeError(
-            "Upload registry is unreadable and cannot be modified safely."
-        ) from exc
-
-    if not isinstance(data, list):
-        raise RuntimeError(
-            "Upload registry has an invalid root structure and "
-            "cannot be modified safely."
+        items = json.loads(
+            raw,
+            object_pairs_hook=pairs_hook,
+            parse_constant=reject_constant,
         )
 
-    if any(not isinstance(item, dict) for item in data):
-        raise RuntimeError(
-            "Upload registry contains malformed records and "
-            "cannot be modified safely."
-        )
+        json.dumps(items, allow_nan=False)
 
-    return data
+    except (ValueError, TypeError) as exc:
+        raise RuntimeError("Invalid upload registry JSON.") from exc
+
+    return _validate_upload_index_records_v1(items)
 
 
-def _safe_write_index(path: Path, items: List[Dict[str, Any]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+def _strict_read_index_for_update(path: Path) -> List[Dict[str, Any]]:
 
-    tmp = path.with_name(
-        f"{path.name}.{uuid.uuid4().hex}.tmp"
+    path = _require_safe_upload_storage_path_v1(
+        path, allow_missing=True
     )
 
     try:
-        tmp.write_text(
-            json.dumps(
-                items,
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
+        raw = path.read_text(encoding="utf-8")
+
+    except FileNotFoundError:
+        if path.exists() or path.is_symlink():
+            raise RuntimeError("Registry inaccessible.")
+        return []
+
+    except (OSError, UnicodeError) as exc:
+        raise RuntimeError("Registry unreadable.") from exc
+
+    return _decode_upload_index_v1(raw)
+
+
+def _safe_write_index(path: Path, items: List[Dict[str, Any]]) -> None:
+    import tempfile
+
+    path = _require_safe_upload_storage_path_v1(
+        path, allow_missing=True
+    )
+
+    _strict_read_index_for_update(path)
+    _validate_upload_index_records_v1(items)
+
+    try:
+        encoded = json.dumps(
+            items,
+            ensure_ascii=False,
+            indent=2,
+            allow_nan=False,
+        ).encode("utf-8")
+
+    except (ValueError, TypeError) as exc:
+        raise RuntimeError("Registry serialization failed.") from exc
+
+    if _decode_upload_index_v1(encoded.decode("utf-8")) != items:
+        raise RuntimeError("Registry serialization mismatch.")
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    _require_safe_upload_storage_path_v1(
+        path.parent, directory=True
+    )
+
+    fd, name = tempfile.mkstemp(
+        prefix=".upload_index_",
+        suffix=".tmp",
+        dir=path.parent,
+    )
+
+    temporary = Path(name)
+
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+
+        if temporary.read_bytes() != encoded:
+            raise RuntimeError("Registry staging mismatch.")
+
+        _require_safe_upload_storage_path_v1(
+            path, allow_missing=True
         )
 
-        os.replace(tmp, path)
+        os.replace(temporary, path)
+
+        _require_safe_upload_storage_path_v1(path)
+
+        if path.read_bytes() != encoded:
+            raise RuntimeError("Registry readback mismatch.")
+
+        if _strict_read_index_for_update(path) != items:
+            raise RuntimeError("Registry commit unverified.")
 
     finally:
-        try:
-            if tmp.exists():
-                tmp.unlink()
-        except Exception:
-            pass
+        temporary.unlink(missing_ok=True)
 
 
 _WINDOWS_RESERVED_FILENAMES = {
@@ -583,6 +725,48 @@ def _extract_preview_from_bytes(filename: str, ext: str, raw: bytes) -> Dict[str
     }
 
 
+def _require_upload_workspace_storage_v1(
+    workspace_id, *, allow_missing=False
+):
+    root = Path(DOCS_DIR).absolute()
+    workspace = Path(_ws_dir(workspace_id)).absolute()
+
+    if workspace.parent != root:
+        raise RuntimeError("Upload workspace boundary mismatch.")
+
+    _require_safe_upload_storage_path_v1(
+        root,
+        directory=True,
+        allow_missing=allow_missing,
+    )
+
+    return _require_safe_upload_storage_path_v1(
+        workspace,
+        directory=True,
+        allow_missing=allow_missing,
+    )
+
+
+def _verify_persisted_upload_bytes_v1(path, raw):
+    import hashlib
+
+    path = _require_safe_upload_storage_path_v1(path)
+
+    if path.stat().st_size != len(raw):
+        raise RuntimeError("Persisted original byte count mismatch.")
+
+    digest = hashlib.sha256()
+
+    with path.open("rb") as handle:
+        for chunk in iter(
+            lambda: handle.read(1024 * 1024), b""
+        ):
+            digest.update(chunk)
+
+    if digest.digest() != hashlib.sha256(raw).digest():
+        raise RuntimeError("Persisted original content mismatch.")
+
+
 def _store_and_index(
     workspace_id: str,
     file: UploadFile,
@@ -592,16 +776,22 @@ def _store_and_index(
     preview_text: str,
     reserved_identity=None,
 ) -> Dict[str, Any]:
-    from backend.server.pipelines.upload_document.uploaded_document_to_uduc_pipeline.upload_intake import _record_committed_upload_receipt
+
+    from backend.server.pipelines.upload_document.uploaded_document_to_uduc_pipeline.upload_intake import (
+        _record_committed_upload_receipt
+    )
 
     safe_name = _safe_upload_filename(file.filename)
     ext = _guess_ext(safe_name)
-    ws_dir = _ws_dir(workspace_id)
-    ws_dir.mkdir(parents=True, exist_ok=True)
+
+    ws_dir = _require_upload_workspace_storage_v1(
+        workspace_id, allow_missing=True
+    )
 
     if reserved_identity is None:
         doc_id = uuid.uuid4().hex
         stored_name = f"{doc_id}__{safe_name}"
+
     else:
         from backend.server.pipelines.upload_document.preallocated_upload_identity import (
             PreallocatedUploadIdentity,
@@ -609,51 +799,62 @@ def _store_and_index(
         )
 
         if not isinstance(
-            reserved_identity,
-            PreallocatedUploadIdentity,
+            reserved_identity, PreallocatedUploadIdentity
         ):
-            raise ValueError(
-                "Reserved upload identity has an invalid type."
-            )
+            raise ValueError("Reserved upload identity has an invalid type.")
 
-        validated_identity = validate_preallocated_upload_identity(
+        validated = validate_preallocated_upload_identity(
             document_id=reserved_identity.document_id,
             stored_name=reserved_identity.stored_name,
             safe_filename=safe_name,
         )
 
-        doc_id = validated_identity.document_id
-        stored_name = validated_identity.stored_name
+        doc_id = validated.document_id
+        stored_name = validated.stored_name
+
+    _validate_upload_index_records_v1([{
+        "doc_id": doc_id,
+        "stored_name": stored_name,
+    }])
+
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    _require_upload_workspace_storage_v1(workspace_id)
 
     stored_path = ws_dir / stored_name
     idx_path = _index_path(workspace_id)
 
-    with _index_lock(idx_path):
-        # Validate the existing registry BEFORE creating a new source file.
-        # A corrupt registry must fail closed rather than becoming [].
-        items = _strict_read_index_for_update(idx_path)
+    _require_safe_upload_storage_path_v1(
+        idx_path, allow_missing=True
+    )
 
-        if any(
-            str(item.get("doc_id") or "") == doc_id
-            for item in items
-        ):
-            raise RuntimeError(
-                f"Duplicate upload registry document_id: {doc_id}"
-            )
+    with _index_lock(idx_path):
+
+        _require_upload_workspace_storage_v1(workspace_id)
+
+        items = _strict_read_index_for_update(idx_path)
+        baseline = list(items)
+
+        _validate_upload_index_records_v1([
+            *items,
+            {
+                "doc_id": doc_id,
+                "stored_name": stored_name,
+            },
+        ])
+
+        _require_safe_upload_storage_path_v1(
+            stored_path, allow_missing=True
+        )
 
         source_created = False
 
         try:
-            if reserved_identity is None:
-                # Preserve existing legacy upload behavior.
-                stored_path.write_bytes(raw)
+
+            with stored_path.open("xb") as handle:
                 source_created = True
-            else:
-                # Reserved identity must never overwrite an
-                # existing permanent source file.
-                with stored_path.open("xb") as source_handle:
-                    source_created = True
-                    source_handle.write(raw)
+                handle.write(raw)
+                handle.flush()
+                os.fsync(handle.fileno())
 
             h1, h1_source, h1_error = _derive_h1_for_index(
                 ext=ext,
@@ -662,18 +863,13 @@ def _store_and_index(
                 stored_path=str(stored_path),
             )
 
-            # Record the byte size of the persisted immutable source file
-            # plus the original upload size.
-            try:
-                stored_bytes = int(stored_path.stat().st_size)
-            except Exception:
-                stored_bytes = len(raw)
+            _verify_persisted_upload_bytes_v1(stored_path, raw)
 
             meta = {
                 "doc_id": doc_id,
                 "filename": safe_name,
                 "ext": ext,
-                "bytes": stored_bytes,
+                "bytes": len(raw),
                 "original_bytes": len(raw),
                 "content_type": file.content_type or "",
                 "uploaded_at": _utc_now_iso(),
@@ -684,70 +880,102 @@ def _store_and_index(
             }
 
             items.append(meta)
+
             _safe_write_index(idx_path, items)
 
+            if _strict_read_index_for_update(idx_path) != items:
+                raise RuntimeError("Upload index commit unverified.")
+
+            _verify_persisted_upload_bytes_v1(stored_path, raw)
+
         except Exception:
-            # The registry commit did not complete. Remove only the source
-            # created by this transaction so no orphan upload is left behind.
+
             if source_created:
+
                 try:
-                    stored_path.unlink(missing_ok=True)
-                except Exception as rollback_exc:
+                    persisted = _strict_read_index_for_update(idx_path)
+
+                except Exception as exc:
                     raise RuntimeError(
-                        "Upload registry commit failed and the newly "
-                        "created source file could not be rolled back."
-                    ) from rollback_exc
+                        "Upload commit state uncertain; original retained."
+                    ) from exc
+
+                referenced = any(
+                    item["doc_id"].casefold() == doc_id.casefold()
+                    or item["stored_name"].casefold()
+                    == stored_name.casefold()
+                    for item in persisted
+                )
+
+                if referenced or persisted != baseline:
+                    raise RuntimeError(
+                        "Registry commit evidence exists or changed; "
+                        "original retained for reconciliation."
+                    )
+
+                _require_upload_workspace_storage_v1(workspace_id)
+
+                _require_safe_upload_storage_path_v1(
+                    stored_path, allow_missing=True
+                )
+
+                stored_path.unlink(missing_ok=True)
+
             raise
 
-    # Publish only after source and registry commit succeeded.
-    _record_committed_upload_receipt(
-        workspace_id,
-        doc_id,
-        stored_name,
-    )
+        _record_committed_upload_receipt(
+            workspace_id, doc_id, stored_name
+        )
 
     return meta
 
 
-def _update_index_h1(
-    workspace_id: str,
-    doc_id: str,
-    *,
-    ext: str,
-    html_in: str,
-    text_in: str,
-) -> Dict[str, Any] | None:
+def _update_index_h1(workspace_id: str, doc_id: str, *, ext: str, html_in: str, text_in: str) -> Dict[str, Any] | None:
+
     idxp = _index_path(workspace_id)
-    ws_dir = _ws_dir(workspace_id)
 
     with _index_lock(idxp):
+
         items = _strict_read_index_for_update(idxp)
 
-        for rec in items:
-            if str(rec.get("doc_id") or "") == doc_id:
-                stored_name = str(rec.get("stored_name") or "")
-                stored_path = (
-                    str(ws_dir / stored_name)
-                    if stored_name
-                    else None
-                )
+        matches = [
+            rec for rec in items
+            if rec.get("doc_id") == doc_id
+        ]
 
-                h1, h1_source, h1_error = _derive_h1_for_index(
-                    ext=ext,
-                    preview_html=html_in or "",
-                    preview_text=text_in or "",
-                    stored_path=stored_path,
-                )
+        if not matches:
+            return None
 
-                rec["h1"] = h1
-                rec["h1_source"] = h1_source
-                rec["h1_error"] = h1_error
-                rec["h1_updated_at"] = _utc_now_iso()
+        if len(matches) != 1:
+            raise HTTPException(
+                status_code=409,
+                detail="ambiguous_original_identity",
+            )
 
-                _safe_write_index(idxp, items)
-                return rec
+        rec = matches[0]
 
-    return None
+        stored_path = _resolve_indexed_original_file_v1(
+            workspace_id=workspace_id,
+            document_id=doc_id,
+            record=rec,
+            index_records=items,
+        )
+
+        h1, h1_source, h1_error = _derive_h1_for_index(
+            ext=ext,
+            preview_html=html_in or "",
+            preview_text=text_in or "",
+            stored_path=str(stored_path),
+        )
+
+        rec["h1"] = h1
+        rec["h1_source"] = h1_source
+        rec["h1_error"] = h1_error
+        rec["h1_updated_at"] = _utc_now_iso()
+
+        _safe_write_index(idxp, items)
+
+        return rec
 
 def _rollback_committed_upload(
     workspace_id: str,
@@ -755,101 +983,130 @@ def _rollback_committed_upload(
     *,
     expected_stored_name: str,
 ) -> None:
-    """
-    Compensate a committed upload-intake transaction that failed before
-    run_upload_intake() could complete successfully.
 
-    This rollback is deliberately document-scoped. It may remove only the
-    registry record and persisted source belonging to the supplied doc_id
-    and expected stored filename.
+    from backend.server.pipelines.upload_document.uploaded_document_to_uduc_pipeline.upload_intake import (
+        _require_upload_rollback_authorization_v1
+    )
 
-    Downstream UDUC/highlight/Active-Target-Set failures must not call this
-    helper; once upload intake succeeds, the canonical uploaded source is
-    retained for recovery/retry.
-    """
-    canonical_doc_id = str(doc_id or "").strip()
-    canonical_stored_name = str(expected_stored_name or "").strip()
+    _validate_upload_index_records_v1([{
+        "doc_id": doc_id,
+        "stored_name": expected_stored_name,
+    }])
 
-    if not canonical_doc_id:
-        raise RuntimeError(
-            "Committed upload rollback requires a document_id."
-        )
+    _require_upload_rollback_authorization_v1(
+        workspace_id, doc_id, expected_stored_name
+    )
 
-    if not canonical_stored_name:
-        raise RuntimeError(
-            "Committed upload rollback requires a stored filename."
-        )
-
-    if (
-        Path(canonical_stored_name).name != canonical_stored_name
-        or canonical_stored_name in {".", ".."}
-    ):
-        raise RuntimeError(
-            "Committed upload rollback received an invalid stored filename."
-        )
+    ws_dir = _require_upload_workspace_storage_v1(
+        workspace_id, allow_missing=True
+    )
 
     idx_path = _index_path(workspace_id)
-    ws_dir = _ws_dir(workspace_id)
-    stored_path = ws_dir / canonical_stored_name
+    stored_path = ws_dir / expected_stored_name
+
+    _require_safe_upload_storage_path_v1(
+        idx_path, allow_missing=True
+    )
 
     with _index_lock(idx_path):
+
+        _require_upload_workspace_storage_v1(
+            workspace_id, allow_missing=True
+        )
+
         items = _strict_read_index_for_update(idx_path)
 
         matches = [
-            rec
-            for rec in items
-            if str(rec.get("doc_id") or "").strip() == canonical_doc_id
+            item for item in items
+            if item["doc_id"] == doc_id
         ]
 
-        if len(matches) > 1:
-            raise RuntimeError(
-                "Committed upload rollback found duplicate registry records "
-                f"for document_id: {canonical_doc_id}"
-            )
+        _require_safe_upload_storage_path_v1(
+            stored_path, allow_missing=True
+        )
 
-        # Idempotent retry boundary: if the registry record has already been
-        # removed, delete only the exact expected source if it still exists.
         if not matches:
-            stored_path.unlink(missing_ok=True)
+
+            if stored_path.exists():
+                raise RuntimeError(
+                    "Unregistered original retained; "
+                    "rollback identity cannot be verified."
+                )
+
             return
 
-        record = matches[0]
-        registry_stored_name = str(
-            record.get("stored_name") or ""
-        ).strip()
+        if len(matches) != 1:
+            raise RuntimeError("Ambiguous rollback identity.")
 
-        if registry_stored_name != canonical_stored_name:
-            raise RuntimeError(
-                "Committed upload rollback stored filename does not match "
-                "the canonical registry record."
-            )
+        if matches[0]["stored_name"] != expected_stored_name:
+            raise RuntimeError("Rollback filename mismatch.")
 
         remaining = [
-            rec
-            for rec in items
-            if str(rec.get("doc_id") or "").strip() != canonical_doc_id
+            item for item in items
+            if item["doc_id"] != doc_id
         ]
 
-        # Remove the registry record atomically first. If source deletion then
-        # fails, restore the original registry so we do not leave a registered
-        # document pointing at an intentionally deleted/missing source.
-        _safe_write_index(idx_path, remaining)
+        try:
+            _safe_write_index(idx_path, remaining)
+
+            if _strict_read_index_for_update(idx_path) != remaining:
+                raise RuntimeError("Rollback index commit unverified.")
+
+        except Exception as commit_exc:
+
+            try:
+                persisted = _strict_read_index_for_update(idx_path)
+
+                if persisted == remaining:
+
+                    _safe_write_index(idx_path, items)
+
+                    if _strict_read_index_for_update(idx_path) != items:
+                        raise RuntimeError(
+                            "Registry restoration unverified."
+                        )
+
+                elif persisted != items:
+                    raise RuntimeError("Rollback registry state uncertain.")
+
+            except Exception as recovery_exc:
+
+                raise RuntimeError(
+                    "Rollback index state uncertain; original retained."
+                ) from recovery_exc
+
+            raise RuntimeError(
+                "Rollback index update failed; original retained."
+            ) from commit_exc
 
         try:
+            _require_upload_workspace_storage_v1(workspace_id)
+
+            _require_safe_upload_storage_path_v1(
+                stored_path, allow_missing=True
+            )
+
             stored_path.unlink(missing_ok=True)
-        except Exception as rollback_exc:
+
+        except Exception as deletion_exc:
+
             try:
                 _safe_write_index(idx_path, items)
+
+                if _strict_read_index_for_update(idx_path) != items:
+                    raise RuntimeError(
+                        "Registry restoration unverified."
+                    )
+
             except Exception as restore_exc:
                 raise RuntimeError(
-                    "Committed upload rollback could not delete the source "
-                    "and could not restore the original registry."
+                    "Original deletion failed and registry "
+                    "restoration could not be confirmed."
                 ) from restore_exc
 
             raise RuntimeError(
-                "Committed upload rollback could not delete the source; "
-                "the original registry record was restored."
-            ) from rollback_exc
+                "Original deletion failed; registry restored."
+            ) from deletion_exc
 
 
 # NOTE: The former _docs_index_path/_append_to_docs_index helpers were removed.
@@ -1137,124 +1394,348 @@ async def upload_file(
     return public_response
 
 
-@router.post("/clear_session")
-def clear_file_session(workspace_id: str = Query("ws_betterhealthcheck_com")):
+@router.post('/clear_session')
+def clear_file_session(
+    workspace_id: str = Query('ws_betterhealthcheck_com')
+):
+    import hashlib
+    import uuid
+    from datetime import datetime, timezone
+
+    from backend.server.stores.rebuild_governance import (
+        rebuild_queue_transaction_lock,
+        load_session_clear_intent_v1,
+        save_session_clear_intent_v1,
+        submit_session_clear_rebuild_locked_v1,
+    )
+
+    from backend.server.stores.active_phrase_set_store import (
+        active_phrase_membership_transaction_v1,
+        load_active_phrase_set,
+        save_active_phrase_set,
+    )
+
     ws_norm = _ws(workspace_id)
 
-    removed_files: List[str] = []
+    removed_files = []
+    errors = []
 
-    paths_to_remove = [
-        BASE_DIR / "data" / f"upload_struct_{ws_norm}.json",
-        BASE_DIR / "data" / f"upload_phrase_index_{ws_norm}.json",
-        BASE_DIR / "data" / "phrase_pools" / "upload" / f"upload_phrase_pool_{ws_norm}.json",
+    cleared = {
+        'upload_struct': False,
+        'upload_phrase_index': False,
+        'upload_phrase_pool': False,
+        'document_index': False,
+        'active_document_ids': False,
+        'canonical_active_target_set_rebuilt': False,
+    }
+
+    preserved = [
+        'work_index',
+        'snapshots',
+        'draft_intelligence',
+        'imported_urls',
+        'live_domain_intelligence',
+        'original_uploaded_files',
+        'authoritative_document_index',
+        'canonical_uploaded_documents',
+        'source_lifecycle_governance',
+        'historical_upload_phrase_index',
+        'historical_upload_phrase_pool',
+        'historical_upload_generation',
     ]
 
-    for fp in paths_to_remove:
-        try:
-            if fp.exists():
-                fp.unlink()
-                removed_files.append(str(fp))
-        except Exception as e:
-            print("[CLEAR_FILE_SESSION_REMOVE_ERROR]", str(fp), repr(e))
+    artifact = (
+        BASE_DIR / 'data' / f'upload_struct_{ws_norm}.json'
+    )
 
-    # Serialize document-file clearing and the authoritative index reset
-    # against uploads, H1 mutations, and reindex operations.
-    clear_idx_path = _index_path(ws_norm)
+    operation_id = None
+    notification_confirmed = False
+    notification_status = 'not_submitted'
+    no_op = False
+    new_session_conflict = False
 
-    with _index_lock(clear_idx_path):
-        # Clear uploaded workspace document files for this session.
-        # This prevents re-upload from being blocked as duplicate after Clear Session.
-        # FIX: only remove stored upload files ("{doc_id}__{name}"); previously this
-        # deleted EVERY file in the directory, wiping index.json and work_index.json.
+    def now():
+        return datetime.now(timezone.utc).isoformat()
+
+    def artifact_fingerprint():
+
+        if artifact.is_symlink():
+            raise RuntimeError(
+                'Session artifact symlink prohibited.'
+            )
+
         try:
-            ws_dir = _ws_dir(ws_norm)
-            if ws_dir.exists() and ws_dir.is_dir():
-                for fp in ws_dir.iterdir():
-                    try:
-                        if not fp.is_file():
-                            continue
-                        if fp.name in _WS_PROTECTED_FILES:
-                            continue
-                        if fp.suffix == ".tmp" or "__" in fp.name:
-                            fp.unlink()
-                            removed_files.append(str(fp))
-                    except Exception as e:
-                        print(
-                            "[CLEAR_FILE_SESSION_WORKSPACE_FILE_ERROR]",
-                            str(fp),
-                            repr(e),
+            return hashlib.sha256(
+                artifact.read_bytes()
+            ).hexdigest()
+
+        except FileNotFoundError:
+
+            if artifact.exists() or artifact.is_symlink():
+                raise RuntimeError(
+                    'Session artifact cannot be accessed safely.'
+                )
+
+            return None
+
+    def response():
+
+        success = (
+            not errors
+            and cleared['upload_struct']
+            and cleared['active_document_ids']
+            and (no_op or notification_confirmed)
+        )
+
+        return {
+            'ok': bool(success),
+            'workspace_id': ws_norm,
+            'cleared': cleared,
+            'rebuild_event_queued': (
+                notification_status in {
+                    'queued',
+                    'retry_pending',
+                    'awaiting_reload',
+                }
+            ),
+            'rebuild_notification_confirmed':
+                notification_confirmed,
+            'rebuild_notification_status':
+                notification_status,
+            'cleanup_operation_id': operation_id,
+            'no_op': no_op,
+            'errors': errors,
+            'removed_files': removed_files,
+            'preserved': preserved,
+            'retired_artifacts_preserved': True,
+            'canonical_active_target_set_preserved': True,
+        }
+
+    try:
+
+        # Lock order must match the rebuild processor:
+        # rebuild first, membership second.
+
+        with rebuild_queue_transaction_lock(ws_norm):
+
+            intent = load_session_clear_intent_v1(ws_norm)
+
+            with active_phrase_membership_transaction_v1(ws_norm):
+
+                membership = load_active_phrase_set(ws_norm)
+
+                current_ids = list(dict.fromkeys(
+                    membership['active_document_ids']
+                ))
+
+                fingerprint = artifact_fingerprint()
+
+                session_exists = bool(
+                    current_ids or fingerprint is not None
+                )
+
+                # A completed prior cleanup cannot suppress
+                # a genuinely new document session.
+
+                if intent is None or intent['status'] == 'completed':
+
+                    if not session_exists:
+
+                        cleared['upload_struct'] = True
+                        cleared['active_document_ids'] = True
+                        no_op = True
+
+                        if intent is not None:
+
+                            operation_id = intent['operation_id']
+
+                            event = (
+                                submit_session_clear_rebuild_locked_v1(
+                                    ws_norm, operation_id
+                                )
+                            )
+
+                            notification_confirmed = True
+                            notification_status = event['status']
+
+                        return response()
+
+                    operation_id = uuid.uuid4().hex
+
+                    timestamp = now()
+
+                    intent = {
+                        'schema': 'session_clear_intent_v1',
+                        'workspace_id': ws_norm,
+                        'operation_id': operation_id,
+                        'status': 'cleanup_pending',
+                        'created_at': timestamp,
+                        'updated_at': timestamp,
+                        'original_document_ids': current_ids,
+                        'session_artifact_sha256': fingerprint,
+                    }
+
+                    intent = save_session_clear_intent_v1(
+                        ws_norm, intent
+                    )
+
+                else:
+                    operation_id = intent['operation_id']
+
+                if intent['status'] == 'cleanup_pending':
+
+                    original_ids = intent[
+                        'original_document_ids'
+                    ]
+
+                    original_fingerprint = intent[
+                        'session_artifact_sha256'
+                    ]
+
+                    # Permit only the original session state
+                    # or an already-completed cleanup component.
+
+                    if current_ids not in (original_ids, []):
+
+                        raise RuntimeError(
+                            'SESSION_IDENTITY_CONFLICT'
                         )
-        except Exception as e:
-            print(
-                "[CLEAR_FILE_SESSION_WORKSPACE_DIR_ERROR]",
-                repr(e),
+
+                    if fingerprint not in (
+                        original_fingerprint, None
+                    ):
+
+                        raise RuntimeError(
+                            'SESSION_ARTIFACT_CONFLICT'
+                        )
+
+                    # Artifact removal is the first mutation.
+                    # Intent has already been persisted.
+
+                    if fingerprint is not None:
+
+                        if artifact_fingerprint() != fingerprint:
+                            raise RuntimeError(
+                                'SESSION_ARTIFACT_CHANGED'
+                            )
+
+                        artifact.unlink()
+
+                        removed_files.append(str(artifact))
+
+                    if artifact.exists() or artifact.is_symlink():
+                        raise RuntimeError(
+                            'Session artifact remains after cleanup.'
+                        )
+
+                    cleared['upload_struct'] = True
+
+                    unrelated = {
+                        key: list(dict.fromkeys(membership[key]))
+                        for key in (
+                            'active_live_domain_urls',
+                            'active_draft_ids',
+                            'active_imported_urls',
+                        )
+                    }
+
+                    # Do not rewrite already-empty membership.
+
+                    if membership['active_document_ids']:
+
+                        candidate = dict(membership)
+                        candidate['active_document_ids'] = []
+
+                        saved = save_active_phrase_set(
+                            ws_norm, candidate
+                        )
+
+                    else:
+                        saved = membership
+
+                    if saved['active_document_ids'] != []:
+                        raise RuntimeError(
+                            'Document membership cleanup failed.'
+                        )
+
+                    for key, expected in unrelated.items():
+
+                        if list(dict.fromkeys(saved[key])) != expected:
+                            raise RuntimeError(
+                                'Unrelated membership changed: ' + key
+                            )
+
+                    cleared['active_document_ids'] = True
+
+                    intent = {
+                        **intent,
+                        'status': 'notification_pending',
+                        'updated_at': now(),
+                    }
+
+                    intent = save_session_clear_intent_v1(
+                        ws_norm, intent
+                    )
+
+                elif intent['status'] == 'notification_pending':
+
+                    # Prior cleanup succeeded. Never destroy a
+                    # subsequently created session during its retry.
+
+                    if session_exists:
+
+                        new_session_conflict = True
+
+                    else:
+
+                        cleared['upload_struct'] = True
+                        cleared['active_document_ids'] = True
+
+            # Membership lock released before notification.
+            # Rebuild lock remains held.
+
+            if intent['status'] != 'notification_pending':
+                raise RuntimeError(
+                    'Notification intent is not pending.'
+                )
+
+            event = submit_session_clear_rebuild_locked_v1(
+                ws_norm, operation_id
             )
 
-        # Clear Session is an explicit authoritative reset. It intentionally
-        # replaces the registry instead of requiring a valid prior index.
-        try:
-            _safe_write_index(clear_idx_path, [])
-        except Exception as e:
-            print(
-                "[CLEAR_FILE_SESSION_INDEX_RESET_ERROR]",
-                repr(e),
+            notification_confirmed = True
+            notification_status = event['status']
+
+            save_session_clear_intent_v1(
+                ws_norm,
+                {
+                    **intent,
+                    'status': 'completed',
+                    'updated_at': now(),
+                    'rebuild_event_id': operation_id,
+                }
             )
 
-    try:
-        live_payload = load_optional_source_payload(
-            BASE_DIR
-            / "data"
-            / "target_pools"
-            / "live_domain"
-            / f"live_domain_target_pool_{ws_norm}.json"
-        )
+            if new_session_conflict:
 
-        active_result = build_canonical_active_target_set(
-            workspace_id=ws_norm,
-            live_domain_payload=live_payload,
-        )
+                errors.append({
+                    'operation': 'session_clear',
+                    'code': 'NEW_SESSION_REQUIRES_SEPARATE_CLEAR',
+                })
 
-        save_canonical_active_target_set(
-            active_result
-        )
-    except Exception as e:
+    except Exception as exc:
+
         print(
-            "[CLEAR_FILE_SESSION_ACTIVE_SET_ERROR]",
-            repr(e),
+            '[SESSION_CLEAR_COORDINATION_ERROR]',
+            repr(exc)
         )
 
-    try:
-        queue_rebuild_event(
-            workspace_id=ws_norm,
-            trigger="document_changed",
-            metadata={
-                "source": "clear_session",
-                "reason": "session_cleared",
-            },
-        )
-    except Exception as e:
-        print("[CLEAR_SESSION_REBUILD_QUEUE_ERROR]", repr(e))
+        errors.append({
+            'operation': 'session_clear',
+            'code': 'SESSION_CLEAR_COORDINATION_FAILED',
+        })
 
-    return {
-        "ok": True,
-        "workspace_id": ws_norm,
-        "cleared": {
-            "upload_struct": True,
-            "upload_phrase_index": True,
-            "upload_phrase_pool": True,
-            "document_index": True,
-            "active_document_ids": True,
-            "canonical_active_target_set_rebuilt": True,
-        },
-        "removed_files": removed_files,
-        "preserved": [
-            "work_index",
-            "snapshots",
-            "draft_intelligence",
-            "imported_urls",
-            "live_domain_intelligence",
-        ],
-    }
+    return response()
 
 
 @router.get("/list")
@@ -1361,108 +1842,292 @@ async def save_active_target_set_api(
 
 
 @router.post("/reindex_h1s")
-def reindex_h1s(workspace_id: str = Query("ws_betterhealthcheck_com")):
-    ws_norm = _ws(workspace_id)
-    ws_dir = _ws_dir(ws_norm)
-    ws_dir.mkdir(parents=True, exist_ok=True)
+def reindex_h1s(workspace_id: str=Query("ws_betterhealthcheck_com")):
 
-    entries: List[Dict[str, Any]] = []
-    errors: List[Dict[str, Any]] = []
+    ws_norm = _ws(workspace_id)
     idx_path = _index_path(ws_norm)
 
-    # Reindex is an explicit authoritative reconstruction from persisted
-    # source files. Hold the same lock for the complete scan + write so an
-    # upload cannot appear between the scan and index replacement.
+    errors = []
+    updated = 0
+    with_h1 = 0
+
     with _index_lock(idx_path):
-        for p in ws_dir.iterdir():
-            if not p.is_file():
-                continue
-            name = p.name
-            if name in _WS_PROTECTED_FILES:
-                continue
-            if name.endswith(".tmp"):
-                continue
-            if "__" not in name:
-                continue
 
-            doc_id, safe_name = name.split("__", 1)
-            doc_id = (doc_id or "").strip()
-            safe_name = (safe_name or "").strip()
-            if not doc_id or len(doc_id) < 16:
-                continue
+        entries = _strict_read_index_for_update(idx_path)
 
-            ext = _guess_ext(safe_name)
-            if ext not in ALLOWED_EXT:
-                continue
+        resolved = []
+
+        # Validate existing document references before
+        # performing heading extraction or index mutation.
+
+        for entry in entries:
+
+            doc_id = entry.get("doc_id")
 
             try:
-                raw = p.read_bytes()
-            except Exception as e:
-                errors.append(
-                    {
-                        "file": name,
-                        "error": "read_failed",
-                        "detail": str(e)[:120],
-                    }
+                stored_path = _resolve_indexed_original_file_v1(
+                    workspace_id=ws_norm,
+                    document_id=doc_id,
+                    record=entry,
+                    index_records=entries,
                 )
-                continue
 
-            preview = _extract_preview_from_bytes(
-                safe_name,
-                ext,
-                raw,
-            )
+            except HTTPException as exc:
 
-            h1, h1_source, h1_error = _derive_h1_for_index(
-                ext=ext,
-                preview_html=str(preview.get("html") or ""),
-                preview_text=str(preview.get("text") or ""),
-                stored_path=str(p),
-            )
+                if exc.status_code != 404:
+                    raise
 
-            try:
-                uploaded_at = _utc_from_timestamp_iso(
-                    p.stat().st_mtime
-                )
-                size_bytes = int(p.stat().st_size)
-            except Exception:
-                uploaded_at = _utc_now_iso()
-                size_bytes = len(raw)
-
-            entries.append(
-                {
+                errors.append({
                     "doc_id": doc_id,
-                    "filename": safe_name,
-                    "ext": ext,
-                    "bytes": size_bytes,
-                    "content_type": "",
-                    "uploaded_at": uploaded_at,
-                    "stored_name": name,
-                    "h1": h1,
-                    "h1_source": h1_source,
-                    "h1_error": h1_error,
-                }
-            )
+                    "file": entry.get("stored_name"),
+                    "error": "stored_file_missing",
+                })
 
-        entries.sort(
-            key=lambda x: x.get("uploaded_at", ""),
-            reverse=True,
-        )
+                continue
 
-        _safe_write_index(
-            idx_path,
-            entries,
-        )
+            resolved.append((entry, stored_path))
+
+        for entry, stored_path in resolved:
+
+            doc_id = entry["doc_id"]
+            safe_name = entry.get("filename") or stored_path.name
+            ext = _guess_ext(stored_path.name)
+
+            if ext not in ALLOWED_EXT:
+
+                errors.append({
+                    "doc_id": doc_id,
+                    "error": "unsupported_original_extension",
+                })
+
+                continue
+
+            try:
+                raw = stored_path.read_bytes()
+
+                preview = _extract_preview_from_bytes(
+                    safe_name,
+                    ext,
+                    raw,
+                )
+
+                h1, h1_source, h1_error = _derive_h1_for_index(
+                    ext=ext,
+                    preview_html=str(preview.get("html") or ""),
+                    preview_text=str(preview.get("text") or ""),
+                    stored_path=str(stored_path),
+                )
+
+            except Exception as exc:
+
+                errors.append({
+                    "doc_id": doc_id,
+                    "error": "heading_extraction_failed",
+                    "detail": str(exc)[:120],
+                })
+
+                continue
+
+            entry["h1"] = h1
+            entry["h1_source"] = h1_source
+            entry["h1_error"] = h1_error
+            entry["h1_updated_at"] = _utc_now_iso()
+
+            updated += 1
+
+            if h1:
+                with_h1 += 1
+
+        if updated:
+            _safe_write_index(idx_path, entries)
 
     return {
-        "ok": True,
+        "ok": not errors,
         "workspace_id": ws_norm,
-        "reindexed": len(entries),
-        "with_h1": sum(1 for e in entries if (e.get("h1") or "").strip()),
-        "missing_h1": sum(1 for e in entries if not (e.get("h1") or "").strip()),
+        "reindexed": updated,
+        "with_h1": with_h1,
+        "missing_h1": updated - with_h1,
         "errors": errors,
         "index_path": str(idx_path),
+        "registered_documents": len(entries),
+        "skipped": len(entries) - updated,
     }
+
+
+def _resolve_indexed_original_file_v1(
+    *,
+    workspace_id: str,
+    document_id: str,
+    record: dict,
+    index_records: list,
+):
+    """Resolve one indexed original without accepting unsafe aliases."""
+    import stat
+    from pathlib import Path
+
+    if (
+        not isinstance(document_id, str)
+        or not document_id
+        or document_id != document_id.strip()
+        or not isinstance(record, dict)
+        or record.get("doc_id") != document_id
+        or not isinstance(index_records, list)
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="invalid_original_identity",
+        )
+
+    stored_name = record.get("stored_name")
+
+    if (
+        not isinstance(stored_name, str)
+        or not stored_name
+        or stored_name != stored_name.strip()
+        or stored_name in (".", "..")
+        or stored_name.endswith(".")
+        or any(
+            character in stored_name
+            for character in '/\\:<>|"*?'
+        )
+        or any(ord(character) < 32 for character in stored_name)
+        or Path(stored_name).is_absolute()
+        or Path(stored_name).name != stored_name
+        or not stored_name.startswith(document_id + "__")
+        or len(stored_name) <= len(document_id) + 2
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="invalid_original_file_reference",
+        )
+
+    identity_matches = [
+        item for item in index_records
+        if isinstance(item, dict)
+        and item.get("doc_id") == document_id
+    ]
+
+    if len(identity_matches) != 1:
+        raise HTTPException(
+            status_code=409,
+            detail="ambiguous_original_identity",
+        )
+
+    for item in index_records:
+
+        if not isinstance(item, dict):
+            raise HTTPException(
+                status_code=409,
+                detail="invalid_original_index_record",
+            )
+
+        other_name = item.get("stored_name")
+
+        if (
+            item.get("doc_id") != document_id
+            and isinstance(other_name, str)
+            and other_name.casefold() == stored_name.casefold()
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="shared_original_file_reference",
+            )
+
+    workspace_root = Path(
+        _ws_dir(workspace_id)
+    ).absolute()
+
+    candidate = workspace_root / stored_name
+
+    reparse_flag = getattr(
+        stat,
+        "FILE_ATTRIBUTE_REPARSE_POINT",
+        0x400,
+    )
+
+    def inspect_path(item):
+
+        try:
+            metadata = item.lstat()
+
+        except FileNotFoundError:
+            raise HTTPException(
+                status_code=404,
+                detail="stored_file_missing",
+            ) from None
+
+        except OSError:
+            raise HTTPException(
+                status_code=409,
+                detail="original_file_path_unavailable",
+            ) from None
+
+        attributes = getattr(
+            metadata,
+            "st_file_attributes",
+            0,
+        )
+
+        if (
+            stat.S_ISLNK(metadata.st_mode)
+            or bool(attributes & reparse_flag)
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="original_file_redirection_prohibited",
+            )
+
+        return metadata
+
+    if ".." in workspace_root.parts:
+        raise HTTPException(
+            status_code=403,
+            detail="invalid_original_workspace_path",
+        )
+
+    for directory in (
+        *reversed(workspace_root.parents),
+        workspace_root,
+    ):
+        metadata = inspect_path(directory)
+
+        if not stat.S_ISDIR(metadata.st_mode):
+            raise HTTPException(
+                status_code=409,
+                detail="invalid_original_workspace_directory",
+            )
+
+    metadata = inspect_path(candidate)
+
+    if not stat.S_ISREG(metadata.st_mode):
+        raise HTTPException(
+            status_code=409,
+            detail="original_reference_not_regular_file",
+        )
+
+    try:
+        resolved_workspace = workspace_root.resolve(strict=True)
+        resolved_candidate = candidate.resolve(strict=True)
+
+    except FileNotFoundError:
+        raise HTTPException(
+            status_code=404,
+            detail="stored_file_missing",
+        ) from None
+
+    except (OSError, RuntimeError):
+        raise HTTPException(
+            status_code=409,
+            detail="original_file_resolution_failed",
+        ) from None
+
+    if resolved_candidate.parent != resolved_workspace:
+        raise HTTPException(
+            status_code=403,
+            detail="original_file_workspace_boundary_violation",
+        )
+
+    return resolved_candidate
 
 
 @router.get("/docx_style_debug")
@@ -1482,10 +2147,12 @@ def docx_style_debug(
     if ext != ".docx":
         raise HTTPException(status_code=400, detail="docx_only")
 
-    stored_name = str(hit.get("stored_name") or "")
-    p = _ws_dir(ws_norm) / stored_name
-    if not p.exists():
-        raise HTTPException(status_code=404, detail="stored_file_missing")
+    p = _resolve_indexed_original_file_v1(
+        workspace_id=ws_norm,
+        document_id=doc_id,
+        record=hit,
+        index_records=items,
+    )
 
     if DocxDocument is None:
         raise HTTPException(status_code=500, detail="python_docx_not_available")
@@ -1571,9 +2238,12 @@ def get_file(workspace_id: str = Query("ws_betterhealthcheck_com"), doc_id: str 
     if not hit:
         raise HTTPException(status_code=404, detail="doc_id not found")
 
-    path = _ws_dir(ws_norm) / (hit.get("stored_name") or "")
-    if not path.exists():
-        raise HTTPException(status_code=404, detail="Stored file missing on disk")
+    path = _resolve_indexed_original_file_v1(
+        workspace_id=ws_norm,
+        document_id=doc_id,
+        record=hit,
+        index_records=items,
+    )
 
     return FileResponse(
         str(path),
@@ -1595,9 +2265,12 @@ def preview_file(workspace_id: str = Query("ws_betterhealthcheck_com"), doc_id: 
     if not hit:
         raise HTTPException(status_code=404, detail="doc_id not found")
 
-    path = _ws_dir(ws_norm) / (hit.get("stored_name") or "")
-    if not path.exists():
-        raise HTTPException(status_code=404, detail="Stored file missing on disk")
+    path = _resolve_indexed_original_file_v1(
+        workspace_id=ws_norm,
+        document_id=doc_id,
+        record=hit,
+        index_records=items,
+    )
 
     raw = path.read_bytes()
     ext = str(hit.get("ext") or _guess_ext(hit.get("filename") or "")).lower()

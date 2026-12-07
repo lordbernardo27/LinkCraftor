@@ -230,8 +230,6 @@ def run_linking_target_pipeline(payload):
         profile["workspace_name"] = profile.get("workspace_name") or workspace_id.replace("ws_", "").replace("_", " ").title()
         profile["workspace_mode"] = profile.get("workspace_mode") or "domain"
         profile["domain"] = domain
-        profile["connection_status"] = "connected"
-        profile["connected_at"] = profile.get("connected_at") or now_profile
         profile["updated_at"] = now_profile
 
         if not profile.get("source_type"):

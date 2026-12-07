@@ -1,0 +1,107 @@
+from __future__ import annotations
+
+from fastapi import Request, HTTPException
+
+from typing import Any, Dict
+
+from fastapi import APIRouter
+from pydantic import BaseModel
+
+from backend.server.pipelines.connect_domain.coordinator import (
+    run_connect_domain,
+)
+
+
+router = APIRouter(
+    prefix="/api/site/workspace",
+    tags=["site-workspace"],
+)
+
+
+class ConnectDomainRequest(BaseModel):
+    workspace_id: str | None = None
+    workspace_name: str | None = None
+    workspace_mode: str = "domain"
+    domain: str | None = None
+    site_url: str | None = None
+    url: str | None = None
+
+
+@router.post("/connect_domain")
+def connect_domain(
+    payload: ConnectDomainRequest,
+    request: Request,
+) -> Dict[str, Any]:
+    """Submit one Connected Domain workflow through the canonical runtime."""
+    # F11: Reject invalid requests before runtime activation.
+    from backend.server.pipelines.connect_domain.coordinator import (
+        ConnectedDomainPipelineCoordinatorError,
+        coordinate_connect_domain_pipeline,
+    )
+
+    if payload.workspace_mode != "domain":
+        raise HTTPException(
+            status_code=400,
+            detail="Connect Domain requires workspace_mode='domain'.",
+        )
+
+    try:
+        coordinate_connect_domain_pipeline(
+            workspace_id=payload.workspace_id,
+            workspace_name=payload.workspace_name,
+            domain=payload.domain,
+            site_url=payload.site_url,
+            url=payload.url,
+        )
+    except ConnectedDomainPipelineCoordinatorError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Invalid Connect Domain request. "
+                "Check the domain, workspace ID, and website URL."
+            ),
+        ) from exc
+
+    runtime_gateway = getattr(
+        request.app.state,
+        "runtime_coordination_gateway",
+        None,
+    )
+    if runtime_gateway is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Runtime Coordination Gateway is unavailable.",
+        )
+    from backend.server.pipelines.connect_domain.activation import (
+        activate_connected_domain_pipeline,
+        ConnectedDomainActivationConflictError,
+    )
+    try:
+        return activate_connected_domain_pipeline(
+            runtime_gateway=runtime_gateway,
+            workspace_id=payload.workspace_id,
+            workspace_name=payload.workspace_name,
+            domain=payload.domain,
+            site_url=payload.site_url,
+            url=payload.url,
+        )
+
+    except ConnectedDomainActivationConflictError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Workspace identity conflict. "
+                "Verify the existing workspace before retrying."
+            ),
+        ) from exc
+    except Exception as exc:
+        # The submission or persistence state may be uncertain.
+        # Never automatically retry or claim no work occurred.
+        raise HTTPException(
+            status_code=500,
+            detail=(
+                "Could not complete or confirm the workspace "
+                "connection. Verify workspace status before retrying."
+            ),
+        ) from exc
+

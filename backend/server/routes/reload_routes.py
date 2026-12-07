@@ -65,9 +65,38 @@ def queue_reload(req: ReloadQueueRequest) -> Dict[str, Any]:
     }
 
 
-@router.post("/process/{workspace_id}")
-def process_reload_events(workspace_id: str, limit: int = 20) -> Dict[str, Any]:
+@router.post('/process/{workspace_id}')
+def process_reload_events(workspace_id: str, limit: int=20) -> Dict[str, Any]:
+    result = process_reload_queue(workspace_id, limit=limit)
+    if not isinstance(result, dict):
+        return {
+            'ok': False,
+            'result': result,
+            'error': 'INVALID_PROCESSOR_RESPONSE'
+        }
+    
+    valid = (
+        result.get('workspace_id') == workspace_id
+        and type(result.get('processed')) is int
+        and result['processed'] >= 0
+        and type(result.get('failed')) is int
+        and result['failed'] >= 0
+        and type(result.get('remaining')) is int
+        and result['remaining'] >= 0
+        and type(result.get('historical_pending', 0)) is int
+        and result.get('historical_pending', 0) >= 0
+    )
+    
+    success = (
+        valid
+        and result.get('ok') is True
+        and result.get('failed') == 0
+        and result.get('historical_pending', 0) == 0
+    )
+    
     return {
-        "ok": True,
-        "result": process_reload_queue(workspace_id, limit=limit),
+        'ok': success,
+        'result': result,
+        'fully_drained': success and result['remaining'] == 0,
+        'response_valid': valid
     }

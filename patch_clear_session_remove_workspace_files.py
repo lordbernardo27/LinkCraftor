@@ -1,4 +1,5 @@
-﻿from pathlib import Path
+﻿raise RuntimeError("RETIRED_COMPONENT: destructive session-clear maintenance utility is prohibited.")
+from pathlib import Path
 
 p = Path("backend/server/routes/files.py")
 s = p.read_text(encoding="utf-8")

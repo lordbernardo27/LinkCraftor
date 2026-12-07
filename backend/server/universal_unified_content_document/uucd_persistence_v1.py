@@ -248,24 +248,12 @@ def _require_sha256(
     return digest
 
 
-def _project_root(
-    project_root: str | Path,
-) -> Path:
-
-    root = Path(
-        project_root
-    ).resolve()
-
+def _project_root(project_root: str | Path) -> Path:
+    root = _require_safe_uucd_persistence_path_v1(Path(project_root), directory=True)
     if not root.exists():
-        raise UUCDPersistencePathError(
-            "project_root does not exist."
-        )
-
+        raise UUCDPersistencePathError('project_root does not exist.')
     if not root.is_dir():
-        raise UUCDPersistencePathError(
-            "project_root must be a directory."
-        )
-
+        raise UUCDPersistencePathError('project_root must be a directory.')
     return root
 
 
@@ -307,94 +295,38 @@ def canonical_uucd_content_ref_v1(
     ).as_posix()
 
 
-def _resolve_canonical_uucd_path(
-    *,
-    project_root: Path,
-    workspace_id: str,
-    document_id: str,
-    supplied_content_ref: Any,
-) -> Path:
-
-    content_ref = _require_non_empty_string(
-        supplied_content_ref,
-        field_name="content_ref",
-    )
-
-    normalized_supplied = (
-        content_ref.replace(
-            "\\",
-            "/",
-        )
-    )
-
-    expected_ref = (
-        canonical_uucd_content_ref_v1(
-            workspace_id=workspace_id,
-            document_id=document_id,
-        )
-    )
-
+def _resolve_canonical_uucd_path(*, project_root: Path, workspace_id: str, document_id: str, supplied_content_ref: Any) -> Path:
+    content_ref = _require_non_empty_string(supplied_content_ref, field_name='content_ref')
+    normalized_supplied = content_ref.replace('\\', '/')
+    expected_ref = canonical_uucd_content_ref_v1(workspace_id=workspace_id, document_id=document_id)
     if normalized_supplied != expected_ref:
-        raise UUCDPersistencePathError(
-            "content_ref does not match the canonical per-document UUCD path."
-        )
-
-    supplied = Path(
-        normalized_supplied
-    )
-
+        raise UUCDPersistencePathError('content_ref does not match the canonical per-document UUCD path.')
+    supplied = Path(normalized_supplied)
     if supplied.is_absolute():
-        raise UUCDPersistencePathError(
-            "content_ref must be project-relative."
-        )
-
-    store_root = (
-        project_root
-        / UUCD_STORE_ROOT_RELATIVE
-    ).resolve()
-
-    workspace_root = (
-        store_root
-        / workspace_id
-        / "documents"
-    ).resolve()
-
-    target_path = (
-        project_root
-        / supplied
-    ).resolve()
-
-    if not _is_inside(
-        workspace_root,
-        store_root,
-    ):
-        raise UUCDPersistencePathError(
-            "Workspace UUCD root escapes the canonical store."
-        )
-
-    if not _is_inside(
-        target_path,
-        workspace_root,
-    ):
-        raise UUCDPersistencePathError(
-            "content_ref escapes the canonical workspace UUCD directory."
-        )
-
+        raise UUCDPersistencePathError('content_ref must be project-relative.')
+    store_root = _require_safe_uucd_persistence_path_v1(
+        project_root / UUCD_STORE_ROOT_RELATIVE,
+        directory=True,
+        allow_missing=True,
+    )
+    workspace_root = _require_safe_uucd_persistence_path_v1(
+        store_root / workspace_id / 'documents',
+        directory=True,
+        allow_missing=True,
+    )
+    target_path = _require_safe_uucd_persistence_path_v1(
+        project_root / supplied, allow_missing=True
+    )
+    if not _is_inside(workspace_root, store_root):
+        raise UUCDPersistencePathError('Workspace UUCD root escapes the canonical store.')
+    if not _is_inside(target_path, workspace_root):
+        raise UUCDPersistencePathError('content_ref escapes the canonical workspace UUCD directory.')
     if target_path.parent != workspace_root:
-        raise UUCDPersistencePathError(
-            "UUCD JSON must be stored directly inside the workspace documents directory."
-        )
-
-    if target_path.suffix.casefold() != ".json":
-        raise UUCDPersistencePathError(
-            "Canonical UUCD files must use .json."
-        )
-
-    if target_path.name != f"{document_id}.json":
-        raise UUCDPersistencePathError(
-            "Canonical UUCD filename must match document_id."
-        )
-
+        raise UUCDPersistencePathError('UUCD JSON must be stored directly inside the workspace documents directory.')
+    if target_path.suffix.casefold() != '.json':
+        raise UUCDPersistencePathError('Canonical UUCD files must use .json.')
+    if target_path.name != f'{document_id}.json':
+        raise UUCDPersistencePathError('Canonical UUCD filename must match document_id.')
     return target_path
 
 
@@ -848,44 +780,20 @@ def _atomic_write(
             temporary_path.unlink()
 
 
-def _load_existing_record(
-    target_path: Path,
-) -> dict[str, Any]:
-
+def _load_existing_record(target_path: Path) -> dict[str, Any]:
+    _require_safe_uucd_persistence_path_v1(target_path)
     if target_path.is_symlink():
-        raise UUCDPersistenceConflictError(
-            "Canonical UUCD target must not be a symbolic link."
-        )
-
+        raise UUCDPersistenceConflictError('Canonical UUCD target must not be a symbolic link.')
     if not target_path.is_file():
-        raise UUCDPersistenceConflictError(
-            "Canonical UUCD target exists but is not a regular file."
-        )
-
+        raise UUCDPersistenceConflictError('Canonical UUCD target exists but is not a regular file.')
     try:
         raw = target_path.read_bytes()
-
-        decoded = raw.decode(
-            "utf-8"
-        )
-
-        loaded = json.loads(
-            decoded
-        )
-
+        decoded = raw.decode('utf-8')
+        loaded = _strict_persistence_json_v1(decoded)
     except Exception as exc:
-        raise UUCDPersistenceVerificationError(
-            "Existing canonical UUCD JSON cannot be read safely."
-        ) from exc
-
-    if not isinstance(
-        loaded,
-        dict,
-    ):
-        raise UUCDPersistenceVerificationError(
-            "Existing canonical UUCD JSON must contain an object."
-        )
-
+        raise UUCDPersistenceVerificationError('Existing canonical UUCD JSON cannot be read safely.') from exc
+    if not isinstance(loaded, dict):
+        raise UUCDPersistenceVerificationError('Existing canonical UUCD JSON must contain an object.')
     return loaded
 
 
@@ -937,342 +845,79 @@ def _verify_persisted_record(
 
 
 
-def _timestamp_only_retry_matches(
-    existing: Mapping[str, Any],
-    incoming: Mapping[str, Any],
-) -> bool:
+def _timestamp_only_retry_matches(existing: Mapping[str, Any], incoming: Mapping[str, Any]) -> bool:
     """Recognize verified retries differing only by body-write time."""
-
-    existing_metadata = existing.get("metadata")
-    incoming_metadata = incoming.get("metadata")
-    persistence = existing.get("persistence")
-
-    if not all(
-        isinstance(value, Mapping)
-        for value in (
-            existing_metadata,
-            incoming_metadata,
-            persistence,
-        )
-    ):
+    existing_metadata = existing.get('metadata')
+    incoming_metadata = incoming.get('metadata')
+    persistence = existing.get('persistence')
+    if not all((isinstance(value, Mapping) for value in (existing_metadata, incoming_metadata, persistence))):
         return False
-
-    old_timestamp = existing_metadata.get(
-        "body_store_write_timestamp"
-    )
-    new_timestamp = incoming_metadata.get(
-        "body_store_write_timestamp"
-    )
-    old_fingerprint = persistence.get(
-        "input_record_sha256"
-    )
-    persisted_at = persistence.get("persisted_at")
-
-    if not all(
-        isinstance(value, str) and value.strip()
-        for value in (
-            old_timestamp,
-            new_timestamp,
-            old_fingerprint,
-            persisted_at,
-        )
-    ):
+    old_timestamp = existing_metadata.get('body_store_write_timestamp')
+    new_timestamp = incoming_metadata.get('body_store_write_timestamp')
+    old_fingerprint = persistence.get('input_record_sha256')
+    persisted_at = persistence.get('persisted_at')
+    if not all((isinstance(value, str) and value.strip() for value in (old_timestamp, new_timestamp, old_fingerprint, persisted_at))):
         return False
-
     if old_timestamp == new_timestamp:
         return False
-
-    if persistence.get(
-        "persistence_status"
-    ) != "PERSISTED_AND_VERIFIED":
+    if persistence.get('persistence_status') != 'PERSISTED_AND_VERIFIED':
         return False
-
     candidate = deepcopy(dict(incoming))
-    candidate["metadata"] = deepcopy(
-        dict(incoming_metadata)
-    )
-    candidate["metadata"][
-        "body_store_write_timestamp"
-    ] = old_timestamp
-
-    candidate_fingerprint = _canonical_fingerprint(
-        candidate
-    )
-
+    candidate['metadata'] = deepcopy(dict(incoming_metadata))
+    candidate['metadata']['body_store_write_timestamp'] = old_timestamp
+    candidate_fingerprint = _canonical_fingerprint(candidate)
     if candidate_fingerprint != old_fingerprint:
         return False
-
-    reconstructed = _build_persisted_record(
-        validated={
-            "record": candidate,
-            "input_record_sha256":
-                candidate_fingerprint,
-        },
-        persisted_at=persisted_at,
-    )
-
-    return reconstructed == dict(existing)
+    reconstructed = _build_persisted_record(validated={'record': candidate, 'input_record_sha256': candidate_fingerprint}, persisted_at=persisted_at)
+    return _canonical_json_bytes(reconstructed) == _canonical_json_bytes(dict(existing))
 
 
-def persist_finalized_uucd_v1(
-    finalized_uucd_record: Mapping[str, Any],
-    *,
-    project_root: str | Path,
-    overwrite: bool = False,
-) -> dict[str, Any]:
+def persist_finalized_uucd_v1(finalized_uucd_record: Mapping[str, Any], *, project_root: str | Path, overwrite: bool=False) -> dict[str, Any]:
     """Persist one finalized UUCD Record to its canonical per-document JSON."""
-
-    if not isinstance(
-        finalized_uucd_record,
-        Mapping,
-    ):
-        raise UUCDPersistenceContractError(
-            "finalized_uucd_record must be a mapping."
-        )
-
-    if not isinstance(
-        overwrite,
-        bool,
-    ):
-        raise UUCDPersistenceContractError(
-            "overwrite must be boolean."
-        )
-
-    root = _project_root(
-        project_root
-    )
-
-    validated = _validate_finalized_record(
-        finalized_uucd_record
-    )
-
-    target_path = _resolve_canonical_uucd_path(
-        project_root=root,
-        workspace_id=validated[
-            "workspace_id"
-        ],
-        document_id=validated[
-            "document_id"
-        ],
-        supplied_content_ref=validated[
-            "content_ref"
-        ],
-    )
-
-    body_verification = (
-        _verify_body_prerequisite(
-            project_root=root,
-            validated=validated,
-        )
-    )
-
-    action = "CREATED"
+    if not isinstance(finalized_uucd_record, Mapping):
+        raise UUCDPersistenceContractError('finalized_uucd_record must be a mapping.')
+    if not isinstance(overwrite, bool):
+        raise UUCDPersistenceContractError('overwrite must be boolean.')
+    root = _project_root(project_root)
+    validated = _validate_finalized_record(finalized_uucd_record)
+    target_path = _resolve_canonical_uucd_path(project_root=root, workspace_id=validated['workspace_id'], document_id=validated['document_id'], supplied_content_ref=validated['content_ref'])
+    body_verification = _verify_body_prerequisite(project_root=root, validated=validated)
+    action = 'CREATED'
     persisted_record: dict[str, Any]
-
     previous_bytes: bytes | None = None
-
     if target_path.exists():
-
-        existing = _load_existing_record(
-            target_path
-        )
-
-        existing_persistence = (
-            existing.get(
-                "persistence"
-            )
-        )
-
-        if isinstance(
-            existing_persistence,
-            Mapping,
-        ) and (
-            (
-                existing_persistence.get(
-                    "input_record_sha256"
-                )
-                == validated["input_record_sha256"]
-                or _timestamp_only_retry_matches(
-                    existing,
-                    validated["record"],
-                )
-            )
-        ):
+        existing = _load_existing_record(target_path)
+        existing_persistence = existing.get('persistence')
+        if isinstance(existing_persistence, Mapping) and (_exact_persisted_retry_matches_v1(existing, validated) or _timestamp_only_retry_matches(existing, validated['record'])):
             persisted_record = existing
-            action = "EXISTING_IDENTICAL_REUSED"
-
+            action = 'EXISTING_IDENTICAL_REUSED'
         elif not overwrite:
-            raise UUCDPersistenceConflictError(
-                "A different canonical UUCD Record already exists for this document_id."
-            )
-
+            raise UUCDPersistenceConflictError('A different canonical UUCD Record already exists for this document_id.')
         else:
-            previous_bytes = (
-                target_path.read_bytes()
-            )
-
-            persisted_record = (
-                _build_persisted_record(
-                    validated=validated,
-                    persisted_at=_utc_now_iso(),
-                )
-            )
-
-            action = "OVERWRITTEN"
-
+            previous_bytes = target_path.read_bytes()
+            persisted_record = _build_persisted_record(validated=validated, persisted_at=_utc_now_iso())
+            action = 'OVERWRITTEN'
     else:
-        persisted_record = (
-            _build_persisted_record(
-                validated=validated,
-                persisted_at=_utc_now_iso(),
-            )
-        )
-
-    if action != "EXISTING_IDENTICAL_REUSED":
-
-        serialized = _canonical_json_bytes(
-            persisted_record
-        )
-
+        persisted_record = _build_persisted_record(validated=validated, persisted_at=_utc_now_iso())
+    if action != 'EXISTING_IDENTICAL_REUSED':
+        serialized = _canonical_json_bytes(persisted_record)
         try:
-            _atomic_write(
-                target_path=target_path,
-                payload=serialized,
-            )
-
-            persistence_verification = (
-                _verify_persisted_record(
-                    target_path=target_path,
-                    expected_record=persisted_record,
-                )
-            )
-
+            _atomic_write(target_path=target_path, payload=serialized)
+            persistence_verification = _verify_persisted_record(target_path=target_path, expected_record=persisted_record)
         except Exception:
-
-            if action == "OVERWRITTEN":
-
+            if action == 'OVERWRITTEN':
                 if previous_bytes is not None:
-                    _atomic_write(
-                        target_path=target_path,
-                        payload=previous_bytes,
-                    )
-
-            elif action == "CREATED":
-
+                    _atomic_write(target_path=target_path, payload=previous_bytes)
+            elif action == 'CREATED':
                 if target_path.exists():
                     target_path.unlink()
-
             raise
-
     else:
-        persistence_verification = (
-            _verify_persisted_record(
-                target_path=target_path,
-                expected_record=persisted_record,
-            )
-        )
-
-    if persistence_verification.get(
-        "content_body_present"
-    ):
-        raise UUCDPersistenceVerificationError(
-            "Persisted UUCD unexpectedly contains content_body."
-        )
-
-    certificate = {
-        "certificate_schema_version":
-            UUCD_PERSISTENCE_CERTIFICATE_SCHEMA_VERSION,
-
-        "persistence_version":
-            UUCD_PERSISTENCE_VERSION,
-
-        "certificate_status":
-            "CERTIFIED",
-
-        "workspace_id":
-            validated[
-                "workspace_id"
-            ],
-
-        "document_id":
-            validated[
-                "document_id"
-            ],
-
-        "content_ref":
-            validated[
-                "content_ref"
-            ],
-
-        "body_ref":
-            validated[
-                "body_ref"
-            ],
-
-        "content_hash":
-            validated[
-                "content_hash"
-            ],
-
-        "body_length":
-            validated[
-                "body_length"
-            ],
-
-        "body_word_count":
-            validated[
-                "body_word_count"
-            ],
-
-        "body_verification":
-            body_verification,
-
-        "persistence_verification":
-            persistence_verification,
-
-        "persistence_action":
-            action,
-
-        "uucd_record_persisted":
-            True,
-
-        "content_body_persisted_in_uucd":
-            False,
-
-        "runtime_executed":
-            False,
-
-        "queue_job_created":
-            False,
-
-        "semantic_processing_performed":
-            False,
-
-        "certified_at":
-            _utc_now_iso(),
-    }
-
-    return {
-        "persistence_status":
-            "PERSISTED_AND_VERIFIED",
-
-        "persistence_action":
-            action,
-
-        "uucd_path":
-            str(
-                target_path
-            ),
-
-        "persisted_uucd_record":
-            persisted_record,
-
-        "persistence_certificate":
-            certificate,
-
-        "next_stage":
-            "runtime_queue_handoff",
-    }
+        persistence_verification = _verify_persisted_record(target_path=target_path, expected_record=persisted_record)
+    if persistence_verification.get('content_body_present'):
+        raise UUCDPersistenceVerificationError('Persisted UUCD unexpectedly contains content_body.')
+    certificate = {'certificate_schema_version': UUCD_PERSISTENCE_CERTIFICATE_SCHEMA_VERSION, 'persistence_version': UUCD_PERSISTENCE_VERSION, 'certificate_status': 'CERTIFIED', 'workspace_id': validated['workspace_id'], 'document_id': validated['document_id'], 'content_ref': validated['content_ref'], 'body_ref': validated['body_ref'], 'content_hash': validated['content_hash'], 'body_length': validated['body_length'], 'body_word_count': validated['body_word_count'], 'body_verification': body_verification, 'persistence_verification': persistence_verification, 'persistence_action': action, 'uucd_record_persisted': True, 'content_body_persisted_in_uucd': False, 'runtime_executed': False, 'queue_job_created': False, 'semantic_processing_performed': False, 'certified_at': _utc_now_iso()}
+    return {'persistence_status': 'PERSISTED_AND_VERIFIED', 'persistence_action': action, 'uucd_path': str(target_path), 'persisted_uucd_record': persisted_record, 'persistence_certificate': certificate, 'next_stage': 'runtime_queue_handoff'}
 
 
 def explain_uucd_persistence_v1() -> dict[str, Any]:
@@ -1442,3 +1087,71 @@ def load_persisted_uucd_for_runtime_v1(
         )
 
     return record
+
+
+
+def _exact_persisted_retry_matches_v1(existing, validated):
+
+    information = existing.get("persistence")
+
+    if not isinstance(information, Mapping):
+        return False
+
+    if (
+        information.get("input_record_sha256")
+        != validated["input_record_sha256"]
+    ):
+        return False
+
+    persisted_at = information.get("persisted_at")
+
+    if not isinstance(persisted_at, str) or not persisted_at.strip():
+        return False
+
+    reconstructed = _build_persisted_record(
+        validated=validated,
+        persisted_at=persisted_at,
+    )
+
+    return (
+        _canonical_json_bytes(reconstructed)
+        == _canonical_json_bytes(dict(existing))
+    )
+
+
+def _strict_persistence_json_v1(decoded):
+
+    from backend.server.pipelines.upload_document.upload_recovery_journal_store import (
+        _strict_recovery_journal_pairs_v1,
+        _reject_recovery_journal_constant_v1,
+        _strict_recovery_journal_float_v1,
+    )
+
+    return json.loads(
+        decoded,
+        object_pairs_hook=_strict_recovery_journal_pairs_v1,
+        parse_constant=_reject_recovery_journal_constant_v1,
+        parse_float=_strict_recovery_journal_float_v1,
+    )
+
+
+def _require_safe_uucd_persistence_path_v1(
+    path, *, directory=False, allow_missing=False
+):
+
+    from backend.server.pipelines.upload_document.upload_recovery_journal_store import (
+        _require_safe_recovery_journal_path_v1,
+        UploadRecoveryStoreError,
+    )
+
+    try:
+        return _require_safe_recovery_journal_path_v1(
+            path,
+            directory=directory,
+            allow_missing=allow_missing,
+        )
+
+    except UploadRecoveryStoreError as exc:
+        raise UUCDPersistencePathError(
+            "Unsafe canonical UUCD persistence storage."
+        ) from exc

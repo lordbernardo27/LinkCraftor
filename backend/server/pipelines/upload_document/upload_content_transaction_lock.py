@@ -41,7 +41,10 @@ def _lock_path(
             "Invalid canonical workspace identity."
         ) from exc
 
-    root = Path(project_root).resolve()
+    root = _require_safe_content_lock_path_v1(
+        Path(project_root),
+        directory=True,
+    )
 
     if not (root / "backend/server/main.py").is_file():
         raise UploadContentLockError(
@@ -80,7 +83,10 @@ def upload_content_transaction_lock(
             "Lock timeout must be between 0 and 300 seconds."
         )
 
-    path = _lock_path(project_root, workspace_id)
+    path = _require_safe_content_lock_path_v1(
+        _lock_path(project_root, workspace_id),
+        allow_missing=True,
+    )
     key = str(path.resolve())
     deadline = time.monotonic() + timeout_seconds
 
@@ -98,6 +104,10 @@ def upload_content_transaction_lock(
         )
 
     try:
+        _require_safe_content_lock_path_v1(
+            path,
+            allow_missing=True,
+        )
         active = getattr(_THREAD_STATE, "active", None)
 
         if active is None:
@@ -110,12 +120,23 @@ def upload_content_transaction_lock(
 
         path.parent.mkdir(parents=True, exist_ok=True)
 
+        _require_safe_content_lock_path_v1(
+            path.parent,
+            directory=True,
+        )
+
+        _require_safe_content_lock_path_v1(
+            path,
+            allow_missing=True,
+        )
+
         if path.is_symlink():
             raise UploadContentLockError(
                 "Content identity lock path is a symbolic link."
             )
 
         with path.open("a+b") as handle:
+            _require_safe_content_lock_path_v1(path)
             # Windows byte-range locking needs one actual byte.
             handle.seek(0, 2)
 
@@ -184,3 +205,24 @@ def upload_content_transaction_lock(
 
     finally:
         thread_lock.release()
+
+
+
+def _require_safe_content_lock_path_v1(
+    path, *, directory=False, allow_missing=False
+):
+    from backend.server.pipelines.upload_document.upload_recovery_journal_store import (
+        _require_safe_recovery_journal_path_v1,
+        UploadRecoveryStoreError,
+    )
+
+    try:
+        return _require_safe_recovery_journal_path_v1(
+            path,
+            directory=directory,
+            allow_missing=allow_missing,
+        )
+    except UploadRecoveryStoreError as exc:
+        raise UploadContentLockError(
+            "Unsafe upload content transaction lock storage."
+        ) from exc

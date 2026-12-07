@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from backend.server.pipelines.connect_domain.website_knowledge_pipeline.raw_html_eligibility import (
+    require_knowledge_raw_html_eligible,
+)
+
 import os
 
 import inspect
@@ -945,6 +949,45 @@ def run_udare_reconstruction_job_v1(
 
         raw_record = _normalize_raw_record_v1(
             raw_result
+        )
+
+        # Website Knowledge eligibility before reconstruction.
+        knowledge_metadata = raw_record.get("metadata")
+
+        if (
+            isinstance(knowledge_metadata, Mapping)
+            and (
+                knowledge_metadata.get("input_source")
+                == "website_knowledge_url_inventory_v2"
+                or "review_pending" in knowledge_metadata
+                or (
+                    isinstance(
+                        knowledge_metadata.get("site_pages_record"),
+                        Mapping,
+                    )
+                    and knowledge_metadata[
+                        "site_pages_record"
+                    ].get("source")
+                    == "website_knowledge_url_inventory_v2"
+                )
+            )
+        ):
+            if (
+                knowledge_metadata.get("input_source")
+                != "website_knowledge_url_inventory_v2"
+                or knowledge_metadata.get("decision") != "ACCEPT"
+                or knowledge_metadata.get("review_pending") is not False
+            ):
+                raise UdareWorkerError(
+                    "Website Knowledge Raw HTML is not approved "
+                    "for reconstruction."
+                )
+
+        # Authoritative Website Knowledge URL reconciliation.
+        # Exceptions follow UDARE's existing job-failure handler.
+        require_knowledge_raw_html_eligible(
+            workspace_id,
+            raw_record,
         )
 
         raw_html = _first_non_empty_v1(
