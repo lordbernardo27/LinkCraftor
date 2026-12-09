@@ -387,6 +387,17 @@ def persist_website_knowledge_inventory_from_site_sources(
                 )
 
             return {
+                "inventory_fingerprint": (
+                    __import__("hashlib").sha256(
+                        __import__("json").dumps(
+                            persisted,
+                            sort_keys=True,
+                            separators=(",", ":"),
+                            ensure_ascii=False,
+                            allow_nan=False,
+                        ).encode("utf-8")
+                    ).hexdigest()
+                ),
                 "ok": True,
                 "workspace_id": workspace_id,
                 "domain": domain,

@@ -1874,3 +1874,572 @@ def validate_universal_handoff_envelope_v1(
         )
 
     return True
+
+
+def _stable_version_document_id_v1(
+    *,
+    workspace_id,
+    source_type,
+    source_record_id,
+    content_hash,
+):
+    """Generate a deterministic identity for a new content version."""
+    import re
+
+    values = (
+        workspace_id,
+        source_type,
+        source_record_id,
+    )
+
+    if any(
+        not isinstance(value, str)
+        or not value.strip()
+        or value != value.strip()
+        or "\x00" in value
+        for value in values
+    ):
+        raise ValueError("INVALID_CANONICAL_SOURCE_IDENTITY")
+
+    if source_type not in ("website", "uploaded_document"):
+        raise ValueError("INVALID_CANONICAL_SOURCE_TYPE")
+
+    if (
+        not isinstance(content_hash, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", content_hash)
+    ):
+        raise ValueError("INVALID_CANONICAL_CONTENT_HASH")
+
+    identity = "\x00".join(
+        (
+            "uucd_content_version_v1",
+            workspace_id,
+            source_type,
+            source_record_id,
+            content_hash,
+        )
+    )
+
+    return "uucd_" + hashlib.sha256(
+        identity.encode("utf-8")
+    ).hexdigest()[:32]
+
+
+def resolve_canonical_version_identity_v1(
+    *,
+    workspace_id,
+    source_type,
+    source_record_id,
+    content_hash,
+    registered_source,
+):
+    """Resolve registered identity or propose a new version identity.
+
+    The caller must supply authoritative workspace-scoped registry
+    evidence. This function does not verify physical artifacts,
+    reserve identities, authorize processing, or write storage.
+    """
+    import re
+
+    from backend.server.stores.source_lifecycle_control import (
+        _inspect_source_version_registry_v1,
+    )
+
+    proposed_id = _stable_version_document_id_v1(
+        workspace_id=workspace_id,
+        source_type=source_type,
+        source_record_id=source_record_id,
+        content_hash=content_hash,
+    )
+
+    if registered_source is None:
+        return {
+            "document_id": proposed_id,
+            "disposition": "NEW_VERSION_CANDIDATE",
+            "content_hash": content_hash,
+        }
+
+    if not isinstance(registered_source, dict):
+        raise ValueError("INVALID_REGISTERED_SOURCE")
+
+    if (
+        registered_source.get("source_type") != source_type
+        or registered_source.get("source_id") != source_record_id
+        or registered_source.get(
+            "workspace_id", workspace_id
+        ) != workspace_id
+    ):
+        raise ValueError("CANONICAL_SOURCE_IDENTITY_CONFLICT")
+
+    inspected = _inspect_source_version_registry_v1(
+        registered_source
+    )
+
+    matches = [
+        version
+        for version in inspected["versions"]
+        if version["content_hash"] == content_hash
+    ]
+
+    if len(matches) > 1:
+        raise ValueError("AMBIGUOUS_CANONICAL_VERSION")
+
+    if matches:
+        version = matches[0]
+        document_ids = version["document_ids"]
+
+        if len(document_ids) != 1:
+            raise ValueError("AMBIGUOUS_CANONICAL_DOCUMENT_ID")
+
+        document_id = document_ids[0]
+
+        if not re.fullmatch(
+            r"uucd_[0-9a-f]{32}", document_id
+        ):
+            raise ValueError("INVALID_REGISTERED_CANONICAL_ID")
+
+        return {
+            "document_id": document_id,
+            "disposition": "REGISTERED_VERSION_REUSED",
+            "content_hash": content_hash,
+            "version_role": (
+                "CURRENT"
+                if version is inspected["latest"]
+                else "HISTORICAL"
+            ),
+        }
+
+    if proposed_id in registered_source.get(
+        "document_ids", []
+    ):
+        raise ValueError("CANONICAL_DOCUMENT_ID_CONFLICT")
+
+    return {
+        "document_id": proposed_id,
+        "disposition": "NEW_VERSION_CANDIDATE",
+        "content_hash": content_hash,
+    }
+
+
+def resolve_physical_canonical_identity_v1(
+    *,
+    project_root,
+    workspace_id,
+    source_type,
+    source_record_id,
+    content_hash,
+):
+    """Resolve canonical identity using registry and physical evidence.
+
+    Read-only authority. The operational caller must hold the
+    applicable transaction lock through resolution and convergence.
+    This function does not grant authorization or commit versions.
+    """
+    from pathlib import Path
+
+    from backend.server.stores import (
+        source_lifecycle_control as lifecycle,
+    )
+
+    from backend.server.universal_unified_content_document import (
+        uucd_persistence_v1 as persistence,
+    )
+
+    from backend.server.pipelines.upload_document.upload_recovery_journal_store import (
+        _require_safe_recovery_journal_path_v1,
+    )
+
+    root = _require_safe_recovery_journal_path_v1(
+        Path(project_root),
+        directory=True,
+    )
+
+    if not (root / "backend/server/main.py").is_file():
+        raise ValueError("INVALID_CANONICAL_PROJECT_ROOT")
+
+    workspace_id = persistence._require_workspace_id(
+        workspace_id
+    )
+
+    expected_registry_path = (
+        root
+        / "backend/server/data/source_lifecycle_controls"
+        / workspace_id
+        / ("source_lifecycle_control_" + workspace_id + ".json")
+    )
+
+    registry_path = lifecycle.lifecycle_control_path(
+        workspace_id
+    ).absolute()
+
+    if registry_path != expected_registry_path:
+        raise ValueError("CANONICAL_REGISTRY_ROOT_CONFLICT")
+
+    _require_safe_recovery_journal_path_v1(
+        registry_path,
+        allow_missing=True,
+    )
+
+    registry = lifecycle.load_lifecycle_control(
+        workspace_id
+    )
+
+    if registry.get("workspace_id") != workspace_id:
+        raise ValueError("CANONICAL_REGISTRY_WORKSPACE_CONFLICT")
+
+    sources = registry.get("sources")
+
+    if not isinstance(sources, dict):
+        raise ValueError("INVALID_CANONICAL_SOURCE_REGISTRY")
+
+    key = lifecycle._source_key(
+        source_type,
+        source_record_id,
+    )
+
+    source = sources.get(key)
+
+    if key in sources and not isinstance(source, dict):
+        raise ValueError("INVALID_REGISTERED_SOURCE")
+
+    if source is not None:
+        if source.get("source_key") != key:
+            raise ValueError("CANONICAL_SOURCE_KEY_CONFLICT")
+
+    identity = {
+        "workspace_id": workspace_id,
+        "source_type": source_type,
+        "source_record_id": source_record_id,
+    }
+
+    resolved = resolve_canonical_version_identity_v1(
+        **identity,
+        content_hash=content_hash,
+        registered_source=source,
+    )
+
+    proposed_id = resolved["document_id"]
+    legacy_id = _stable_document_id(**identity)
+
+    def inspect_physical(document_id):
+
+        ref = _stable_content_ref(
+            workspace_id=workspace_id,
+            document_id=document_id,
+        )
+
+        target = persistence._resolve_canonical_uucd_path(
+            project_root=root,
+            workspace_id=workspace_id,
+            document_id=document_id,
+            supplied_content_ref=ref,
+        )
+
+        if not target.exists():
+            return None
+
+        record = persistence._load_existing_record(target)
+
+        if not isinstance(record, dict):
+            raise ValueError("INVALID_PHYSICAL_CANONICAL_RECORD")
+
+        expected = {
+            "workspace_id": workspace_id,
+            "source_type": source_type,
+            "source_id": source_record_id,
+            "document_id": document_id,
+            "content_ref": ref,
+        }
+
+        if any(
+            record.get(field) != value
+            for field, value in expected.items()
+        ):
+            raise ValueError("PHYSICAL_CANONICAL_IDENTITY_CONFLICT")
+
+        stored_hash = lifecycle._validate_version_content_hash_v1(
+            record.get("content_hash")
+        )
+
+        if record.get("schema_version") != "universal_unified_content_document_v2":
+            raise ValueError("INVALID_PHYSICAL_CANONICAL_SCHEMA")
+
+        if record.get("body_status") != "STORED_AND_VERIFIED":
+            raise ValueError("PHYSICAL_CANONICAL_BODY_UNVERIFIED")
+
+        information = record.get("persistence")
+
+        if (
+            not isinstance(information, dict)
+            or information.get("persistence_status")
+            != "PERSISTED_AND_VERIFIED"
+            or information.get("content_body_stored_here")
+            is not False
+            or "content_body" in record
+        ):
+            raise ValueError("PHYSICAL_CANONICAL_PERSISTENCE_UNVERIFIED")
+
+        handoff = record.get("handoff")
+
+        if (
+            not isinstance(handoff, dict)
+            or handoff.get("uucd_persisted") is not True
+            or handoff.get("body_store_verified") is not True
+        ):
+            raise ValueError("PHYSICAL_CANONICAL_HANDOFF_UNVERIFIED")
+
+        body_ref = record.get("body_ref")
+
+        if not isinstance(body_ref, str) or not body_ref.strip():
+            raise ValueError("PHYSICAL_CANONICAL_BODY_REFERENCE_MISSING")
+
+        relative = Path(body_ref)
+
+        if (
+            relative.is_absolute()
+            or ".." in relative.parts
+            or ":" in body_ref
+            or "\\" in body_ref
+        ):
+            raise ValueError("UNSAFE_PHYSICAL_CANONICAL_BODY_REFERENCE")
+
+        expected_parent = (
+            root
+            / "backend/server/data/universal_article_body_store"
+            / workspace_id
+            / "bodies"
+        )
+
+        body_path = root / relative
+
+        if (
+            body_path.parent != expected_parent
+            or not body_path.name.endswith(
+                "_" + document_id[-12:] + ".txt"
+            )
+        ):
+            raise ValueError("PHYSICAL_CANONICAL_BODY_IDENTITY_CONFLICT")
+
+        body_path = _require_safe_recovery_journal_path_v1(
+            body_path
+        )
+
+        body_bytes = body_path.read_bytes()
+        body = body_bytes.decode("utf-8")
+
+        if compute_canonical_content_hash_v1(body) != stored_hash:
+            raise ValueError("PHYSICAL_CANONICAL_BODY_HASH_CONFLICT")
+
+        if (
+            len(body) != record.get("body_length")
+            or len(body.split()) != record.get("body_word_count")
+        ):
+            raise ValueError("PHYSICAL_CANONICAL_BODY_LENGTH_CONFLICT")
+
+        return record
+
+    def verify_candidate_ownership(document_id):
+
+        for owner_key, owner in sources.items():
+
+            if not isinstance(owner, dict):
+                raise ValueError("INVALID_CANONICAL_SOURCE_OWNER")
+
+            if owner_key == key:
+                continue
+
+            if document_id in owner.get("document_ids", []):
+                raise ValueError("CANONICAL_DOCUMENT_ALREADY_OWNED")
+
+            for version in owner.get("versions", []):
+
+                if document_id in version.get("document_ids", []):
+                    raise ValueError("CANONICAL_DOCUMENT_ALREADY_OWNED")
+
+    if resolved["disposition"] == "REGISTERED_VERSION_REUSED":
+
+        verify_candidate_ownership(proposed_id)
+
+        record = inspect_physical(proposed_id)
+
+        if record is None:
+            raise ValueError("REGISTERED_CANONICAL_RECORD_MISSING")
+
+        if record["content_hash"] != content_hash:
+            raise ValueError("REGISTERED_CANONICAL_HASH_CONFLICT")
+
+        alternate_id = _stable_version_document_id_v1(
+            **identity,
+            content_hash=content_hash,
+        )
+
+        for candidate_id in {legacy_id, alternate_id} - {proposed_id}:
+
+            alternate = inspect_physical(candidate_id)
+
+            if (
+                alternate is not None
+                and alternate["content_hash"] == content_hash
+            ):
+                raise ValueError("AMBIGUOUS_PHYSICAL_CANONICAL_VERSION")
+
+        return {
+            **resolved,
+            "content_ref": record["content_ref"],
+            "body_ref": record["body_ref"],
+            "physical_record": record,
+            "physical_verified": True,
+        }
+
+    matches = []
+
+    for document_id in dict.fromkeys(
+        (legacy_id, proposed_id)
+    ):
+
+        record = inspect_physical(document_id)
+
+        if record is None:
+            continue
+
+        if record["content_hash"] == content_hash:
+
+            verify_candidate_ownership(document_id)
+            matches.append(record)
+
+        elif document_id == proposed_id:
+            raise ValueError("PHYSICAL_VERSION_IDENTITY_CONFLICT")
+
+    if len(matches) > 1:
+        raise ValueError("AMBIGUOUS_PHYSICAL_CANONICAL_VERSION")
+
+    if matches:
+
+        record = matches[0]
+
+        lifecycle._plan_source_version_registration_v1(
+            registry=registry,
+            source_type=source_type,
+            source_id=source_record_id,
+            document_ids=[record["document_id"]],
+            content_hash=content_hash,
+        )
+
+        return {
+            "document_id": record["document_id"],
+            "content_hash": content_hash,
+            "disposition": "PHYSICAL_VERSION_RECONCILIATION_REQUIRED",
+            "content_ref": record["content_ref"],
+            "body_ref": record["body_ref"],
+            "physical_record": record,
+            "physical_verified": True,
+        }
+
+    verify_candidate_ownership(proposed_id)
+
+    lifecycle._plan_source_version_registration_v1(
+        registry=registry,
+        source_type=source_type,
+        source_id=source_record_id,
+        document_ids=[proposed_id],
+        content_hash=content_hash,
+    )
+
+    return {
+        **resolved,
+        "content_ref": _stable_content_ref(
+            workspace_id=workspace_id,
+            document_id=proposed_id,
+        ),
+        "body_ref": None,
+        "physical_record": None,
+        "physical_verified": False,
+    }
+
+
+def prepare_version_aware_uucd_envelope_v1(
+    envelope,
+    *,
+    project_root,
+):
+    """Prepare a version-aware envelope without writing storage.
+
+    Caller must hold the applicable transaction lock through
+    identity resolution, persistence and governance.
+
+    Existing verified permanent records are returned separately
+    for authorized reuse or reconciliation.
+    """
+    from copy import deepcopy
+
+    validate_universal_handoff_envelope_v1(envelope)
+
+    prepared = deepcopy(dict(envelope))
+    record = prepared["uucd_record"]
+    payload = prepared["body_payload"]
+
+    workspace_id = record["workspace_id"]
+    content_hash = record["content_hash"]
+
+    resolved = resolve_physical_canonical_identity_v1(
+        project_root=project_root,
+        workspace_id=workspace_id,
+        source_type=record["source_type"],
+        source_record_id=record["source_id"],
+        content_hash=content_hash,
+    )
+
+    document_id = resolved["document_id"]
+    content_ref = resolved["content_ref"]
+    body_ref = resolved["body_ref"]
+
+    if body_ref is None:
+        body_ref = _stable_body_ref(
+            workspace_id=workspace_id,
+            document_id=document_id,
+            title=document_id,
+        )
+
+    record.update({
+        "document_id": document_id,
+        "content_ref": content_ref,
+        "body_ref": body_ref,
+    })
+
+    payload.update({
+        "document_id": document_id,
+        "body_ref": body_ref,
+    })
+
+    record["handoff"].update({
+        "content_ref": content_ref,
+        "body_ref": body_ref,
+    })
+
+    binding_values = {
+        field: record[field]
+        for field in BINDING_FIELD_NAMES
+    }
+
+    prepared["binding"] = {
+        **binding_values,
+        "binding_hash": _binding_hash(binding_values),
+        "binding_status": "BOUND_AND_VERIFIED",
+    }
+
+    validate_universal_handoff_envelope_v1(prepared)
+
+    if compute_canonical_content_hash_v1(
+        payload["content_body"]
+    ) != content_hash:
+        raise ValueError("VERSION_ENVELOPE_CONTENT_HASH_CONFLICT")
+
+    return {
+        "envelope": prepared,
+        "identity_resolution": resolved,
+        "existing_persisted_record": resolved["physical_record"],
+        "physical_verified": resolved["physical_verified"],
+        "persistence_required": (
+            resolved["physical_record"] is None
+        ),
+    }

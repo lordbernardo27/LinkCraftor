@@ -78,16 +78,102 @@ def begin_registered_job_v1(
     )
 
 
+
 def complete_registered_job_v1(
     job: Mapping[str, Any],
+    *,
+    site_sources_result: Any = None,
 ) -> Any:
+
     job_id = _require_running_job(job)
+
+    metadata = {
+        "runtime_registration_dispatch": "completed",
+    }
+
+    # Only the Site Sources completion path receives
+    # the additional inventory revision evidence.
+    #
+    # Missing or malformed evidence does not establish
+    # Website Knowledge acquisition eligibility.
+
+    if job.get("job_type") == "site_sources_stage":
+
+        receipt = {
+            "evidence_available": False,
+            "inventory_persisted": False,
+            "inventory_fingerprint": None,
+        }
+
+        site_sources_result = (
+            _normalize_site_sources_completion_result_v1(
+                site_sources_result
+            )
+        )
+
+        if isinstance(site_sources_result, Mapping):
+
+            fingerprint = site_sources_result.get(
+                "knowledge_inventory_fingerprint"
+            )
+
+            valid_fingerprint = (
+                isinstance(fingerprint, str)
+                and len(fingerprint) == 64
+                and all(
+                    char in "0123456789abcdef"
+                    for char in fingerprint
+                )
+            )
+
+            payload = job.get("payload")
+
+            result_identity_valid = (
+                isinstance(payload, Mapping)
+                and isinstance(
+                    job.get("workspace_id"), str
+                )
+                and bool(job.get("workspace_id"))
+                and isinstance(payload.get("domain"), str)
+                and bool(payload.get("domain"))
+                and site_sources_result.get(
+                    "workspace_id"
+                ) == job.get("workspace_id")
+                and site_sources_result.get(
+                    "domain"
+                ) == payload.get("domain")
+            )
+
+            if (
+                result_identity_valid
+                and site_sources_result.get("ok") is not False
+                and site_sources_result.get(
+                    "persisted"
+                ) is True
+                and site_sources_result.get(
+                    "knowledge_inventory_persisted"
+                ) is True
+                and valid_fingerprint
+            ):
+
+                receipt = {
+                    "evidence_available": True,
+                    "workspace_id": site_sources_result[
+                        "workspace_id"
+                    ],
+                    "domain": site_sources_result["domain"],
+                    "site_sources_job_id": job_id,
+                    "inventory_persisted": True,
+                    "inventory_fingerprint": fingerprint,
+                }
+
+        metadata[
+            "website_knowledge_inventory_evidence"
+        ] = receipt
 
     return orchestration.mark_job_completed(
         job_id=job_id,
-        metadata={
-            "runtime_registration_dispatch": "completed",
-        },
+        metadata=metadata,
     )
 
 
@@ -117,3 +203,75 @@ def fail_registered_job_v1(
             "runtime_registration_dispatch": "failed",
         },
     )
+
+
+def _normalize_site_sources_completion_result_v1(result):
+    """Normalize the canonical dispatcher result.
+
+    This is internal result normalization, not execution
+    authorization or authentication of external evidence.
+    """
+
+    from collections.abc import Mapping
+
+    if not isinstance(result, Mapping):
+        return None
+
+    # Preserve the existing direct-result interface.
+    if "handler_result" not in result:
+
+        if any(
+            key in result
+            for key in (
+                "handled",
+                "dispatch_mode",
+                "handler_ref",
+            )
+        ):
+            return None
+
+        return result
+
+    expected_handler = (
+        "backend.server.pipelines.connect_domain."
+        "linking_target_pipeline.site_sources.stage:"
+        "execute_site_sources_stage"
+    )
+
+    if (
+        result.get("handled") is not True
+        or result.get("dispatch_mode")
+            != "universal_runtime_registration"
+        or result.get("job_type")
+            != "site_sources_stage"
+        or result.get("handler_ref")
+            != expected_handler
+    ):
+        return None
+
+    handler_result = result.get("handler_result")
+
+    if not isinstance(handler_result, Mapping):
+        return None
+
+    if "value" not in handler_result:
+        return handler_result
+
+    if set(handler_result) != {"value"}:
+        return None
+
+    from backend.server.pipelines.connect_domain.linking_target_pipeline.site_sources.stage import (
+        SiteSourcesStageResult,
+    )
+
+    value = handler_result["value"]
+
+    if type(value) is not SiteSourcesStageResult:
+        return None
+
+    normalized = value.to_dict()
+
+    if not isinstance(normalized, Mapping):
+        return None
+
+    return normalized

@@ -553,6 +553,18 @@ def evaluate_lifecycle_eligibility_v1(
             "Persistence fingerprint does not match the runtime payload."
         )
 
+    from backend.server.universal_unified_content_document.uucd_persistence_v1 import (
+        verify_persisted_record_integrity_v1,
+        UUCDPersistenceError,
+    )
+
+    try:
+        verify_persisted_record_integrity_v1(persisted_uucd)
+    except UUCDPersistenceError as exc:
+        raise LifecycleEligibilityContractError(
+            "Canonical persistence integrity verification failed: " + str(exc)
+        ) from exc
+
     body_verification = _verify_body_reference(
         body_ref=body_ref,
         expected_content_hash=content_hash,

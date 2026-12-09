@@ -172,6 +172,18 @@ def read_semantic_ready_article_v1(
             + ", ".join(str(reason) for reason in reasons)
         )
 
+    from backend.server.universal_unified_content_document.uucd_persistence_v1 import (
+        verify_persisted_record_integrity_v1,
+        UUCDPersistenceError,
+    )
+
+    try:
+        verify_persisted_record_integrity_v1(persisted_uucd_record)
+    except UUCDPersistenceError as exc:
+        raise SemanticIntelligenceRuntimeReaderError(
+            "Canonical persistence integrity verification failed: " + str(exc)
+        ) from exc
+
     expected_body_length = persisted_uucd_record.get(
         "body_length"
     )

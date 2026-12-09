@@ -152,25 +152,262 @@ import json
 WORKSPACE_GOVERNANCE_DATA_DIR = Path("backend/server/data/workspace_governance")
 
 
+
+import os
+
+
+def _require_governance_workspace_id(workspace_id):
+    from backend.server.runtime.security.semantic_memory_canonical_record_ownership import (
+        validate_workspace_id,
+    )
+
+    return validate_workspace_id(workspace_id)
+
+
+def _require_governance_safe_path(path):
+    path = Path(path)
+
+    lexical = Path(
+        os.path.abspath(str(path))
+    )
+
+    for component in (
+        lexical,
+        *lexical.parents,
+    ):
+
+        if component.is_symlink():
+            raise ValueError(
+                "WORKSPACE_STORAGE_UNSAFE_PATH"
+            )
+
+        is_junction = getattr(
+            component,
+            "is_junction",
+            None,
+        )
+
+        if callable(is_junction) and is_junction():
+            raise ValueError(
+                "WORKSPACE_STORAGE_UNSAFE_PATH"
+            )
+
+    if lexical.resolve() != lexical:
+        raise ValueError(
+            "WORKSPACE_STORAGE_UNSAFE_PATH"
+        )
+
+    # Path equality on Windows is case-insensitive.
+    # Require the actual directory-entry spelling to
+    # match every requested existing path component.
+    #
+    # This protects empty repair queues, which have
+    # no embedded workspace owner to validate.
+
+    for component in reversed(
+        (lexical, *lexical.parents)
+    ):
+
+        if component == component.parent:
+            continue
+
+        try:
+            component_stat = component.stat()
+
+        except FileNotFoundError:
+            continue
+
+        except OSError as exc:
+            raise RuntimeError(
+                "WORKSPACE_STORAGE_PATH_UNAVAILABLE"
+            ) from exc
+
+        # A regular file must not expose shared physical
+        # storage through multiple hard-linked filenames.
+        # Directory link counts have different semantics.
+
+        import stat as _filesystem_stat
+
+        if (
+            _filesystem_stat.S_ISREG(component_stat.st_mode)
+            and component_stat.st_nlink != 1
+        ):
+            raise ValueError(
+                "WORKSPACE_STORAGE_UNSAFE_PATH: "
+                "regular file has unsafe hard-link count"
+            )
+
+        try:
+            exact_name = any(
+                entry.name == component.name
+                for entry in component.parent.iterdir()
+            )
+
+        except OSError as exc:
+            raise RuntimeError(
+                "WORKSPACE_STORAGE_PATH_UNAVAILABLE"
+            ) from exc
+
+        if not exact_name:
+            raise ValueError(
+                "WORKSPACE_STORAGE_UNSAFE_PATH: "
+                "physical filename spelling mismatch"
+            )
+
+    return path
+
+
+def _require_governance_record_owner(workspace_id, record):
+    workspace_id = _require_governance_workspace_id(
+        workspace_id
+    )
+
+    if (
+        not isinstance(record, dict)
+        or type(record.get("workspace_id")) is not str
+        or record.get("workspace_id") != workspace_id
+    ):
+        raise ValueError(
+            "WORKSPACE_RECORD_OWNERSHIP_MISMATCH"
+        )
+
+
+def _require_governance_queue_owner(workspace_id, queue):
+    workspace_id = _require_governance_workspace_id(
+        workspace_id
+    )
+
+    if not isinstance(queue, list):
+        raise ValueError(
+            "WORKSPACE_REPAIR_QUEUE_INVALID"
+        )
+
+    for record in queue:
+        _require_governance_record_owner(
+            workspace_id,
+            record,
+        )
+
+
+def _governance_target_pool_paths(workspace_id):
+    workspace_id = _require_governance_workspace_id(
+        workspace_id
+    )
+
+    from backend.server.pipelines.connect_domain.linking_target_pipeline.active_target_set.repository import (
+        active_target_set_path,
+    )
+
+    from backend.server.pipelines.connect_domain.linking_target_pipeline.live_domain_target_pool.repository import (
+        live_domain_target_pool_path,
+    )
+
+    root = Path(
+        "backend/server/data/target_pools"
+    )
+
+    candidates = (
+        active_target_set_path(workspace_id),
+
+        live_domain_target_pool_path(workspace_id),
+
+        root / "imported" / (
+            f"imported_target_pool_{workspace_id}.json"
+        ),
+
+        root / "draft" / (
+            f"draft_target_pool_{workspace_id}.json"
+        ),
+
+        root / "document_registry" / (
+            f"document_registry_{workspace_id}.json"
+        ),
+    )
+
+    selected = []
+
+    for candidate in candidates:
+
+        candidate = _require_governance_safe_path(
+            candidate
+        )
+
+        if not candidate.resolve().is_relative_to(
+            root.resolve()
+        ):
+            raise ValueError(
+                "TARGET_POOL_UNSAFE_PATH"
+            )
+
+        try:
+
+            raw = candidate.read_text(
+                encoding="utf-8-sig"
+            )
+
+        except FileNotFoundError:
+            continue
+
+        except OSError as exc:
+            raise RuntimeError(
+                "TARGET_POOL_EVIDENCE_UNAVAILABLE"
+            ) from exc
+
+        try:
+            record = json.loads(raw)
+
+        except ValueError as exc:
+            raise ValueError(
+                "TARGET_POOL_EVIDENCE_INVALID"
+            ) from exc
+
+        _require_governance_record_owner(
+            workspace_id,
+            record,
+        )
+
+        selected.append(str(candidate))
+
+    return selected
+
+
 def ensure_workspace_governance_data_dir() -> Path:
     WORKSPACE_GOVERNANCE_DATA_DIR.mkdir(parents=True, exist_ok=True)
     return WORKSPACE_GOVERNANCE_DATA_DIR
 
 
 def workspace_state_path(workspace_id: str) -> Path:
-    safe_workspace_id = str(workspace_id or "").strip()
-    if not safe_workspace_id:
-        safe_workspace_id = "default"
-    return ensure_workspace_governance_data_dir() / f"{safe_workspace_id}_state.json"
+    workspace_id = _require_governance_workspace_id(
+        workspace_id
+    )
+
+    root = _require_governance_safe_path(
+        WORKSPACE_GOVERNANCE_DATA_DIR
+    )
+
+    path = _require_governance_safe_path(
+        root / f"{workspace_id}_state.json"
+    )
+
+    if path.resolve().parent != root.resolve():
+        raise ValueError("WORKSPACE_STORAGE_UNSAFE_PATH")
+
+    ensure_workspace_governance_data_dir()
+
+    return path
 
 
 def default_workspace_state(workspace_id: str) -> Dict[str, Any]:
+    workspace_id = _require_governance_workspace_id(
+        workspace_id
+    )
+
     now = utc_now_iso()
     return {
         "workspace_id": workspace_id,
-        "current_status": HEALTHY,
-        "health_score": 100,
-        "last_checked_at": now,
+        "current_status": "UNINITIALIZED",
+        "health_score": None,
+        "last_checked_at": None,
         "last_validation_at": None,
         "last_repair_recommendation": None,
         "issues": [],
@@ -183,23 +420,69 @@ def default_workspace_state(workspace_id: str) -> Dict[str, Any]:
 def load_workspace_state(workspace_id: str) -> Dict[str, Any]:
     path = workspace_state_path(workspace_id)
 
-    if not path.exists():
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
         return default_workspace_state(workspace_id)
+    except OSError as exc:
+        raise RuntimeError(
+            "WORKSPACE_STATE_UNAVAILABLE: " + str(workspace_id)
+        ) from exc
+    except UnicodeError as exc:
+        raise ValueError(
+            "WORKSPACE_STATE_INVALID: " + str(workspace_id)
+        ) from exc
 
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            return default_workspace_state(workspace_id)
-        return data
-    except Exception:
-        return default_workspace_state(workspace_id)
+        data = json.loads(raw)
+    except (ValueError, UnicodeError) as exc:
+        raise ValueError(
+            "WORKSPACE_STATE_INVALID: " + str(workspace_id)
+        ) from exc
+
+    if not isinstance(data, dict):
+        raise ValueError(
+            "WORKSPACE_STATE_INVALID: " + str(workspace_id)
+        )
+
+    _require_governance_record_owner(
+        workspace_id,
+        data,
+    )
+
+    status = data.get("current_status")
+    score = data.get("health_score")
+
+    if status == "UNINITIALIZED":
+        if score is not None or data.get("last_checked_at") is not None:
+            raise ValueError(
+                "WORKSPACE_STATE_INVALID: inconsistent uninitialized evidence"
+            )
+    else:
+        if status not in GOVERNANCE_SEVERITY_ORDER:
+            raise ValueError(
+                "WORKSPACE_STATE_INVALID: invalid recorded status"
+            )
+        if type(score) is not int or not 0 <= score <= 100:
+            raise ValueError(
+                "WORKSPACE_STATE_INVALID: invalid recorded health score"
+            )
+
+    return data
 
 
 def save_workspace_state(workspace_id: str, state: Dict[str, Any]) -> Dict[str, Any]:
     path = workspace_state_path(workspace_id)
 
-    clean_state = dict(state or {})
-    clean_state["workspace_id"] = workspace_id
+    _require_governance_record_owner(
+        workspace_id,
+        state,
+    )
+
+    # Never overwrite existing foreign or invalid evidence.
+    load_workspace_state(workspace_id)
+
+    clean_state = dict(state)
     clean_state["updated_at"] = utc_now_iso()
 
     path.write_text(
@@ -215,6 +498,22 @@ def update_workspace_state(
     summary: Dict[str, Any],
     validation_at: str | None = None,
 ) -> Dict[str, Any]:
+    if not isinstance(summary, dict):
+        raise ValueError("INVALID_WORKSPACE_GOVERNANCE_SUMMARY")
+
+    if "health_score" not in summary:
+        raise ValueError("WORKSPACE_HEALTH_SCORE_REQUIRED")
+
+    health_score = summary["health_score"]
+
+    if type(health_score) is not int or not 0 <= health_score <= 100:
+        raise ValueError("INVALID_WORKSPACE_HEALTH_SCORE")
+
+    status = summary.get("status")
+
+    if status not in GOVERNANCE_SEVERITY_ORDER:
+        raise ValueError("INVALID_WORKSPACE_GOVERNANCE_STATUS")
+
     previous = load_workspace_state(workspace_id)
 
     sweep_count = int(previous.get("sweep_count") or 0) + 1
@@ -222,8 +521,8 @@ def update_workspace_state(
     state = {
         **previous,
         "workspace_id": workspace_id,
-        "current_status": summary.get("status", HEALTHY),
-        "health_score": int(summary.get("health_score", 100) or 100),
+        "current_status": status,
+        "health_score": health_score,
         "last_checked_at": summary.get("checked_at") or utc_now_iso(),
         "last_validation_at": validation_at or previous.get("last_validation_at"),
         "last_repair_recommendation": summary.get("recommended_action"),
@@ -255,13 +554,18 @@ def file_info(path: Path) -> Dict[str, Any]:
 
 
 def build_workspace_state_snapshot(workspace_id: str) -> Dict[str, Any]:
-    workspace_id = str(workspace_id or '').strip()
+    workspace_id = _require_governance_workspace_id(
+        workspace_id
+    )
     upload_struct_path = Path(f'backend/server/data/upload_struct_{workspace_id}.json')
     active_phrase_set_path = Path(f'backend/server/data/phrase_pools/active/active_phrase_set_{workspace_id}.json')
     target_pool_dir = Path('backend/server/data/target_pools')
-    target_pool_files = []
-    if target_pool_dir.exists():
-        target_pool_files = [str(path) for path in target_pool_dir.glob(f'*{workspace_id}*.json') if path.is_file()]
+    target_pool_files = _governance_target_pool_paths(
+        workspace_id
+    )
+    _require_governance_safe_path(upload_struct_path)
+    _require_governance_safe_path(active_phrase_set_path)
+
     snapshot = {'workspace_id': workspace_id, 'snapshot_at': utc_now_iso(), 'upload_structure': file_info(upload_struct_path), 'active_phrase_set': file_info(active_phrase_set_path), 'target_pools': {'directory_exists': target_pool_dir.exists(), 'file_count': len(target_pool_files), 'files': target_pool_files}}
     return snapshot
 
@@ -278,7 +582,8 @@ def update_workspace_snapshot(workspace_id: str) -> Dict[str, Any]:
 
 
 def status_from_health_score(score: int) -> str:
-    score = int(score or 0)
+    if type(score) is not int or not 0 <= score <= 100:
+        raise ValueError("INVALID_WORKSPACE_HEALTH_SCORE")
 
     if score >= 100:
         return HEALTHY
@@ -772,10 +1077,9 @@ def generate_workspace_drift_report(workspace_id: str) -> Dict[str, Any]:
         "checked_at": utc_now_iso(),
     }
 
-    state = update_workspace_state(
-        workspace_id=workspace_id,
-        summary=report,
-    )
+    # Drift and stale assessments are independent evidence.
+    # They must not replace the overall evaluated health state.
+    state = load_workspace_state(workspace_id)
 
     state["last_drift_report"] = report
     state["last_drift_checked_at"] = report.get("checked_at")
@@ -853,6 +1157,10 @@ def detect_stale_active_phrase_set(workspace_id: str) -> List[GovernanceIssue]:
 
 
 def build_runtime_state_snapshot(workspace_id: str) -> Dict[str, Any]:
+    workspace_id = _require_governance_workspace_id(
+        workspace_id
+    )
+
     runtime_state_path = Path(
         f"backend/server/data/runtime_state_{workspace_id}.json"
     )
@@ -860,6 +1168,9 @@ def build_runtime_state_snapshot(workspace_id: str) -> Dict[str, Any]:
     runtime_cache_path = Path(
         f"backend/server/data/runtime_cache_{workspace_id}.json"
     )
+
+    _require_governance_safe_path(runtime_state_path)
+    _require_governance_safe_path(runtime_cache_path)
 
     return {
         "runtime_state": file_info(runtime_state_path),
@@ -964,10 +1275,9 @@ def generate_workspace_stale_report(
         "checked_at": utc_now_iso(),
     }
 
-    state = update_workspace_state(
-        workspace_id=workspace_id,
-        summary=report,
-    )
+    # Drift and stale assessments are independent evidence.
+    # They must not replace the overall evaluated health state.
+    state = load_workspace_state(workspace_id)
 
     state["last_stale_report"] = report
     state["last_stale_checked_at"] = report.get("checked_at")
@@ -1069,7 +1379,7 @@ def extract_active_membership_document_ids(active_set_data: Dict[str, Any] | Lis
 def validate_upload_to_active_membership(
     workspace_id: str,
 ) -> Dict[str, Any]:
-    workspace_id = str(workspace_id or "").strip()
+    workspace_id = _require_governance_workspace_id(workspace_id)
 
     upload_struct_path = Path(f"backend/server/data/upload_struct_{workspace_id}.json")
     active_phrase_set_path = Path(
@@ -1173,7 +1483,7 @@ def validate_upload_to_active_membership(
 
 
 def validate_target_pool_references(workspace_id: str) -> Dict[str, Any]:
-    workspace_id = str(workspace_id or "").strip()
+    workspace_id = _require_governance_workspace_id(workspace_id)
 
     snapshot = build_workspace_state_snapshot(workspace_id)
 
@@ -1209,7 +1519,7 @@ def validate_target_pool_references(workspace_id: str) -> Dict[str, Any]:
 
 
 def validate_imported_sources(workspace_id: str) -> Dict[str, Any]:
-    workspace_id = str(workspace_id or "").strip()
+    workspace_id = _require_governance_workspace_id(workspace_id)
 
     imported_paths = [
         Path(f"backend/server/data/imported_urls_{workspace_id}.json"),
@@ -1243,7 +1553,7 @@ def validate_imported_sources(workspace_id: str) -> Dict[str, Any]:
 
 
 def validate_draft_sources(workspace_id: str) -> Dict[str, Any]:
-    workspace_id = str(workspace_id or "").strip()
+    workspace_id = _require_governance_workspace_id(workspace_id)
 
     draft_paths = [
         Path(f"backend/server/data/drafts_{workspace_id}.json"),
@@ -1277,7 +1587,7 @@ def validate_draft_sources(workspace_id: str) -> Dict[str, Any]:
 
 
 def validate_live_domain_sources(workspace_id: str) -> Dict[str, Any]:
-    workspace_id = str(workspace_id or "").strip()
+    workspace_id = _require_governance_workspace_id(workspace_id)
 
     live_domain_paths = [
         Path(f"backend/server/data/live_domain_{workspace_id}.json"),
@@ -1335,31 +1645,74 @@ def validate_live_domain_sources(workspace_id: str) -> Dict[str, Any]:
 
 
 def workspace_repair_queue_path(workspace_id: str) -> Path:
-    safe_workspace_id = str(workspace_id or "").strip() or "default"
-    return ensure_workspace_governance_data_dir() / f"{safe_workspace_id}_repair_queue.json"
+    workspace_id = _require_governance_workspace_id(
+        workspace_id
+    )
+
+    root = _require_governance_safe_path(
+        WORKSPACE_GOVERNANCE_DATA_DIR
+    )
+
+    path = _require_governance_safe_path(
+        root / f"{workspace_id}_repair_queue.json"
+    )
+
+    if path.resolve().parent != root.resolve():
+        raise ValueError("WORKSPACE_STORAGE_UNSAFE_PATH")
+
+    ensure_workspace_governance_data_dir()
+
+    return path
 
 
 def load_workspace_repair_queue(workspace_id: str) -> List[Dict[str, Any]]:
     path = workspace_repair_queue_path(workspace_id)
 
-    if not path.exists():
+    try:
+        raw = path.read_text(encoding="utf-8")
+
+    except FileNotFoundError:
         return []
+
+    except OSError as exc:
+        raise RuntimeError(
+            "WORKSPACE_REPAIR_QUEUE_UNAVAILABLE"
+        ) from exc
+
+    except UnicodeError as exc:
+        raise ValueError(
+            "WORKSPACE_REPAIR_QUEUE_INVALID"
+        ) from exc
 
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(data, list):
-            return data
-    except Exception:
-        return []
+        queue = json.loads(raw)
 
-    return []
+    except ValueError as exc:
+        raise ValueError(
+            "WORKSPACE_REPAIR_QUEUE_INVALID"
+        ) from exc
+
+    _require_governance_queue_owner(
+        workspace_id,
+        queue,
+    )
+
+    return queue
 
 
 def save_workspace_repair_queue(
     workspace_id: str,
     queue: List[Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
+    _require_governance_queue_owner(
+        workspace_id,
+        queue,
+    )
+
     path = workspace_repair_queue_path(workspace_id)
+
+    # Preserve existing foreign or corrupted queue evidence.
+    load_workspace_repair_queue(workspace_id)
 
     path.write_text(
         json.dumps(queue, indent=2, ensure_ascii=False),
@@ -1374,6 +1727,12 @@ def queue_workspace_repair(
     repair_type: str,
     reason: str,
 ) -> Dict[str, Any]:
+    workspace_id = _require_governance_workspace_id(
+        workspace_id
+    )
+
+    load_workspace_state(workspace_id)
+
     now = utc_now_iso()
     queue = load_workspace_repair_queue(workspace_id)
 
@@ -1458,7 +1817,7 @@ def queue_runtime_refresh(
 def generate_workspace_auto_repair_report(
     workspace_id: str,
 ) -> Dict[str, Any]:
-    workspace_id = str(workspace_id or "").strip()
+    workspace_id = _require_governance_workspace_id(workspace_id)
 
     queue = load_workspace_repair_queue(workspace_id)
     state = load_workspace_state(workspace_id)
@@ -1499,9 +1858,17 @@ def generate_workspace_auto_repair_report(
 def run_workspace_open_governance_check(
     workspace_id: str,
 ) -> Dict[str, Any]:
-    workspace_id = str(workspace_id or "").strip()
+    workspace_id = _require_governance_workspace_id(workspace_id)
 
     health_report = update_workspace_health(workspace_id)
+
+    evaluated_health_score = health_report.get("health_score")
+
+    if (
+        type(evaluated_health_score) is not int
+        or not 0 <= evaluated_health_score <= 100
+    ):
+        raise ValueError("INVALID_WORKSPACE_HEALTH_SCORE")
     drift_report = generate_workspace_drift_report(workspace_id)
     stale_report = generate_workspace_stale_report(workspace_id)
 
@@ -1520,6 +1887,7 @@ def run_workspace_open_governance_check(
         "workspace_id": workspace_id,
         "event": "workspace_open",
         "status": final_status,
+        "health_score": evaluated_health_score,
         "health": health_report,
         "drift": drift_report,
         "stale": stale_report,
@@ -1530,7 +1898,9 @@ def run_workspace_open_governance_check(
     state["last_workspace_open_check"] = report
     state["last_workspace_open_checked_at"] = report.get("checked_at")
     state["current_status"] = final_status
-    state["health_score"] = score_for_status(final_status)
+    # Preserve the actual evaluated numerical health score.
+    # The combined severity status is a separate assessment.
+    state["health_score"] = evaluated_health_score
     state["updated_at"] = utc_now_iso()
 
     save_workspace_state(workspace_id, state)
@@ -1757,7 +2127,7 @@ def run_autonomous_workspace_governance_engine(
     3-minute sweep → detect → repair → execute → verify
     """
 
-    workspace_id = str(workspace_id or "").strip()
+    workspace_id = _require_governance_workspace_id(workspace_id)
 
     if workspace_id in _WORKSPACE_GOVERNANCE_LOCKS:
         return {

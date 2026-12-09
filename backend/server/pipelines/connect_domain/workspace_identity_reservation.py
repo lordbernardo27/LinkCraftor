@@ -121,3 +121,234 @@ def reserve_workspace_identity(
             raise
 
         return workspace_id
+
+
+def reserve_tenant_workspace_identity_v1(
+    *,
+    tenant_id: str,
+    domain: str,
+    data_root: Path,
+    expected_workspace_id: str | None = None,
+) -> str:
+    """Internal tenant-aware identity reservation.
+
+    The caller must already have established authoritative
+    tenant permission. This function does not authenticate
+    the caller or authorize customer access.
+
+    No legacy workspace is automatically adopted.
+    """
+
+    import json
+    import os
+
+    from pathlib import Path
+    from datetime import datetime, timezone
+
+    from backend.server.pipelines.connect_domain.workspace_identity_allocator import (
+        build_tenant_workspace_identity_v1,
+        _canonical_domain,
+        WorkspaceIdentityConflict,
+    )
+
+    from backend.server.pipelines.connect_domain.workspace_identity_lock import (
+        workspace_identity_lock,
+    )
+
+    canonical = _canonical_domain(domain)
+
+    workspace_id = build_tenant_workspace_identity_v1(
+        tenant_id=tenant_id,
+        domain=canonical,
+    )
+
+    if (
+        expected_workspace_id is not None
+        and expected_workspace_id != workspace_id
+    ):
+
+        raise WorkspaceIdentityConflict(
+            "Supplied workspace ID differs from tenant identity"
+        )
+
+    root = Path(data_root).resolve()
+
+    workspace_root = (
+        root / "workspaces"
+    ).resolve()
+
+    directory = workspace_root / workspace_id
+
+    claim_path = (
+        directory / "workspace_identity_claim.json"
+    )
+
+    profile_path = (
+        directory / "workspace_profile.json"
+    )
+
+    def require_owner(document):
+
+        if (
+            not isinstance(document, dict)
+            or document.get("workspace_id")
+                != workspace_id
+            or document.get("tenant_id")
+                != tenant_id
+            or document.get("domain")
+                != canonical
+            or document.get("ownership_scope")
+                != "tenant"
+        ):
+
+            raise WorkspaceIdentityConflict(
+                "Persisted tenant workspace ownership mismatch"
+            )
+
+    def read_document(path):
+
+        try:
+
+            return json.loads(
+                path.read_text(encoding="utf-8-sig")
+            )
+
+        except (OSError, ValueError) as exc:
+
+            raise WorkspaceIdentityConflict(
+                "Tenant ownership evidence unavailable"
+            ) from exc
+
+    with workspace_identity_lock(root):
+
+        if (
+            directory.is_symlink()
+            or directory.resolve().parent
+                != workspace_root
+        ):
+
+            raise WorkspaceIdentityConflict(
+                "Unsafe tenant workspace directory"
+            )
+
+        if directory.exists():
+
+            if (
+                not directory.is_dir()
+                or not claim_path.is_file()
+                or claim_path.is_symlink()
+            ):
+
+                raise WorkspaceIdentityConflict(
+                    "Unresolved tenant workspace reservation"
+                )
+
+            claim = read_document(claim_path)
+
+            require_owner(claim)
+
+            if claim.get("schema_version") != (
+                "workspace_identity_claim_v1"
+            ):
+
+                raise WorkspaceIdentityConflict(
+                    "Unsupported tenant ownership claim"
+                )
+
+            if profile_path.exists():
+
+                if profile_path.is_symlink():
+
+                    raise WorkspaceIdentityConflict(
+                        "Unsafe tenant workspace profile"
+                    )
+
+                require_owner(
+                    read_document(profile_path)
+                )
+
+            return workspace_id
+
+        # Never reuse a legacy or independently occupied
+        # workspace identity.
+
+        if (
+            (root / f"workspace_{workspace_id}.json").exists()
+            or (
+                root / "live_domains"
+                / f"live_domain_{workspace_id}.json"
+            ).exists()
+        ):
+
+            raise WorkspaceIdentityConflict(
+                "Tenant workspace identity already occupied"
+            )
+
+        try:
+
+            directory.mkdir(
+                parents=True,
+                exist_ok=False,
+            )
+
+        except FileExistsError as exc:
+
+            raise WorkspaceIdentityConflict(
+                "Tenant workspace reservation conflict"
+            ) from exc
+
+        temporary = (
+            directory
+            / ".workspace_identity_claim.reserving"
+        )
+
+        document = {
+            "schema_version":
+                "workspace_identity_claim_v1",
+            "ownership_scope": "tenant",
+            "identity_version":
+                "tenant_workspace_identity_v1",
+            "workspace_id": workspace_id,
+            "tenant_id": tenant_id,
+            "domain": canonical,
+            "claimed_at":
+                datetime.now(timezone.utc).isoformat(),
+        }
+
+        try:
+
+            with temporary.open(
+                "x",
+                encoding="utf-8",
+            ) as handle:
+
+                json.dump(
+                    document,
+                    handle,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    indent=2,
+                )
+
+                handle.flush()
+
+                os.fsync(handle.fileno())
+
+            os.replace(
+                temporary,
+                claim_path,
+            )
+
+            require_owner(
+                read_document(claim_path)
+            )
+
+        except Exception:
+
+            # Preserve incomplete reservations for
+            # explicit reconciliation. Never adopt them
+            # silently or assign them to another tenant.
+
+            raise
+
+        return workspace_id

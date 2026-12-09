@@ -723,60 +723,25 @@ def _build_persisted_record(
     return record
 
 
-def _atomic_write(
-    *,
-    target_path: Path,
-    payload: bytes,
-) -> None:
-
-    target_path.parent.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
-
+def _atomic_write(*, target_path: Path, payload: bytes, overwrite: bool=False) -> None:
+    target_path.parent.mkdir(parents=True, exist_ok=True)
     temporary_path: Path | None = None
-
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=str(
-                target_path.parent
-            ),
-            prefix=(
-                "."
-                + target_path.name
-                + "."
-            ),
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-
-            temporary_path = Path(
-                handle.name
-            )
-
-            handle.write(
-                payload
-            )
-
+        with tempfile.NamedTemporaryFile(mode='wb', dir=str(target_path.parent), prefix='.' + target_path.name + '.', suffix='.tmp', delete=False) as handle:
+            temporary_path = Path(handle.name)
+            handle.write(payload)
             handle.flush()
-
-            os.fsync(
-                handle.fileno()
-            )
-
-        os.replace(
-            temporary_path,
-            target_path,
-        )
-
-        temporary_path = None
-
+            os.fsync(handle.fileno())
+        if overwrite:
+            os.replace(temporary_path, target_path)
+            temporary_path = None
+        else:
+            try:
+                os.link(temporary_path, target_path)
+            except FileExistsError as exc:
+                raise UUCDPersistenceConflictError('Concurrent canonical UUCD destination conflict.') from exc
     finally:
-        if (
-            temporary_path is not None
-            and temporary_path.exists()
-        ):
+        if temporary_path is not None and temporary_path.exists():
             temporary_path.unlink()
 
 
@@ -902,15 +867,12 @@ def persist_finalized_uucd_v1(finalized_uucd_record: Mapping[str, Any], *, proje
     if action != 'EXISTING_IDENTICAL_REUSED':
         serialized = _canonical_json_bytes(persisted_record)
         try:
-            _atomic_write(target_path=target_path, payload=serialized)
+            _atomic_write(target_path=target_path, payload=serialized, overwrite=action == 'OVERWRITTEN')
             persistence_verification = _verify_persisted_record(target_path=target_path, expected_record=persisted_record)
         except Exception:
             if action == 'OVERWRITTEN':
                 if previous_bytes is not None:
-                    _atomic_write(target_path=target_path, payload=previous_bytes)
-            elif action == 'CREATED':
-                if target_path.exists():
-                    target_path.unlink()
+                    _atomic_write(target_path=target_path, payload=previous_bytes, overwrite=True)
             raise
     else:
         persistence_verification = _verify_persisted_record(target_path=target_path, expected_record=persisted_record)
@@ -1086,6 +1048,7 @@ def load_persisted_uucd_for_runtime_v1(
             "Runtime persistence fingerprint does not match UUCD."
         )
 
+    verify_persisted_record_integrity_v1(record)
     return record
 
 
@@ -1155,3 +1118,271 @@ def _require_safe_uucd_persistence_path_v1(
         raise UUCDPersistencePathError(
             "Unsafe canonical UUCD persistence storage."
         ) from exc
+
+
+def verify_persisted_record_integrity_v1(existing: Mapping[str, Any]) -> dict[str, Any]:
+    """Verify a permanent record using its original canonical fingerprint.
+
+    Return the reconstructed finalized record. Never modify the input,
+    regenerate stored evidence, write files or authorize runtime work.
+    """
+    if not isinstance(existing, Mapping):
+        raise UUCDPersistenceVerificationError(
+            "Canonical record integrity requires a mapping."
+        )
+
+    for field in ("metadata", "handoff", "persistence"):
+        if not isinstance(existing.get(field), dict):
+            raise UUCDPersistenceVerificationError(
+                "Canonical record integrity evidence invalid: " + field
+            )
+
+    fingerprint = existing["persistence"].get("input_record_sha256")
+    if not isinstance(fingerprint, str) or not SHA256_PATTERN.fullmatch(fingerprint):
+        raise UUCDPersistenceVerificationError(
+            "Canonical persistence fingerprint is invalid."
+        )
+
+    finalized = deepcopy(existing)
+
+    stored_persistence = finalized.pop("persistence")
+
+    finalized["metadata"].pop(
+        "uucd_persistence_version", None
+    )
+
+    finalized["metadata"].pop(
+        "uucd_persisted_at", None
+    )
+
+    finalized["metadata"]["persistence_status"] = (
+        "READY_FOR_UUCD_PERSISTENCE"
+    )
+
+    finalized["handoff"].pop(
+        "uucd_persisted", None
+    )
+
+    finalized["handoff"].update({
+        "eligible_for_uucd_persistence": True,
+        "next_stage": "uucd_persistence",
+    })
+
+    validated = _validate_finalized_record(finalized)
+
+    if (
+        validated["input_record_sha256"]
+        != stored_persistence["input_record_sha256"]
+    ):
+        raise UUCDPersistenceVerificationError(
+            "Original finalized record fingerprint mismatch."
+        )
+
+    if not _exact_persisted_retry_matches_v1(
+        existing,
+        validated,
+    ):
+        raise UUCDPersistenceVerificationError(
+            "Existing permanent record reconstruction failed."
+        )
+
+    return finalized
+
+
+def persist_version_aware_envelope_v1(
+    envelope,
+    *,
+    project_root,
+    require_existing=False,
+):
+    """Persist or reuse one verified canonical content version.
+
+    The operational caller must hold the existing workspace
+    lifecycle transaction lock through this operation and any
+    subsequent governance or committed-state verification.
+
+    This authority does not authorize sources, register versions,
+    submit runtime jobs or perform semantic processing.
+    """
+    from copy import deepcopy
+
+    from backend.server.universal_unified_content_document import (
+        uucd_engine_v1 as engine,
+    )
+
+    from backend.server.universal_article_body_store import (
+        body_store_writer_v1 as writer,
+    )
+
+    if not isinstance(require_existing, bool):
+        raise UUCDPersistenceContractError(
+            "require_existing must be boolean."
+        )
+
+    root = _project_root(project_root)
+
+    prepared = engine.prepare_version_aware_uucd_envelope_v1(
+        envelope,
+        project_root=root,
+    )
+
+    canonical = prepared["envelope"]
+    incoming = canonical["uucd_record"]
+    existing = prepared["existing_persisted_record"]
+
+    if require_existing and existing is None:
+        raise UUCDPersistenceConflictError(
+            "Required committed canonical record is missing."
+        )
+
+    if existing is not None:
+
+        if prepared["physical_verified"] is not True:
+            raise UUCDPersistenceVerificationError(
+                "Existing canonical evidence is not verified."
+            )
+
+        fields = (
+            "workspace_id",
+            "source_type",
+            "source_id",
+            "document_id",
+            "content_hash",
+            "content_ref",
+            "body_ref",
+            "body_length",
+            "body_word_count",
+        )
+
+        if any(
+            existing.get(field) != incoming.get(field)
+            for field in fields
+        ):
+            raise UUCDPersistenceConflictError(
+                "Existing canonical version identity conflict."
+            )
+
+        # Recover the exact original finalized record
+        # from the verified permanent representation.
+        #
+        # Preserve existing metadata rather than replacing
+        # it with transient or retitled incoming metadata.
+
+        finalized = verify_persisted_record_integrity_v1(existing)
+
+        # Body Store independently verifies exact incoming
+        # body bytes against the existing canonical body.
+
+        body_result = writer.write_verified_body_from_envelope_v1(
+            canonical,
+            project_root=root,
+            overwrite=False,
+        )
+
+        if (
+            body_result.get("write_status")
+            != "STORED_AND_VERIFIED"
+            or body_result["write_certificate"].get(
+                "existing_file_action"
+            )
+            != "EXISTING_IDENTICAL_REUSED"
+        ):
+            raise UUCDPersistenceVerificationError(
+                "Existing verified body was not reused."
+            )
+
+        body_result = deepcopy(body_result)
+        body_result["finalized_uucd_record"] = finalized
+
+        persisted = persist_finalized_uucd_v1(
+            finalized,
+            project_root=root,
+            overwrite=False,
+        )
+
+        if (
+            persisted.get("persistence_action")
+            != "EXISTING_IDENTICAL_REUSED"
+            or persisted.get("persisted_uucd_record")
+            != existing
+        ):
+            raise UUCDPersistenceVerificationError(
+                "Existing permanent canonical record was not reused."
+            )
+
+        disposition = "REUSED_VERIFIED"
+
+    else:
+
+        body_result = writer.write_verified_body_from_envelope_v1(
+            canonical,
+            project_root=root,
+            overwrite=False,
+        )
+
+        if (
+            body_result.get("write_status")
+            != "STORED_AND_VERIFIED"
+        ):
+            raise UUCDPersistenceVerificationError(
+                "Canonical Body Store verification failed."
+            )
+
+        persisted = persist_finalized_uucd_v1(
+            body_result["finalized_uucd_record"],
+            project_root=root,
+            overwrite=False,
+        )
+
+        body_action = body_result[
+            "write_certificate"
+        ]["existing_file_action"]
+
+        if body_action == "EXISTING_IDENTICAL_REUSED":
+            disposition = "RECOVERED_VERIFIED_BODY"
+
+        elif body_action == "CREATED":
+            disposition = "CREATED_VERIFIED"
+
+        else:
+            raise UUCDPersistenceVerificationError(
+                "Unexpected physical body disposition."
+            )
+
+    if (
+        persisted.get("persistence_status")
+        != "PERSISTED_AND_VERIFIED"
+    ):
+        raise UUCDPersistenceVerificationError(
+            "Canonical permanent persistence failed."
+        )
+
+    record = persisted["persisted_uucd_record"]
+
+    for field in (
+        "workspace_id",
+        "source_type",
+        "source_id",
+        "document_id",
+        "content_hash",
+        "content_ref",
+        "body_ref",
+    ):
+        if record.get(field) != incoming.get(field):
+            raise UUCDPersistenceVerificationError(
+                "Canonical persistence identity mismatch: "
+                + field
+            )
+
+    return {
+        "status": "VERSION_AWARE_PERSISTENCE_COMPLETE",
+        "disposition": disposition,
+        "identity_resolution": prepared["identity_resolution"],
+        "body_store_result": body_result,
+        "persistence_result": persisted,
+        "persisted_uucd_record": record,
+        "governance_performed": False,
+        "runtime_executed": False,
+        "queue_job_created": False,
+        "semantic_processing_performed": False,
+    }

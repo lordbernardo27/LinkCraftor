@@ -41,6 +41,8 @@ class SiteSourcesStageResult:
     discovered_urls: tuple[str, ...]
     error_messages: tuple[str, ...]
     persisted: bool
+    knowledge_inventory_persisted: bool = False
+    knowledge_inventory_fingerprint: str | None = None
 
     @property
     def discovered_count(self) -> int:
@@ -48,6 +50,8 @@ class SiteSourcesStageResult:
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "knowledge_inventory_persisted": self.knowledge_inventory_persisted,
+            "knowledge_inventory_fingerprint": self.knowledge_inventory_fingerprint,
             "schema_version": self.schema_version,
             "workspace_id": self.workspace_id,
             "domain": self.domain,
@@ -459,6 +463,9 @@ def execute_site_sources_stage(
     # Do not substitute filtered Site Pages.
     # Do not report success if the configured
     # inventory handoff fails.
+    knowledge_inventory_persisted = False
+    knowledge_inventory_fingerprint = None
+
     if knowledge_inventory_writer is not None:
 
         try:
@@ -497,7 +504,35 @@ def execute_site_sources_stage(
                 + type(exc).__name__
             ) from exc
 
+    if knowledge_inventory_writer is not None:
+
+        knowledge_inventory_persisted = (
+            inventory_result.get("persisted") is True
+        )
+
+        knowledge_inventory_fingerprint = (
+            inventory_result.get("inventory_fingerprint")
+        )
+
+        if knowledge_inventory_fingerprint is not None:
+
+            if (
+                not isinstance(
+                    knowledge_inventory_fingerprint, str
+                )
+                or len(knowledge_inventory_fingerprint) != 64
+                or any(
+                    char not in "0123456789abcdef"
+                    for char in knowledge_inventory_fingerprint
+                )
+            ):
+                raise SiteSourcesStageError(
+                    "Invalid knowledge inventory fingerprint."
+                )
+
     return SiteSourcesStageResult(
+        knowledge_inventory_persisted=knowledge_inventory_persisted,
+        knowledge_inventory_fingerprint=knowledge_inventory_fingerprint,
         schema_version=SITE_SOURCES_STAGE_SCHEMA_VERSION,
         workspace_id=normalized_workspace_id,
         domain=normalized_domain,

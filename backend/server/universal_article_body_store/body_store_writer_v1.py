@@ -563,400 +563,79 @@ def _validate_body_payload(
     }
 
 
-def _write_body_atomically(
-    *,
-    body_path: Path,
-    content_body: str,
-) -> None:
-    body_path.parent.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
-
+def _write_body_atomically(*, body_path: Path, content_body: str, overwrite: bool=False) -> None:
+    body_path.parent.mkdir(parents=True, exist_ok=True)
     temporary_path: Path | None = None
-
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            newline="",
-            delete=False,
-            dir=str(
-                body_path.parent
-            ),
-            prefix=(
-                "."
-                + body_path.name
-                + "."
-            ),
-            suffix=".tmp",
-        ) as temporary_file:
-            temporary_file.write(
-                content_body
-            )
-
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', newline='', delete=False, dir=str(body_path.parent), prefix='.' + body_path.name + '.', suffix='.tmp') as temporary_file:
+            temporary_file.write(content_body)
             temporary_file.flush()
-
-            os.fsync(
-                temporary_file.fileno()
-            )
-
-            temporary_path = Path(
-                temporary_file.name
-            )
-
-        os.replace(
-            temporary_path,
-            body_path,
-        )
-
-        temporary_path = None
-
+            os.fsync(temporary_file.fileno())
+            temporary_path = Path(temporary_file.name)
+        if overwrite:
+            os.replace(temporary_path, body_path)
+            temporary_path = None
+        else:
+            try:
+                os.link(temporary_path, body_path)
+            except FileExistsError as exc:
+                raise BodyStoreContractError('Concurrent Body Store destination conflict.') from exc
     finally:
-        if (
-            temporary_path is not None
-            and temporary_path.exists()
-        ):
+        if temporary_path is not None and temporary_path.exists():
             temporary_path.unlink()
 
 
-def write_verified_body_from_envelope_v1(
-    envelope: Mapping[str, Any],
-    *,
-    project_root: str | Path,
-    overwrite: bool = False,
-) -> dict[str, Any]:
+def write_verified_body_from_envelope_v1(envelope: Mapping[str, Any], *, project_root: str | Path, overwrite: bool=False) -> dict[str, Any]:
     """Persist and verify one exact body from a handoff envelope.
 
     The returned finalized_uucd_record exists only in memory. This
     function does not persist the UUCD Record.
     """
-
-    root = Path(
-        project_root
-    ).resolve()
-
-    validated = _validate_body_payload(
-        envelope,
-        project_root=root,
-    )
-
-    body_path: Path = validated[
-        "body_path"
-    ]
-
-    expected_body = validated[
-        "content_body"
-    ]
-
-    expected_hash = validated[
-        "content_hash"
-    ]
-
-    expected_length = validated[
-        "body_length"
-    ]
-
-    expected_word_count = validated[
-        "body_word_count"
-    ]
-
-    expected_byte_length = validated[
-        "body_byte_length"
-    ]
-
-    existing_file_action = (
-        "CREATED"
-    )
-
+    root = Path(project_root).resolve()
+    validated = _validate_body_payload(envelope, project_root=root)
+    body_path: Path = validated['body_path']
+    expected_body = validated['content_body']
+    expected_hash = validated['content_hash']
+    expected_length = validated['body_length']
+    expected_word_count = validated['body_word_count']
+    expected_byte_length = validated['body_byte_length']
+    existing_file_action = 'CREATED'
     if body_path.exists():
-        existing_bytes = (
-            body_path.read_bytes()
-        )
-
-        existing_hash = (
-            _sha256_bytes(
-                existing_bytes
-            )
-        )
-
-        expected_bytes = (
-            expected_body.encode(
-                "utf-8"
-            )
-        )
-
+        existing_bytes = body_path.read_bytes()
+        existing_hash = _sha256_bytes(existing_bytes)
+        expected_bytes = expected_body.encode('utf-8')
         if existing_bytes == expected_bytes:
-            existing_file_action = (
-                "EXISTING_IDENTICAL_REUSED"
-            )
-
+            existing_file_action = 'EXISTING_IDENTICAL_REUSED'
         elif not overwrite:
-            raise BodyStoreContractError(
-                "A different body already exists at body_ref."
-            )
-
+            raise BodyStoreContractError('A different body already exists at body_ref.')
         else:
-            existing_file_action = (
-                "OVERWRITTEN"
-            )
-
-    if (
-        existing_file_action
-        != "EXISTING_IDENTICAL_REUSED"
-    ):
-        _write_body_atomically(
-            body_path=body_path,
-            content_body=expected_body,
-        )
-
+            existing_file_action = 'OVERWRITTEN'
+    if existing_file_action != 'EXISTING_IDENTICAL_REUSED':
+        _write_body_atomically(body_path=body_path, content_body=expected_body, overwrite=existing_file_action == 'OVERWRITTEN')
     if not body_path.is_file():
-        raise BodyStoreContractError(
-            "Body Store write did not create the expected file."
-        )
-
-    stored_bytes = (
-        body_path.read_bytes()
-    )
-
+        raise BodyStoreContractError('Body Store write did not create the expected file.')
+    stored_bytes = body_path.read_bytes()
     try:
-        stored_body = (
-            stored_bytes.decode(
-                "utf-8"
-            )
-        )
-
+        stored_body = stored_bytes.decode('utf-8')
     except UnicodeDecodeError as exc:
-        raise BodyStoreContractError(
-            "Stored body is not valid UTF-8."
-        ) from exc
-
-    stored_hash = (
-        _sha256_bytes(
-            stored_bytes
-        )
-    )
-
-    stored_character_length = len(
-        stored_body
-    )
-
-    stored_byte_length = len(
-        stored_bytes
-    )
-
-    stored_word_count = (
-        _count_words(
-            stored_body
-        )
-    )
-
-    exact_content_match = (
-        stored_body
-        == expected_body
-    )
-
-    hash_verified = (
-        stored_hash
-        == expected_hash
-    )
-
-    character_length_verified = (
-        stored_character_length
-        == expected_length
-    )
-
-    byte_length_verified = (
-        stored_byte_length
-        == expected_byte_length
-    )
-
-    word_count_verified = (
-        stored_word_count
-        == expected_word_count
-    )
-
-    if not all(
-        (
-            exact_content_match,
-            hash_verified,
-            character_length_verified,
-            byte_length_verified,
-            word_count_verified,
-        )
-    ):
-        raise BodyStoreContractError(
-            "Stored body failed post-write verification."
-        )
-
-    finalized_uucd_record = deepcopy(
-        dict(
-            validated[
-                "uucd_record"
-            ]
-        )
-    )
-
-    finalized_uucd_record[
-        "body_status"
-    ] = "STORED_AND_VERIFIED"
-
-    finalized_uucd_record[
-        "metadata"
-    ] = deepcopy(
-        dict(
-            finalized_uucd_record.get(
-                "metadata"
-            )
-            or {}
-        )
-    )
-
-    finalized_uucd_record[
-        "metadata"
-    ].update(
-        {
-            "body_store_writer_version":
-                BODY_STORE_WRITER_VERSION,
-
-            "body_store_write_verified":
-                True,
-
-            "body_store_write_timestamp":
-                _utc_now_iso(),
-
-            "persistence_status":
-                "READY_FOR_UUCD_PERSISTENCE",
-        }
-    )
-
-    finalized_uucd_record[
-        "handoff"
-    ] = deepcopy(
-        dict(
-            finalized_uucd_record.get(
-                "handoff"
-            )
-            or {}
-        )
-    )
-
-    finalized_uucd_record[
-        "handoff"
-    ].update(
-        {
-            "next_stage":
-                "uucd_persistence",
-
-            "eligible_for_body_store":
-                False,
-
-            "eligible_for_uucd_persistence":
-                True,
-
-            "body_store_verified":
-                True,
-        }
-    )
-
-    write_certificate = {
-        "certificate_schema_version":
-            "body_store_write_certificate_v1",
-
-        "writer_version":
-            BODY_STORE_WRITER_VERSION,
-
-        "certificate_status":
-            "CERTIFIED",
-
-        "document_id":
-            validated[
-                "document_id"
-            ],
-
-        "workspace_id":
-            validated[
-                "workspace_id"
-            ],
-
-        "source_type":
-            validated[
-                "source_type"
-            ],
-
-        "body_ref":
-            validated[
-                "body_ref"
-            ],
-
-        "stored_path":
-            str(
-                body_path
-            ),
-
-        "content_hash":
-            expected_hash,
-
-        "body_length":
-            expected_length,
-
-        "body_byte_length":
-            expected_byte_length,
-
-        "body_word_count":
-            expected_word_count,
-
-        "binding_hash":
-            validated[
-                "binding"
-            ][
-                "binding_hash"
-            ],
-
-        "existing_file_action":
-            existing_file_action,
-
-        "exact_content_match":
-            exact_content_match,
-
-        "hash_verified":
-            hash_verified,
-
-        "character_length_verified":
-            character_length_verified,
-
-        "byte_length_verified":
-            byte_length_verified,
-
-        "word_count_verified":
-            word_count_verified,
-
-        "written_at":
-            _utc_now_iso(),
-
-        "uucd_record_persisted":
-            False,
-
-        "runtime_executed":
-            False,
-
-        "semantic_processing_performed":
-            False,
-    }
-
-    return {
-        "write_status":
-            "STORED_AND_VERIFIED",
-
-        "body_path":
-            str(
-                body_path
-            ),
-
-        "write_certificate":
-            write_certificate,
-
-        "finalized_uucd_record":
-            finalized_uucd_record,
-    }
+        raise BodyStoreContractError('Stored body is not valid UTF-8.') from exc
+    stored_hash = _sha256_bytes(stored_bytes)
+    stored_character_length = len(stored_body)
+    stored_byte_length = len(stored_bytes)
+    stored_word_count = _count_words(stored_body)
+    exact_content_match = stored_body == expected_body
+    hash_verified = stored_hash == expected_hash
+    character_length_verified = stored_character_length == expected_length
+    byte_length_verified = stored_byte_length == expected_byte_length
+    word_count_verified = stored_word_count == expected_word_count
+    if not all((exact_content_match, hash_verified, character_length_verified, byte_length_verified, word_count_verified)):
+        raise BodyStoreContractError('Stored body failed post-write verification.')
+    finalized_uucd_record = deepcopy(dict(validated['uucd_record']))
+    finalized_uucd_record['body_status'] = 'STORED_AND_VERIFIED'
+    finalized_uucd_record['metadata'] = deepcopy(dict(finalized_uucd_record.get('metadata') or {}))
+    finalized_uucd_record['metadata'].update({'body_store_writer_version': BODY_STORE_WRITER_VERSION, 'body_store_write_verified': True, 'body_store_write_timestamp': _utc_now_iso(), 'persistence_status': 'READY_FOR_UUCD_PERSISTENCE'})
+    finalized_uucd_record['handoff'] = deepcopy(dict(finalized_uucd_record.get('handoff') or {}))
+    finalized_uucd_record['handoff'].update({'next_stage': 'uucd_persistence', 'eligible_for_body_store': False, 'eligible_for_uucd_persistence': True, 'body_store_verified': True})
+    write_certificate = {'certificate_schema_version': 'body_store_write_certificate_v1', 'writer_version': BODY_STORE_WRITER_VERSION, 'certificate_status': 'CERTIFIED', 'document_id': validated['document_id'], 'workspace_id': validated['workspace_id'], 'source_type': validated['source_type'], 'body_ref': validated['body_ref'], 'stored_path': str(body_path), 'content_hash': expected_hash, 'body_length': expected_length, 'body_byte_length': expected_byte_length, 'body_word_count': expected_word_count, 'binding_hash': validated['binding']['binding_hash'], 'existing_file_action': existing_file_action, 'exact_content_match': exact_content_match, 'hash_verified': hash_verified, 'character_length_verified': character_length_verified, 'byte_length_verified': byte_length_verified, 'word_count_verified': word_count_verified, 'written_at': _utc_now_iso(), 'uucd_record_persisted': False, 'runtime_executed': False, 'semantic_processing_performed': False}
+    return {'write_status': 'STORED_AND_VERIFIED', 'body_path': str(body_path), 'write_certificate': write_certificate, 'finalized_uucd_record': finalized_uucd_record}
 

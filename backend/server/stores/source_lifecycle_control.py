@@ -275,6 +275,7 @@ def register_or_update_source(
 ) -> Dict[str, Any]:
     registry = load_lifecycle_control(workspace_id)
     key = _source_key(source_type, source_id)
+    document_ids = _validate_source_document_membership_v1(registry=registry, source_key=key, document_ids=document_ids)
 
     existing = registry.setdefault("sources", {}).get(key, {})
     if isinstance(existing, dict) and existing:
@@ -381,6 +382,7 @@ def editor_delete_source(
 ) -> Dict[str, Any]:
     registry = load_lifecycle_control(workspace_id)
     key = _source_key(source_type, source_id)
+    document_ids = _validate_source_document_membership_v1(registry=registry, source_key=key, document_ids=document_ids)
 
     source = registry.setdefault("sources", {}).setdefault(key, {
         "source_key": key,
@@ -1429,6 +1431,7 @@ def _plan_source_version_registration_v1(
                         "DOCUMENT_VERSION_OWNED_BY_ANOTHER_SOURCE"
                     )
 
+    document_ids = _validate_source_document_membership_v1(registry=registry, source_key=key, document_ids=document_ids)
     if reusable is not None:
 
         return {
@@ -1504,3 +1507,43 @@ def _validate_version_creation_timestamp_v1(value):
         ) from exc
 
     return timestamp
+
+
+def _validate_source_document_membership_v1(*, registry, source_key, document_ids):
+    # Workspace-scoped ownership; source membership may precede version registration.
+    if document_ids is None:
+        document_ids = []
+    if not isinstance(document_ids, list) or any(
+        not isinstance(v, str) or not v or v != v.strip() for v in document_ids
+    ):
+        raise ValueError("INVALID_SOURCE_DOCUMENT_MEMBERSHIP")
+    requested = sorted(set(document_ids))
+    if not isinstance(registry, dict):
+        raise ValueError("INVALID_LIFECYCLE_REGISTRY")
+    sources = registry.get("sources")
+    if not isinstance(sources, dict):
+        raise ValueError("INVALID_LIFECYCLE_SOURCE_REGISTRY")
+    requested_set = set(requested)
+    for owner_key, owner in sources.items():
+        if not isinstance(owner, dict):
+            raise ValueError("INVALID_SOURCE_MEMBERSHIP_OWNER")
+        members = owner.get("document_ids", [])
+        if not isinstance(members, list) or any(
+            not isinstance(v, str) or not v or v != v.strip() for v in members
+        ) or len(set(members)) != len(members):
+            raise ValueError("INVALID_EXISTING_SOURCE_MEMBERSHIP")
+        if owner_key == source_key:
+            continue
+        if requested_set.intersection(members):
+            raise ValueError("DOCUMENT_MEMBERSHIP_OWNED_BY_ANOTHER_SOURCE")
+        versions = owner.get("versions", [])
+        if not isinstance(versions, list):
+            raise ValueError("INVALID_VERSION_OWNER_REGISTRY")
+        for version in versions:
+            if not isinstance(version, dict):
+                raise ValueError("INVALID_VERSION_OWNER_RECORD")
+            version_members = _validate_version_document_ids_v1(version.get("document_ids"))
+            if requested_set.intersection(version_members):
+                raise ValueError("DOCUMENT_VERSION_OWNED_BY_ANOTHER_SOURCE")
+    return requested
+

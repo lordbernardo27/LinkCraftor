@@ -105,6 +105,11 @@ def select_workspace_id(
     domain_ids = set()
 
     for ws, owner in _records(root):
+        if owner == domain:
+            require_legacy_workspace_not_tenant_owned_v1(
+                workspace_id=ws,
+                data_root=root,
+            )
         previous = owners.setdefault(ws, owner)
 
         if previous != owner:
@@ -181,3 +186,119 @@ def select_workspace_id(
     raise WorkspaceIdentityConflict(
         "No unoccupied workspace ID candidate"
     )
+
+
+def build_tenant_workspace_identity_v1(
+    *,
+    tenant_id: str,
+    domain: str,
+) -> str:
+    """Derive a stable workspace identity from tenant and domain.
+
+    Identity derivation is not customer authentication.
+    The tenant identity must originate from the trusted
+    customer authorization boundary.
+    """
+
+    import hashlib
+    import json
+
+    if (
+        not isinstance(tenant_id, str)
+        or not tenant_id
+        or tenant_id != tenant_id.strip()
+        or len(tenant_id) > 512
+        or any(
+            ord(character) < 32
+            or ord(character) == 127
+            for character in tenant_id
+        )
+    ):
+        raise WorkspaceIdentityConflict(
+            "Invalid canonical tenant identity"
+        )
+
+    canonical_domain = _canonical_domain(domain)
+
+    if not canonical_domain:
+        raise WorkspaceIdentityConflict(
+            "Invalid canonical domain"
+        )
+
+    identity = {
+        "version": "tenant_workspace_identity_v1",
+        "tenant_id": tenant_id,
+        "domain": canonical_domain,
+    }
+
+    encoded = json.dumps(
+        identity,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+
+    return (
+        "ws_tenant_"
+        + hashlib.sha256(encoded).hexdigest()
+    )
+
+
+def require_legacy_workspace_not_tenant_owned_v1(
+    *,
+    workspace_id: str,
+    data_root: Path,
+) -> None:
+    """Prevent the legacy domain-only pathway from reusing
+    tenant-scoped private workspaces.
+    """
+
+    import json
+
+    if workspace_id.startswith("ws_tenant_"):
+        raise WorkspaceIdentityConflict(
+            "Tenant workspace requires customer authorization"
+        )
+
+    root = Path(data_root)
+
+    directory = root / "workspaces" / workspace_id
+
+    for name in (
+        "workspace_identity_claim.json",
+        "workspace_profile.json",
+    ):
+
+        path = directory / name
+
+        if not path.exists():
+            continue
+
+        try:
+
+            document = json.loads(
+                path.read_text(encoding="utf-8-sig")
+            )
+
+        except (OSError, ValueError) as exc:
+
+            raise WorkspaceIdentityConflict(
+                "Workspace ownership evidence unavailable"
+            ) from exc
+
+        if not isinstance(document, dict):
+
+            raise WorkspaceIdentityConflict(
+                "Invalid workspace ownership evidence"
+            )
+
+        if (
+            "tenant_id" in document
+            or document.get("ownership_scope")
+                == "tenant"
+        ):
+
+            raise WorkspaceIdentityConflict(
+                "Tenant workspace requires customer authorization"
+            )

@@ -22,6 +22,11 @@ Parameters:
     Description: Frozen Development WebAuthn relying-party ID
     Default: auth.dev.linkcraftor.com
 
+  CustomDomainCertificateArn:
+    Type: String
+    Description: ACM certificate ARN in us-east-1 for the Development Cognito custom domain
+    Default: arn:aws:acm:us-east-1:569539927870:certificate/9f94bde3-ed87-4e4d-a61a-f1286c766d1b
+
 Resources:
   DevelopmentUserPool:
     Type: AWS::Cognito::UserPool
@@ -146,6 +151,19 @@ Resources:
       Domain: !Ref ManagedDomainPrefix
       UserPoolId: !Ref DevelopmentUserPool
       ManagedLoginVersion: 2
+
+  DevelopmentCustomDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    DependsOn:
+      - DevelopmentManagedDomain
+    Properties:
+      Domain: !Ref PasskeyRelyingPartyId
+      UserPoolId: !Ref DevelopmentUserPool
+      ManagedLoginVersion: 2
+      CustomDomainConfig:
+        CertificateArn: !Ref CustomDomainCertificateArn
 
   DevelopmentManagedLoginBranding:
     Type: AWS::Cognito::ManagedLoginBranding

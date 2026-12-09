@@ -1,0 +1,3539 @@
+========================================================================
+MODULE: backend.server.universal_unified_content_document.uucd_engine_v1
+FUNCTION: resolve_physical_canonical_identity_v1
+SIGNATURE: (*, project_root, workspace_id, source_type, source_record_id, content_hash)
+========================================================================
+def resolve_physical_canonical_identity_v1(
+    *,
+    project_root,
+    workspace_id,
+    source_type,
+    source_record_id,
+    content_hash,
+):
+    """Resolve canonical identity using registry and physical evidence.
+
+    Read-only authority. The operational caller must hold the
+    applicable transaction lock through resolution and convergence.
+    This function does not grant authorization or commit versions.
+    """
+    from pathlib import Path
+
+    from backend.server.stores import (
+        source_lifecycle_control as lifecycle,
+    )
+
+    from backend.server.universal_unified_content_document import (
+        uucd_persistence_v1 as persistence,
+    )
+
+    from backend.server.pipelines.upload_document.upload_recovery_journal_store import (
+        _require_safe_recovery_journal_path_v1,
+    )
+
+    root = _require_safe_recovery_journal_path_v1(
+        Path(project_root),
+        directory=True,
+    )
+
+    if not (root / "backend/server/main.py").is_file():
+        raise ValueError("INVALID_CANONICAL_PROJECT_ROOT")
+
+    workspace_id = persistence._require_workspace_id(
+        workspace_id
+    )
+
+    expected_registry_path = (
+        root
+        / "backend/server/data/source_lifecycle_control"
+        / workspace_id
+        / ("source_lifecycle_control_" + workspace_id + ".json")
+    )
+
+    registry_path = lifecycle.lifecycle_control_path(
+        workspace_id
+    ).absolute()
+
+    if registry_path != expected_registry_path:
+        raise ValueError("CANONICAL_REGISTRY_ROOT_CONFLICT")
+
+    _require_safe_recovery_journal_path_v1(
+        registry_path,
+        allow_missing=True,
+    )
+
+    registry = lifecycle.load_lifecycle_control(
+        workspace_id
+    )
+
+    if registry.get("workspace_id") != workspace_id:
+        raise ValueError("CANONICAL_REGISTRY_WORKSPACE_CONFLICT")
+
+    sources = registry.get("sources")
+
+    if not isinstance(sources, dict):
+        raise ValueError("INVALID_CANONICAL_SOURCE_REGISTRY")
+
+    key = lifecycle._source_key(
+        source_type,
+        source_record_id,
+    )
+
+    source = sources.get(key)
+
+    if key in sources and not isinstance(source, dict):
+        raise ValueError("INVALID_REGISTERED_SOURCE")
+
+    if source is not None:
+        if source.get("source_key") != key:
+            raise ValueError("CANONICAL_SOURCE_KEY_CONFLICT")
+
+    identity = {
+        "workspace_id": workspace_id,
+        "source_type": source_type,
+        "source_record_id": source_record_id,
+    }
+
+    resolved = resolve_canonical_version_identity_v1(
+        **identity,
+        content_hash=content_hash,
+        registered_source=source,
+    )
+
+    proposed_id = resolved["document_id"]
+    legacy_id = _stable_document_id(**identity)
+
+    def inspect_physical(document_id):
+
+        ref = _stable_content_ref(
+            workspace_id=workspace_id,
+            document_id=document_id,
+        )
+
+        target = persistence._resolve_canonical_uucd_path(
+            project_root=root,
+            workspace_id=workspace_id,
+            document_id=document_id,
+            supplied_content_ref=ref,
+        )
+
+        if not target.exists():
+            return None
+
+        record = persistence._load_existing_record(target)
+
+        if not isinstance(record, dict):
+            raise ValueError("INVALID_PHYSICAL_CANONICAL_RECORD")
+
+        expected = {
+            "workspace_id": workspace_id,
+            "source_type": source_type,
+            "source_id": source_record_id,
+            "document_id": document_id,
+            "content_ref": ref,
+        }
+
+        if any(
+            record.get(field) != value
+            for field, value in expected.items()
+        ):
+            raise ValueError("PHYSICAL_CANONICAL_IDENTITY_CONFLICT")
+
+        stored_hash = lifecycle._validate_version_content_hash_v1(
+            record.get("content_hash")
+        )
+
+        if record.get("schema_version") != "universal_unified_content_document_v2":
+            raise ValueError("INVALID_PHYSICAL_CANONICAL_SCHEMA")
+
+        if record.get("body_status") != "STORED_AND_VERIFIED":
+            raise ValueError("PHYSICAL_CANONICAL_BODY_UNVERIFIED")
+
+        information = record.get("persistence")
+
+        if (
+            not isinstance(information, dict)
+            or information.get("persistence_status")
+            != "PERSISTED_AND_VERIFIED"
+            or information.get("content_body_stored_here")
+            is not False
+            or "content_body" in record
+        ):
+            raise ValueError("PHYSICAL_CANONICAL_PERSISTENCE_UNVERIFIED")
+
+        handoff = record.get("handoff")
+
+        if (
+            not isinstance(handoff, dict)
+            or handoff.get("uucd_persisted") is not True
+            or handoff.get("body_store_verified") is not True
+        ):
+            raise ValueError("PHYSICAL_CANONICAL_HANDOFF_UNVERIFIED")
+
+        body_ref = record.get("body_ref")
+
+        if not isinstance(body_ref, str) or not body_ref.strip():
+            raise ValueError("PHYSICAL_CANONICAL_BODY_REFERENCE_MISSING")
+
+        relative = Path(body_ref)
+
+        if (
+            relative.is_absolute()
+            or ".." in relative.parts
+            or ":" in body_ref
+            or "\\" in body_ref
+        ):
+            raise ValueError("UNSAFE_PHYSICAL_CANONICAL_BODY_REFERENCE")
+
+        expected_parent = (
+            root
+            / "backend/server/data/universal_article_body_store"
+            / workspace_id
+            / "bodies"
+        )
+
+        body_path = root / relative
+
+        if (
+            body_path.parent != expected_parent
+            or not body_path.name.endswith(
+                "_" + document_id[-12:] + ".txt"
+            )
+        ):
+            raise ValueError("PHYSICAL_CANONICAL_BODY_IDENTITY_CONFLICT")
+
+        body_path = _require_safe_recovery_journal_path_v1(
+            body_path
+        )
+
+        body_bytes = body_path.read_bytes()
+        body = body_bytes.decode("utf-8")
+
+        if compute_canonical_content_hash_v1(body) != stored_hash:
+            raise ValueError("PHYSICAL_CANONICAL_BODY_HASH_CONFLICT")
+
+        if (
+            len(body) != record.get("body_length")
+            or len(body.split()) != record.get("body_word_count")
+        ):
+            raise ValueError("PHYSICAL_CANONICAL_BODY_LENGTH_CONFLICT")
+
+        return record
+
+    def verify_candidate_ownership(document_id):
+
+        for owner_key, owner in sources.items():
+
+            if not isinstance(owner, dict):
+                raise ValueError("INVALID_CANONICAL_SOURCE_OWNER")
+
+            if owner_key == key:
+                continue
+
+            if document_id in owner.get("document_ids", []):
+                raise ValueError("CANONICAL_DOCUMENT_ALREADY_OWNED")
+
+            for version in owner.get("versions", []):
+
+                if document_id in version.get("document_ids", []):
+                    raise ValueError("CANONICAL_DOCUMENT_ALREADY_OWNED")
+
+    if resolved["disposition"] == "REGISTERED_VERSION_REUSED":
+
+        verify_candidate_ownership(proposed_id)
+
+        record = inspect_physical(proposed_id)
+
+        if record is None:
+            raise ValueError("REGISTERED_CANONICAL_RECORD_MISSING")
+
+        if record["content_hash"] != content_hash:
+            raise ValueError("REGISTERED_CANONICAL_HASH_CONFLICT")
+
+        alternate_id = _stable_version_document_id_v1(
+            **identity,
+            content_hash=content_hash,
+        )
+
+        for candidate_id in {legacy_id, alternate_id} - {proposed_id}:
+
+            alternate = inspect_physical(candidate_id)
+
+            if (
+                alternate is not None
+                and alternate["content_hash"] == content_hash
+            ):
+                raise ValueError("AMBIGUOUS_PHYSICAL_CANONICAL_VERSION")
+
+        return {
+            **resolved,
+            "content_ref": record["content_ref"],
+            "body_ref": record["body_ref"],
+            "physical_record": record,
+            "physical_verified": True,
+        }
+
+    matches = []
+
+    for document_id in dict.fromkeys(
+        (legacy_id, proposed_id)
+    ):
+
+        record = inspect_physical(document_id)
+
+        if record is None:
+            continue
+
+        if record["content_hash"] == content_hash:
+
+            verify_candidate_ownership(document_id)
+            matches.append(record)
+
+        elif document_id == proposed_id:
+            raise ValueError("PHYSICAL_VERSION_IDENTITY_CONFLICT")
+
+    if len(matches) > 1:
+        raise ValueError("AMBIGUOUS_PHYSICAL_CANONICAL_VERSION")
+
+    if matches:
+
+        record = matches[0]
+
+        lifecycle._plan_source_version_registration_v1(
+            registry=registry,
+            source_type=source_type,
+            source_id=source_record_id,
+            document_ids=[record["document_id"]],
+            content_hash=content_hash,
+        )
+
+        return {
+            "document_id": record["document_id"],
+            "content_hash": content_hash,
+            "disposition": "PHYSICAL_VERSION_RECONCILIATION_REQUIRED",
+            "content_ref": record["content_ref"],
+            "body_ref": record["body_ref"],
+            "physical_record": record,
+            "physical_verified": True,
+        }
+
+    verify_candidate_ownership(proposed_id)
+
+    lifecycle._plan_source_version_registration_v1(
+        registry=registry,
+        source_type=source_type,
+        source_id=source_record_id,
+        document_ids=[proposed_id],
+        content_hash=content_hash,
+    )
+
+    return {
+        **resolved,
+        "content_ref": _stable_content_ref(
+            workspace_id=workspace_id,
+            document_id=proposed_id,
+        ),
+        "body_ref": None,
+        "physical_record": None,
+        "physical_verified": False,
+    }
+
+
+========================================================================
+FILE: backend/server/universal_article_body_store/body_store_writer_v1.py
+SHA256: 241bb42b09b1699eedca0f7e924fd37e8298f1551ddd0b59be590b02850309bd
+========================================================================
+"""Canonical Universal Article Body Store Writer.
+
+This writer consumes one validated Universal Handoff Envelope and
+persists only the exact content body carried by body_payload.
+
+It does not:
+- persist the UUCD Record;
+- perform semantic processing;
+- create runtime jobs or queues;
+- summarize, truncate, normalize, or rewrite article content.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import tempfile
+from copy import deepcopy
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Mapping
+
+
+from backend.server.common.text_statistics import count_words
+
+from backend.server.universal_unified_content_document.uucd_engine_v1 import (
+    UUCDContractError,
+    compute_canonical_content_hash_v1,
+    validate_universal_handoff_envelope_v1,
+)
+
+
+BODY_STORE_WRITER_VERSION = (
+    "universal_article_body_store_writer_v1"
+)
+
+BODY_STORE_ROOT_RELATIVE = (
+    Path("backend")
+    / "server"
+    / "data"
+    / "universal_article_body_store"
+)
+
+WORKSPACE_PATTERN = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+)
+
+DOCUMENT_ID_PATTERN = re.compile(
+    r"^uucd_[a-f0-9]{32}$"
+)
+
+
+class BodyStoreContractError(
+    ValueError
+):
+    """Raised when a Body Store write contract is invalid."""
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(
+        timezone.utc
+    ).isoformat()
+
+
+def _require_mapping(
+    value: Any,
+    *,
+    field_name: str,
+) -> Mapping[str, Any]:
+    if not isinstance(
+        value,
+        Mapping,
+    ):
+        raise BodyStoreContractError(
+            field_name
+            + " must be a mapping."
+        )
+
+    return value
+
+
+def _require_non_empty_string(
+    value: Any,
+    *,
+    field_name: str,
+) -> str:
+    if not isinstance(
+        value,
+        str,
+    ):
+        raise BodyStoreContractError(
+            field_name
+            + " must be a string."
+        )
+
+    normalized = value.strip()
+
+    if not normalized:
+        raise BodyStoreContractError(
+            field_name
+            + " must not be empty."
+        )
+
+    return normalized
+
+
+def _count_words(
+    content_body: str,
+) -> int:
+    return count_words(
+        content_body
+    )
+
+
+def _utf8_byte_length(
+    content_body: str,
+) -> int:
+    return len(
+        content_body.encode(
+            "utf-8"
+        )
+    )
+
+
+def _sha256_bytes(
+    payload: bytes,
+) -> str:
+    return hashlib.sha256(
+        payload
+    ).hexdigest()
+
+
+def _is_inside(
+    candidate: Path,
+    parent: Path,
+) -> bool:
+    try:
+        candidate.relative_to(
+            parent
+        )
+
+        return True
+
+    except ValueError:
+        return False
+
+
+def _reject_body_path_redirection_v1(
+    *,
+    project_root: Path,
+    candidate: Path,
+) -> None:
+    """Reject lexical path escapes and filesystem redirection."""
+    import stat
+
+    root = Path(project_root)
+    supplied = Path(candidate)
+
+    if not supplied.is_absolute():
+        supplied = root / supplied
+
+    if ".." in supplied.parts:
+        raise BodyStoreContractError(
+            "Body Store parent traversal is prohibited."
+        )
+
+    try:
+        relative = supplied.relative_to(root)
+    except ValueError as exc:
+        raise BodyStoreContractError(
+            "Body Store path escapes the project root."
+        ) from exc
+
+    current = root
+
+    for component in relative.parts:
+
+        current = current / component
+
+        try:
+            metadata = current.lstat()
+
+        except FileNotFoundError:
+            continue
+
+        except OSError as exc:
+            raise BodyStoreContractError(
+                "Body Store path could not be safely inspected."
+            ) from exc
+
+        attributes = getattr(
+            metadata,
+            "st_file_attributes",
+            0,
+        )
+
+        reparse_flag = getattr(
+            stat,
+            "FILE_ATTRIBUTE_REPARSE_POINT",
+            0x400,
+        )
+
+        if (
+            stat.S_ISLNK(metadata.st_mode)
+            or bool(attributes & reparse_flag)
+        ):
+            raise BodyStoreContractError(
+                "Body Store symbolic links and filesystem "
+                "reparse points are prohibited."
+            )
+
+
+def _canonical_body_ref(
+    *,
+    project_root: Path,
+    workspace_id: str,
+    supplied_body_ref: str,
+) -> tuple[Path, Path]:
+
+    project_root_resolved = project_root.resolve()
+
+    expected_root = (
+        project_root_resolved
+        / BODY_STORE_ROOT_RELATIVE
+        / workspace_id
+        / "bodies"
+    )
+
+    _reject_body_path_redirection_v1(
+        project_root=project_root_resolved,
+        candidate=expected_root,
+    )
+
+    supplied_path = Path(supplied_body_ref)
+
+    if not supplied_path.is_absolute():
+        supplied_path = (
+            project_root_resolved / supplied_path
+        )
+
+    _reject_body_path_redirection_v1(
+        project_root=project_root_resolved,
+        candidate=supplied_path,
+    )
+
+    canonical_store_root = (
+        project_root_resolved
+        / BODY_STORE_ROOT_RELATIVE
+    ).resolve()
+
+    workspace_body_root = (
+        canonical_store_root
+        / workspace_id
+        / "bodies"
+    ).resolve()
+
+    resolved_body_path = supplied_path.resolve()
+
+    if not _is_inside(
+        resolved_body_path,
+        workspace_body_root,
+    ):
+        raise BodyStoreContractError(
+            "body_ref escapes the canonical workspace Body Store."
+        )
+
+    if resolved_body_path.parent != workspace_body_root:
+        raise BodyStoreContractError(
+            "body_ref must point directly inside "
+            "the workspace bodies directory."
+        )
+
+    if resolved_body_path.suffix.casefold() != ".txt":
+        raise BodyStoreContractError(
+            "Body Store files must use the .txt extension."
+        )
+
+    return workspace_body_root, resolved_body_path
+
+
+def _validate_body_payload(
+    envelope: Mapping[str, Any],
+    *,
+    project_root: Path,
+) -> dict[str, Any]:
+    try:
+        validate_universal_handoff_envelope_v1(
+            envelope
+        )
+
+    except UUCDContractError as exc:
+        raise BodyStoreContractError(
+            "Universal Handoff Envelope validation failed: "
+            + str(
+                exc
+            )
+        ) from exc
+
+    envelope_mapping = _require_mapping(
+        envelope,
+        field_name="envelope",
+    )
+
+    uucd_record = _require_mapping(
+        envelope_mapping.get(
+            "uucd_record"
+        ),
+        field_name="uucd_record",
+    )
+
+    body_payload = _require_mapping(
+        envelope_mapping.get(
+            "body_payload"
+        ),
+        field_name="body_payload",
+    )
+
+    binding = _require_mapping(
+        envelope_mapping.get(
+            "binding"
+        ),
+        field_name="binding",
+    )
+
+    workspace_id = _require_non_empty_string(
+        body_payload.get(
+            "workspace_id"
+        ),
+        field_name="body_payload.workspace_id",
+    )
+
+    if not WORKSPACE_PATTERN.fullmatch(
+        workspace_id
+    ):
+        raise BodyStoreContractError(
+            "workspace_id contains invalid characters."
+        )
+
+    document_id = _require_non_empty_string(
+        body_payload.get(
+            "document_id"
+        ),
+        field_name="body_payload.document_id",
+    )
+
+    if not DOCUMENT_ID_PATTERN.fullmatch(
+        document_id
+    ):
+        raise BodyStoreContractError(
+            "document_id does not match the canonical UUCD format."
+        )
+
+    source_type = _require_non_empty_string(
+        body_payload.get(
+            "source_type"
+        ),
+        field_name="body_payload.source_type",
+    )
+
+    content_body = body_payload.get(
+        "content_body"
+    )
+
+    if not isinstance(
+        content_body,
+        str,
+    ):
+        raise BodyStoreContractError(
+            "body_payload.content_body must be a string."
+        )
+
+    if not content_body:
+        raise BodyStoreContractError(
+            "body_payload.content_body must not be empty."
+        )
+
+    content_encoding = _require_non_empty_string(
+        body_payload.get(
+            "content_encoding"
+        ),
+        field_name="body_payload.content_encoding",
+    ).casefold()
+
+    if content_encoding not in {
+        "utf-8",
+        "utf8",
+    }:
+        raise BodyStoreContractError(
+            "Only UTF-8 body payloads are supported."
+        )
+
+    supplied_content_hash = (
+        _require_non_empty_string(
+            body_payload.get(
+                "content_hash"
+            ),
+            field_name="body_payload.content_hash",
+        )
+    )
+
+    calculated_content_hash = (
+        compute_canonical_content_hash_v1(
+            content_body
+        )
+    )
+
+    if (
+        supplied_content_hash
+        != calculated_content_hash
+    ):
+        raise BodyStoreContractError(
+            "Body payload content_hash does not match content_body."
+        )
+
+    supplied_body_length = (
+        body_payload.get(
+            "body_length"
+        )
+    )
+
+    if (
+        not isinstance(
+            supplied_body_length,
+            int,
+        )
+        or supplied_body_length
+        != len(
+            content_body
+        )
+    ):
+        raise BodyStoreContractError(
+            "Body payload body_length is invalid."
+        )
+
+    supplied_word_count = (
+        body_payload.get(
+            "body_word_count"
+        )
+    )
+
+    calculated_word_count = (
+        _count_words(
+            content_body
+        )
+    )
+
+    if (
+        not isinstance(
+            supplied_word_count,
+            int,
+        )
+        or supplied_word_count
+        != calculated_word_count
+    ):
+        raise BodyStoreContractError(
+            "Body payload body_word_count is invalid."
+        )
+
+    body_ref = _require_non_empty_string(
+        body_payload.get(
+            "body_ref"
+        ),
+        field_name="body_payload.body_ref",
+    )
+
+    (
+        workspace_body_root,
+        body_path,
+    ) = _canonical_body_ref(
+        project_root=project_root,
+        workspace_id=workspace_id,
+        supplied_body_ref=body_ref,
+    )
+
+    if (
+        uucd_record.get(
+            "body_status"
+        )
+        != "PENDING_BODY_STORE_WRITE"
+    ):
+        raise BodyStoreContractError(
+            "UUCD Record is not pending a Body Store write."
+        )
+
+    if (
+        uucd_record.get(
+            "handoff",
+            {},
+        ).get(
+            "eligible_for_body_store"
+        )
+        is not True
+    ):
+        raise BodyStoreContractError(
+            "UUCD Record is not eligible for the Body Store."
+        )
+
+    if (
+        envelope_mapping.get(
+            "envelope_status"
+        )
+        != "READY_FOR_BODY_STORE"
+    ):
+        raise BodyStoreContractError(
+            "Envelope status is not READY_FOR_BODY_STORE."
+        )
+
+    if (
+        binding.get(
+            "binding_status"
+        )
+        != "BOUND_AND_VERIFIED"
+    ):
+        raise BodyStoreContractError(
+            "Envelope binding is not verified."
+        )
+
+    return {
+        "uucd_record":
+            uucd_record,
+
+        "body_payload":
+            body_payload,
+
+        "binding":
+            binding,
+
+        "workspace_id":
+            workspace_id,
+
+        "document_id":
+            document_id,
+
+        "source_type":
+            source_type,
+
+        "content_body":
+            content_body,
+
+        "content_hash":
+            calculated_content_hash,
+
+        "body_length":
+            supplied_body_length,
+
+        "body_word_count":
+            calculated_word_count,
+
+        "body_byte_length":
+            _utf8_byte_length(
+                content_body
+            ),
+
+        "body_ref":
+            body_ref,
+
+        "workspace_body_root":
+            workspace_body_root,
+
+        "body_path":
+            body_path,
+    }
+
+
+def _write_body_atomically(
+    *,
+    body_path: Path,
+    content_body: str,
+) -> None:
+    body_path.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    temporary_path: Path | None = None
+
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="",
+            delete=False,
+            dir=str(
+                body_path.parent
+            ),
+            prefix=(
+                "."
+                + body_path.name
+                + "."
+            ),
+            suffix=".tmp",
+        ) as temporary_file:
+            temporary_file.write(
+                content_body
+            )
+
+            temporary_file.flush()
+
+            os.fsync(
+                temporary_file.fileno()
+            )
+
+            temporary_path = Path(
+                temporary_file.name
+            )
+
+        os.replace(
+            temporary_path,
+            body_path,
+        )
+
+        temporary_path = None
+
+    finally:
+        if (
+            temporary_path is not None
+            and temporary_path.exists()
+        ):
+            temporary_path.unlink()
+
+
+def write_verified_body_from_envelope_v1(
+    envelope: Mapping[str, Any],
+    *,
+    project_root: str | Path,
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    """Persist and verify one exact body from a handoff envelope.
+
+    The returned finalized_uucd_record exists only in memory. This
+    function does not persist the UUCD Record.
+    """
+
+    root = Path(
+        project_root
+    ).resolve()
+
+    validated = _validate_body_payload(
+        envelope,
+        project_root=root,
+    )
+
+    body_path: Path = validated[
+        "body_path"
+    ]
+
+    expected_body = validated[
+        "content_body"
+    ]
+
+    expected_hash = validated[
+        "content_hash"
+    ]
+
+    expected_length = validated[
+        "body_length"
+    ]
+
+    expected_word_count = validated[
+        "body_word_count"
+    ]
+
+    expected_byte_length = validated[
+        "body_byte_length"
+    ]
+
+    existing_file_action = (
+        "CREATED"
+    )
+
+    if body_path.exists():
+        existing_bytes = (
+            body_path.read_bytes()
+        )
+
+        existing_hash = (
+            _sha256_bytes(
+                existing_bytes
+            )
+        )
+
+        expected_bytes = (
+            expected_body.encode(
+                "utf-8"
+            )
+        )
+
+        if existing_bytes == expected_bytes:
+            existing_file_action = (
+                "EXISTING_IDENTICAL_REUSED"
+            )
+
+        elif not overwrite:
+            raise BodyStoreContractError(
+                "A different body already exists at body_ref."
+            )
+
+        else:
+            existing_file_action = (
+                "OVERWRITTEN"
+            )
+
+    if (
+        existing_file_action
+        != "EXISTING_IDENTICAL_REUSED"
+    ):
+        _write_body_atomically(
+            body_path=body_path,
+            content_body=expected_body,
+        )
+
+    if not body_path.is_file():
+        raise BodyStoreContractError(
+            "Body Store write did not create the expected file."
+        )
+
+    stored_bytes = (
+        body_path.read_bytes()
+    )
+
+    try:
+        stored_body = (
+            stored_bytes.decode(
+                "utf-8"
+            )
+        )
+
+    except UnicodeDecodeError as exc:
+        raise BodyStoreContractError(
+            "Stored body is not valid UTF-8."
+        ) from exc
+
+    stored_hash = (
+        _sha256_bytes(
+            stored_bytes
+        )
+    )
+
+    stored_character_length = len(
+        stored_body
+    )
+
+    stored_byte_length = len(
+        stored_bytes
+    )
+
+    stored_word_count = (
+        _count_words(
+            stored_body
+        )
+    )
+
+    exact_content_match = (
+        stored_body
+        == expected_body
+    )
+
+    hash_verified = (
+        stored_hash
+        == expected_hash
+    )
+
+    character_length_verified = (
+        stored_character_length
+        == expected_length
+    )
+
+    byte_length_verified = (
+        stored_byte_length
+        == expected_byte_length
+    )
+
+    word_count_verified = (
+        stored_word_count
+        == expected_word_count
+    )
+
+    if not all(
+        (
+            exact_content_match,
+            hash_verified,
+            character_length_verified,
+            byte_length_verified,
+            word_count_verified,
+        )
+    ):
+        raise BodyStoreContractError(
+            "Stored body failed post-write verification."
+        )
+
+    finalized_uucd_record = deepcopy(
+        dict(
+            validated[
+                "uucd_record"
+            ]
+        )
+    )
+
+    finalized_uucd_record[
+        "body_status"
+    ] = "STORED_AND_VERIFIED"
+
+    finalized_uucd_record[
+        "metadata"
+    ] = deepcopy(
+        dict(
+            finalized_uucd_record.get(
+                "metadata"
+            )
+            or {}
+        )
+    )
+
+    finalized_uucd_record[
+        "metadata"
+    ].update(
+        {
+            "body_store_writer_version":
+                BODY_STORE_WRITER_VERSION,
+
+            "body_store_write_verified":
+                True,
+
+            "body_store_write_timestamp":
+                _utc_now_iso(),
+
+            "persistence_status":
+                "READY_FOR_UUCD_PERSISTENCE",
+        }
+    )
+
+    finalized_uucd_record[
+        "handoff"
+    ] = deepcopy(
+        dict(
+            finalized_uucd_record.get(
+                "handoff"
+            )
+            or {}
+        )
+    )
+
+    finalized_uucd_record[
+        "handoff"
+    ].update(
+        {
+            "next_stage":
+                "uucd_persistence",
+
+            "eligible_for_body_store":
+                False,
+
+            "eligible_for_uucd_persistence":
+                True,
+
+            "body_store_verified":
+                True,
+        }
+    )
+
+    write_certificate = {
+        "certificate_schema_version":
+            "body_store_write_certificate_v1",
+
+        "writer_version":
+            BODY_STORE_WRITER_VERSION,
+
+        "certificate_status":
+            "CERTIFIED",
+
+        "document_id":
+            validated[
+                "document_id"
+            ],
+
+        "workspace_id":
+            validated[
+                "workspace_id"
+            ],
+
+        "source_type":
+            validated[
+                "source_type"
+            ],
+
+        "body_ref":
+            validated[
+                "body_ref"
+            ],
+
+        "stored_path":
+            str(
+                body_path
+            ),
+
+        "content_hash":
+            expected_hash,
+
+        "body_length":
+            expected_length,
+
+        "body_byte_length":
+            expected_byte_length,
+
+        "body_word_count":
+            expected_word_count,
+
+        "binding_hash":
+            validated[
+                "binding"
+            ][
+                "binding_hash"
+            ],
+
+        "existing_file_action":
+            existing_file_action,
+
+        "exact_content_match":
+            exact_content_match,
+
+        "hash_verified":
+            hash_verified,
+
+        "character_length_verified":
+            character_length_verified,
+
+        "byte_length_verified":
+            byte_length_verified,
+
+        "word_count_verified":
+            word_count_verified,
+
+        "written_at":
+            _utc_now_iso(),
+
+        "uucd_record_persisted":
+            False,
+
+        "runtime_executed":
+            False,
+
+        "semantic_processing_performed":
+            False,
+    }
+
+    return {
+        "write_status":
+            "STORED_AND_VERIFIED",
+
+        "body_path":
+            str(
+                body_path
+            ),
+
+        "write_certificate":
+            write_certificate,
+
+        "finalized_uucd_record":
+            finalized_uucd_record,
+    }
+
+
+
+========================================================================
+FILE: backend/server/universal_unified_content_document/uucd_persistence_v1.py
+SHA256: 4ccac5961e6ce5a4df8d803c2e53349b7738b7742f276a91f2f73500b751cbdb
+========================================================================
+"""Canonical per-document UUCD persistence v1.
+
+Responsibility
+--------------
+Persist exactly one finalized UUCD Record after the Universal Article
+Body Store has independently verified the corresponding article body.
+
+Canonical order:
+
+    UUCD Engine
+        ->
+    Universal Handoff Envelope
+        ->
+    Body Store Writer
+        ->
+    body STORED_AND_VERIFIED
+        ->
+    finalized_uucd_record
+        ->
+    READY_FOR_UUCD_PERSISTENCE
+        ->
+    persist_finalized_uucd_v1()
+        ->
+    canonical per-document UUCD JSON
+
+This component does not:
+- build UUCD Records;
+- write article body content;
+- accept content_body inside a UUCD Record;
+- execute runtime jobs;
+- create queue jobs;
+- perform semantic processing;
+- manage lifecycle deletion/archive/purge;
+- recreate the retired workspace-level aggregate UUCD store.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import tempfile
+
+from copy import deepcopy
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Mapping
+
+
+from backend.server.universal_article_body_store.body_store_repository_v1 import (
+    verify_body,
+)
+
+from backend.server.universal_unified_content_document.uucd_engine_v1 import (
+    REQUIRED_UUCD_RECORD_FIELDS,
+    UUCD_SCHEMA_VERSION,
+)
+
+
+UUCD_PERSISTENCE_VERSION = (
+    "uucd_persistence_v1"
+)
+
+UUCD_PERSISTENCE_SCHEMA_VERSION = (
+    "uucd_persistence_record_v1"
+)
+
+UUCD_PERSISTENCE_CERTIFICATE_SCHEMA_VERSION = (
+    "uucd_persistence_certificate_v1"
+)
+
+UUCD_STORE_ROOT_RELATIVE = (
+    Path("backend")
+    / "server"
+    / "data"
+    / "universal_unified_content_documents"
+)
+
+WORKSPACE_ID_PATTERN = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+)
+
+DOCUMENT_ID_PATTERN = re.compile(
+    r"^uucd_[a-f0-9]{32}$"
+)
+
+SHA256_PATTERN = re.compile(
+    r"^[a-f0-9]{64}$"
+)
+
+
+class UUCDPersistenceError(RuntimeError):
+    """Base error for canonical UUCD persistence."""
+
+
+class UUCDPersistenceContractError(
+    UUCDPersistenceError
+):
+    """Raised when the finalized UUCD input violates the contract."""
+
+
+class UUCDPersistencePathError(
+    UUCDPersistenceError
+):
+    """Raised when a UUCD persistence path is not canonical."""
+
+
+class UUCDPersistenceConflictError(
+    UUCDPersistenceError
+):
+    """Raised when different content already occupies content_ref."""
+
+
+class UUCDPersistenceVerificationError(
+    UUCDPersistenceError
+):
+    """Raised when persisted-record verification fails."""
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(
+        timezone.utc
+    ).isoformat()
+
+
+def _require_mapping(
+    value: Any,
+    *,
+    field_name: str,
+) -> Mapping[str, Any]:
+
+    if not isinstance(
+        value,
+        Mapping,
+    ):
+        raise UUCDPersistenceContractError(
+            f"{field_name} must be a mapping."
+        )
+
+    return value
+
+
+def _require_non_empty_string(
+    value: Any,
+    *,
+    field_name: str,
+) -> str:
+
+    if not isinstance(
+        value,
+        str,
+    ):
+        raise UUCDPersistenceContractError(
+            f"{field_name} must be a string."
+        )
+
+    normalized = value.strip()
+
+    if not normalized:
+        raise UUCDPersistenceContractError(
+            f"{field_name} must not be empty."
+        )
+
+    return normalized
+
+
+def _require_positive_int(
+    value: Any,
+    *,
+    field_name: str,
+) -> int:
+
+    if (
+        not isinstance(
+            value,
+            int,
+        )
+        or isinstance(
+            value,
+            bool,
+        )
+        or value <= 0
+    ):
+        raise UUCDPersistenceContractError(
+            f"{field_name} must be a positive integer."
+        )
+
+    return value
+
+
+def _require_workspace_id(
+    value: Any,
+) -> str:
+
+    workspace_id = _require_non_empty_string(
+        value,
+        field_name="workspace_id",
+    )
+
+    if not WORKSPACE_ID_PATTERN.fullmatch(
+        workspace_id
+    ):
+        raise UUCDPersistenceContractError(
+            "workspace_id is invalid."
+        )
+
+    return workspace_id
+
+
+def _require_document_id(
+    value: Any,
+) -> str:
+
+    document_id = _require_non_empty_string(
+        value,
+        field_name="document_id",
+    )
+
+    if not DOCUMENT_ID_PATTERN.fullmatch(
+        document_id
+    ):
+        raise UUCDPersistenceContractError(
+            "document_id is not a canonical UUCD identifier."
+        )
+
+    return document_id
+
+
+def _require_sha256(
+    value: Any,
+    *,
+    field_name: str,
+) -> str:
+
+    digest = _require_non_empty_string(
+        value,
+        field_name=field_name,
+    ).casefold()
+
+    if not SHA256_PATTERN.fullmatch(
+        digest
+    ):
+        raise UUCDPersistenceContractError(
+            f"{field_name} must be a SHA-256 digest."
+        )
+
+    return digest
+
+
+def _project_root(project_root: str | Path) -> Path:
+    root = _require_safe_uucd_persistence_path_v1(Path(project_root), directory=True)
+    if not root.exists():
+        raise UUCDPersistencePathError('project_root does not exist.')
+    if not root.is_dir():
+        raise UUCDPersistencePathError('project_root must be a directory.')
+    return root
+
+
+def _is_inside(
+    child: Path,
+    parent: Path,
+) -> bool:
+
+    try:
+        child.relative_to(
+            parent
+        )
+        return True
+
+    except ValueError:
+        return False
+
+
+def canonical_uucd_content_ref_v1(
+    *,
+    workspace_id: str,
+    document_id: str,
+) -> str:
+    """Return canonical project-relative per-document UUCD content_ref."""
+
+    workspace = _require_workspace_id(
+        workspace_id
+    )
+
+    document = _require_document_id(
+        document_id
+    )
+
+    return (
+        UUCD_STORE_ROOT_RELATIVE
+        / workspace
+        / "documents"
+        / f"{document}.json"
+    ).as_posix()
+
+
+def _resolve_canonical_uucd_path(*, project_root: Path, workspace_id: str, document_id: str, supplied_content_ref: Any) -> Path:
+    content_ref = _require_non_empty_string(supplied_content_ref, field_name='content_ref')
+    normalized_supplied = content_ref.replace('\\', '/')
+    expected_ref = canonical_uucd_content_ref_v1(workspace_id=workspace_id, document_id=document_id)
+    if normalized_supplied != expected_ref:
+        raise UUCDPersistencePathError('content_ref does not match the canonical per-document UUCD path.')
+    supplied = Path(normalized_supplied)
+    if supplied.is_absolute():
+        raise UUCDPersistencePathError('content_ref must be project-relative.')
+    store_root = _require_safe_uucd_persistence_path_v1(
+        project_root / UUCD_STORE_ROOT_RELATIVE,
+        directory=True,
+        allow_missing=True,
+    )
+    workspace_root = _require_safe_uucd_persistence_path_v1(
+        store_root / workspace_id / 'documents',
+        directory=True,
+        allow_missing=True,
+    )
+    target_path = _require_safe_uucd_persistence_path_v1(
+        project_root / supplied, allow_missing=True
+    )
+    if not _is_inside(workspace_root, store_root):
+        raise UUCDPersistencePathError('Workspace UUCD root escapes the canonical store.')
+    if not _is_inside(target_path, workspace_root):
+        raise UUCDPersistencePathError('content_ref escapes the canonical workspace UUCD directory.')
+    if target_path.parent != workspace_root:
+        raise UUCDPersistencePathError('UUCD JSON must be stored directly inside the workspace documents directory.')
+    if target_path.suffix.casefold() != '.json':
+        raise UUCDPersistencePathError('Canonical UUCD files must use .json.')
+    if target_path.name != f'{document_id}.json':
+        raise UUCDPersistencePathError('Canonical UUCD filename must match document_id.')
+    return target_path
+
+
+def _canonical_json_bytes(
+    payload: Mapping[str, Any],
+) -> bytes:
+
+    try:
+        text = json.dumps(
+            payload,
+            ensure_ascii=False,
+            indent=2,
+            sort_keys=True,
+        )
+
+    except (
+        TypeError,
+        ValueError,
+    ) as exc:
+
+        raise UUCDPersistenceContractError(
+            "UUCD Record is not JSON serializable."
+        ) from exc
+
+    return (
+        text
+        + "\n"
+    ).encode(
+        "utf-8"
+    )
+
+
+def _canonical_fingerprint(
+    payload: Mapping[str, Any],
+) -> str:
+
+    compact = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(
+            ",",
+            ":",
+        ),
+    ).encode(
+        "utf-8"
+    )
+
+    return hashlib.sha256(
+        compact
+    ).hexdigest()
+
+
+def _validate_finalized_record(
+    finalized_uucd_record: Mapping[str, Any],
+) -> dict[str, Any]:
+
+    record = deepcopy(
+        dict(
+            finalized_uucd_record
+        )
+    )
+
+    missing = sorted(
+        REQUIRED_UUCD_RECORD_FIELDS
+        - set(
+            record
+        )
+    )
+
+    if missing:
+        raise UUCDPersistenceContractError(
+            "Finalized UUCD Record is missing required fields: "
+            + ", ".join(
+                missing
+            )
+        )
+
+    if "content_body" in record:
+        raise UUCDPersistenceContractError(
+            "Finalized UUCD Record must not contain content_body."
+        )
+
+    if record.get(
+        "schema_version"
+    ) != UUCD_SCHEMA_VERSION:
+        raise UUCDPersistenceContractError(
+            "Finalized UUCD Record schema_version is invalid."
+        )
+
+    workspace_id = _require_workspace_id(
+        record.get(
+            "workspace_id"
+        )
+    )
+
+    document_id = _require_document_id(
+        record.get(
+            "document_id"
+        )
+    )
+
+    content_hash = _require_sha256(
+        record.get(
+            "content_hash"
+        ),
+        field_name="content_hash",
+    )
+
+    body_ref = _require_non_empty_string(
+        record.get(
+            "body_ref"
+        ),
+        field_name="body_ref",
+    )
+
+    content_ref = _require_non_empty_string(
+        record.get(
+            "content_ref"
+        ),
+        field_name="content_ref",
+    )
+
+    body_length = _require_positive_int(
+        record.get(
+            "body_length"
+        ),
+        field_name="body_length",
+    )
+
+    body_word_count = _require_positive_int(
+        record.get(
+            "body_word_count"
+        ),
+        field_name="body_word_count",
+    )
+
+    if record.get(
+        "body_status"
+    ) != "STORED_AND_VERIFIED":
+        raise UUCDPersistenceContractError(
+            "body_status must be STORED_AND_VERIFIED before UUCD persistence."
+        )
+
+    metadata = _require_mapping(
+        record.get(
+            "metadata"
+        ),
+        field_name="metadata",
+    )
+
+    if metadata.get(
+        "body_store_write_verified"
+    ) is not True:
+        raise UUCDPersistenceContractError(
+            "metadata.body_store_write_verified must be true."
+        )
+
+    if metadata.get(
+        "persistence_status"
+    ) != "READY_FOR_UUCD_PERSISTENCE":
+        raise UUCDPersistenceContractError(
+            "metadata.persistence_status must be READY_FOR_UUCD_PERSISTENCE."
+        )
+
+    handoff = _require_mapping(
+        record.get(
+            "handoff"
+        ),
+        field_name="handoff",
+    )
+
+    if handoff.get(
+        "next_stage"
+    ) != "uucd_persistence":
+        raise UUCDPersistenceContractError(
+            "handoff.next_stage must be uucd_persistence."
+        )
+
+    if handoff.get(
+        "eligible_for_uucd_persistence"
+    ) is not True:
+        raise UUCDPersistenceContractError(
+            "handoff.eligible_for_uucd_persistence must be true."
+        )
+
+    if handoff.get(
+        "body_store_verified"
+    ) is not True:
+        raise UUCDPersistenceContractError(
+            "handoff.body_store_verified must be true."
+        )
+
+    return {
+        "record":
+            record,
+
+        "workspace_id":
+            workspace_id,
+
+        "document_id":
+            document_id,
+
+        "content_hash":
+            content_hash,
+
+        "content_ref":
+            content_ref,
+
+        "body_ref":
+            body_ref,
+
+        "body_length":
+            body_length,
+
+        "body_word_count":
+            body_word_count,
+
+        "input_record_sha256":
+            _canonical_fingerprint(
+                record
+            ),
+    }
+
+
+def _verify_body_prerequisite(
+    *,
+    project_root: Path,
+    validated: Mapping[str, Any],
+) -> dict[str, Any]:
+
+    try:
+        verification = verify_body(
+            project_root=project_root,
+            workspace_id=validated[
+                "workspace_id"
+            ],
+            body_ref=validated[
+                "body_ref"
+            ],
+            expected_content_hash=validated[
+                "content_hash"
+            ],
+            expected_body_length=validated[
+                "body_length"
+            ],
+            expected_body_word_count=validated[
+                "body_word_count"
+            ],
+        )
+
+    except Exception as exc:
+        raise UUCDPersistenceVerificationError(
+            "Body Store prerequisite verification failed."
+        ) from exc
+
+    if not isinstance(
+        verification,
+        Mapping,
+    ):
+        raise UUCDPersistenceVerificationError(
+            "Body Store verification did not return a mapping."
+        )
+
+    if verification.get(
+        "verification_status"
+    ) != "VERIFIED":
+        raise UUCDPersistenceVerificationError(
+            "Body Store did not return VERIFIED."
+        )
+
+    if verification.get(
+        "content_hash"
+    ) != validated[
+        "content_hash"
+    ]:
+        raise UUCDPersistenceVerificationError(
+            "Verified body content_hash does not match the finalized UUCD Record."
+        )
+
+    if verification.get(
+        "body_length"
+    ) != validated[
+        "body_length"
+    ]:
+        raise UUCDPersistenceVerificationError(
+            "Verified body_length does not match the finalized UUCD Record."
+        )
+
+    if verification.get(
+        "body_word_count"
+    ) != validated[
+        "body_word_count"
+    ]:
+        raise UUCDPersistenceVerificationError(
+            "Verified body_word_count does not match the finalized UUCD Record."
+        )
+
+    return dict(
+        verification
+    )
+
+
+def _build_persisted_record(
+    *,
+    validated: Mapping[str, Any],
+    persisted_at: str,
+) -> dict[str, Any]:
+
+    record = deepcopy(
+        validated[
+            "record"
+        ]
+    )
+
+    metadata = deepcopy(
+        dict(
+            record.get(
+                "metadata"
+            )
+            or {}
+        )
+    )
+
+    metadata[
+        "persistence_status"
+    ] = "PERSISTED_AND_VERIFIED"
+
+    metadata[
+        "uucd_persistence_version"
+    ] = UUCD_PERSISTENCE_VERSION
+
+    metadata[
+        "uucd_persisted_at"
+    ] = persisted_at
+
+    record[
+        "metadata"
+    ] = metadata
+
+    handoff = deepcopy(
+        dict(
+            record.get(
+                "handoff"
+            )
+            or {}
+        )
+    )
+
+    handoff.update(
+        {
+            "eligible_for_uucd_persistence":
+                False,
+
+            "uucd_persisted":
+                True,
+
+            "next_stage":
+                "runtime_queue_handoff",
+        }
+    )
+
+    record[
+        "handoff"
+    ] = handoff
+
+    record[
+        "persistence"
+    ] = {
+        "schema_version":
+            UUCD_PERSISTENCE_SCHEMA_VERSION,
+
+        "persistence_version":
+            UUCD_PERSISTENCE_VERSION,
+
+        "persistence_status":
+            "PERSISTED_AND_VERIFIED",
+
+        "storage_model":
+            "PER_DOCUMENT_JSON",
+
+        "input_record_sha256":
+            validated[
+                "input_record_sha256"
+            ],
+
+        "persisted_at":
+            persisted_at,
+
+        "content_body_stored_here":
+            False,
+    }
+
+    return record
+
+
+def _atomic_write(
+    *,
+    target_path: Path,
+    payload: bytes,
+) -> None:
+
+    target_path.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    temporary_path: Path | None = None
+
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(
+                target_path.parent
+            ),
+            prefix=(
+                "."
+                + target_path.name
+                + "."
+            ),
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+
+            temporary_path = Path(
+                handle.name
+            )
+
+            handle.write(
+                payload
+            )
+
+            handle.flush()
+
+            os.fsync(
+                handle.fileno()
+            )
+
+        os.replace(
+            temporary_path,
+            target_path,
+        )
+
+        temporary_path = None
+
+    finally:
+        if (
+            temporary_path is not None
+            and temporary_path.exists()
+        ):
+            temporary_path.unlink()
+
+
+def _load_existing_record(target_path: Path) -> dict[str, Any]:
+    _require_safe_uucd_persistence_path_v1(target_path)
+    if target_path.is_symlink():
+        raise UUCDPersistenceConflictError('Canonical UUCD target must not be a symbolic link.')
+    if not target_path.is_file():
+        raise UUCDPersistenceConflictError('Canonical UUCD target exists but is not a regular file.')
+    try:
+        raw = target_path.read_bytes()
+        decoded = raw.decode('utf-8')
+        loaded = _strict_persistence_json_v1(decoded)
+    except Exception as exc:
+        raise UUCDPersistenceVerificationError('Existing canonical UUCD JSON cannot be read safely.') from exc
+    if not isinstance(loaded, dict):
+        raise UUCDPersistenceVerificationError('Existing canonical UUCD JSON must contain an object.')
+    return loaded
+
+
+def _verify_persisted_record(
+    *,
+    target_path: Path,
+    expected_record: Mapping[str, Any],
+) -> dict[str, Any]:
+
+    loaded = _load_existing_record(
+        target_path
+    )
+
+    if loaded != dict(
+        expected_record
+    ):
+        raise UUCDPersistenceVerificationError(
+            "Persisted UUCD readback does not exactly match the expected record."
+        )
+
+    raw = target_path.read_bytes()
+
+    return {
+        "verification_status":
+            "VERIFIED",
+
+        "json_valid":
+            True,
+
+        "utf8_valid":
+            True,
+
+        "exact_record_match":
+            True,
+
+        "serialized_byte_length":
+            len(
+                raw
+            ),
+
+        "serialized_sha256":
+            hashlib.sha256(
+                raw
+            ).hexdigest(),
+
+        "content_body_present":
+            "content_body" in loaded,
+    }
+
+
+
+def _timestamp_only_retry_matches(existing: Mapping[str, Any], incoming: Mapping[str, Any]) -> bool:
+    """Recognize verified retries differing only by body-write time."""
+    existing_metadata = existing.get('metadata')
+    incoming_metadata = incoming.get('metadata')
+    persistence = existing.get('persistence')
+    if not all((isinstance(value, Mapping) for value in (existing_metadata, incoming_metadata, persistence))):
+        return False
+    old_timestamp = existing_metadata.get('body_store_write_timestamp')
+    new_timestamp = incoming_metadata.get('body_store_write_timestamp')
+    old_fingerprint = persistence.get('input_record_sha256')
+    persisted_at = persistence.get('persisted_at')
+    if not all((isinstance(value, str) and value.strip() for value in (old_timestamp, new_timestamp, old_fingerprint, persisted_at))):
+        return False
+    if old_timestamp == new_timestamp:
+        return False
+    if persistence.get('persistence_status') != 'PERSISTED_AND_VERIFIED':
+        return False
+    candidate = deepcopy(dict(incoming))
+    candidate['metadata'] = deepcopy(dict(incoming_metadata))
+    candidate['metadata']['body_store_write_timestamp'] = old_timestamp
+    candidate_fingerprint = _canonical_fingerprint(candidate)
+    if candidate_fingerprint != old_fingerprint:
+        return False
+    reconstructed = _build_persisted_record(validated={'record': candidate, 'input_record_sha256': candidate_fingerprint}, persisted_at=persisted_at)
+    return _canonical_json_bytes(reconstructed) == _canonical_json_bytes(dict(existing))
+
+
+def persist_finalized_uucd_v1(finalized_uucd_record: Mapping[str, Any], *, project_root: str | Path, overwrite: bool=False) -> dict[str, Any]:
+    """Persist one finalized UUCD Record to its canonical per-document JSON."""
+    if not isinstance(finalized_uucd_record, Mapping):
+        raise UUCDPersistenceContractError('finalized_uucd_record must be a mapping.')
+    if not isinstance(overwrite, bool):
+        raise UUCDPersistenceContractError('overwrite must be boolean.')
+    root = _project_root(project_root)
+    validated = _validate_finalized_record(finalized_uucd_record)
+    target_path = _resolve_canonical_uucd_path(project_root=root, workspace_id=validated['workspace_id'], document_id=validated['document_id'], supplied_content_ref=validated['content_ref'])
+    body_verification = _verify_body_prerequisite(project_root=root, validated=validated)
+    action = 'CREATED'
+    persisted_record: dict[str, Any]
+    previous_bytes: bytes | None = None
+    if target_path.exists():
+        existing = _load_existing_record(target_path)
+        existing_persistence = existing.get('persistence')
+        if isinstance(existing_persistence, Mapping) and (_exact_persisted_retry_matches_v1(existing, validated) or _timestamp_only_retry_matches(existing, validated['record'])):
+            persisted_record = existing
+            action = 'EXISTING_IDENTICAL_REUSED'
+        elif not overwrite:
+            raise UUCDPersistenceConflictError('A different canonical UUCD Record already exists for this document_id.')
+        else:
+            previous_bytes = target_path.read_bytes()
+            persisted_record = _build_persisted_record(validated=validated, persisted_at=_utc_now_iso())
+            action = 'OVERWRITTEN'
+    else:
+        persisted_record = _build_persisted_record(validated=validated, persisted_at=_utc_now_iso())
+    if action != 'EXISTING_IDENTICAL_REUSED':
+        serialized = _canonical_json_bytes(persisted_record)
+        try:
+            _atomic_write(target_path=target_path, payload=serialized)
+            persistence_verification = _verify_persisted_record(target_path=target_path, expected_record=persisted_record)
+        except Exception:
+            if action == 'OVERWRITTEN':
+                if previous_bytes is not None:
+                    _atomic_write(target_path=target_path, payload=previous_bytes)
+            elif action == 'CREATED':
+                if target_path.exists():
+                    target_path.unlink()
+            raise
+    else:
+        persistence_verification = _verify_persisted_record(target_path=target_path, expected_record=persisted_record)
+    if persistence_verification.get('content_body_present'):
+        raise UUCDPersistenceVerificationError('Persisted UUCD unexpectedly contains content_body.')
+    certificate = {'certificate_schema_version': UUCD_PERSISTENCE_CERTIFICATE_SCHEMA_VERSION, 'persistence_version': UUCD_PERSISTENCE_VERSION, 'certificate_status': 'CERTIFIED', 'workspace_id': validated['workspace_id'], 'document_id': validated['document_id'], 'content_ref': validated['content_ref'], 'body_ref': validated['body_ref'], 'content_hash': validated['content_hash'], 'body_length': validated['body_length'], 'body_word_count': validated['body_word_count'], 'body_verification': body_verification, 'persistence_verification': persistence_verification, 'persistence_action': action, 'uucd_record_persisted': True, 'content_body_persisted_in_uucd': False, 'runtime_executed': False, 'queue_job_created': False, 'semantic_processing_performed': False, 'certified_at': _utc_now_iso()}
+    return {'persistence_status': 'PERSISTED_AND_VERIFIED', 'persistence_action': action, 'uucd_path': str(target_path), 'persisted_uucd_record': persisted_record, 'persistence_certificate': certificate, 'next_stage': 'runtime_queue_handoff'}
+
+
+def explain_uucd_persistence_v1() -> dict[str, Any]:
+    """Return the canonical Stage 9 persistence contract."""
+
+    return {
+        "component":
+            "Canonical UUCD Persistence",
+
+        "version":
+            UUCD_PERSISTENCE_VERSION,
+
+        "input":
+            "finalized_uucd_record",
+
+        "required_schema":
+            UUCD_SCHEMA_VERSION,
+
+        "required_body_status":
+            "STORED_AND_VERIFIED",
+
+        "required_input_persistence_status":
+            "READY_FOR_UUCD_PERSISTENCE",
+
+        "independent_body_store_verification":
+            True,
+
+        "storage_model":
+            "PER_DOCUMENT_JSON",
+
+        "canonical_root":
+            UUCD_STORE_ROOT_RELATIVE.as_posix(),
+
+        "content_body_allowed":
+            False,
+
+        "atomic_write":
+            True,
+
+        "idempotent_identical_reuse":
+            True,
+
+        "conflict_rejection":
+            True,
+
+        "post_write_readback_verification":
+            True,
+
+        "runtime_executed":
+            False,
+
+        "queue_job_created":
+            False,
+
+        "semantic_processing":
+            False,
+
+        "next_stage":
+            "runtime_queue_handoff",
+    }
+
+
+def load_persisted_uucd_for_runtime_v1(
+    *,
+    project_root: str | Path,
+    workspace_id: str,
+    document_id: str,
+    content_ref: str,
+    content_hash: str,
+    source_type: str,
+    body_ref: str,
+    persistence_fingerprint: str,
+) -> dict[str, Any]:
+    """Read one canonical persisted UUCD for a runtime request.
+
+    This function performs no job submission or worker execution.
+    """
+
+    root = Path(project_root).resolve()
+
+    workspace_id = _require_workspace_id(workspace_id)
+    document_id = _require_document_id(document_id)
+    content_hash = _require_sha256(
+        content_hash,
+        field_name="content_hash",
+    )
+
+    target_path = _resolve_canonical_uucd_path(
+        project_root=root,
+        workspace_id=workspace_id,
+        document_id=document_id,
+        supplied_content_ref=content_ref,
+    )
+
+    record = _load_existing_record(target_path)
+
+    if record.get("workspace_id") != workspace_id:
+        raise UUCDPersistenceVerificationError(
+            "Persisted UUCD workspace identity mismatch."
+        )
+
+    if record.get("document_id") != document_id:
+        raise UUCDPersistenceVerificationError(
+            "Persisted UUCD document identity mismatch."
+        )
+
+    if record.get("content_hash") != content_hash:
+        raise UUCDPersistenceVerificationError(
+            "Persisted UUCD content hash mismatch."
+        )
+
+    if record.get("content_ref") != content_ref:
+        raise UUCDPersistenceVerificationError(
+            "Persisted UUCD content reference mismatch."
+        )
+
+    if record.get("body_status") != "STORED_AND_VERIFIED":
+        raise UUCDPersistenceVerificationError(
+            "Persisted UUCD body is not verified."
+        )
+
+    persistence = record.get("persistence")
+
+    if (
+        not isinstance(persistence, dict)
+        or persistence.get("persistence_status")
+        != "PERSISTED_AND_VERIFIED"
+    ):
+        raise UUCDPersistenceVerificationError(
+            "Persisted UUCD verification evidence is invalid."
+        )
+
+    if "content_body" in record:
+        raise UUCDPersistenceVerificationError(
+            "Persisted UUCD must not contain article body text."
+        )
+
+    source_type = _require_non_empty_string(
+        source_type,
+        field_name="source_type",
+    )
+    body_ref = _require_non_empty_string(
+        body_ref,
+        field_name="body_ref",
+    )
+    persistence_fingerprint = _require_sha256(
+        persistence_fingerprint,
+        field_name="persistence_fingerprint",
+    )
+
+    if record.get("source_type") != source_type:
+        raise UUCDPersistenceVerificationError(
+            "Runtime source_type does not match persisted UUCD."
+        )
+
+    if record.get("body_ref") != body_ref:
+        raise UUCDPersistenceVerificationError(
+            "Runtime body_ref does not match persisted UUCD."
+        )
+
+    if (
+        persistence.get("input_record_sha256")
+        != persistence_fingerprint
+    ):
+        raise UUCDPersistenceVerificationError(
+            "Runtime persistence fingerprint does not match UUCD."
+        )
+
+    return record
+
+
+
+def _exact_persisted_retry_matches_v1(existing, validated):
+
+    information = existing.get("persistence")
+
+    if not isinstance(information, Mapping):
+        return False
+
+    if (
+        information.get("input_record_sha256")
+        != validated["input_record_sha256"]
+    ):
+        return False
+
+    persisted_at = information.get("persisted_at")
+
+    if not isinstance(persisted_at, str) or not persisted_at.strip():
+        return False
+
+    reconstructed = _build_persisted_record(
+        validated=validated,
+        persisted_at=persisted_at,
+    )
+
+    return (
+        _canonical_json_bytes(reconstructed)
+        == _canonical_json_bytes(dict(existing))
+    )
+
+
+def _strict_persistence_json_v1(decoded):
+
+    from backend.server.pipelines.upload_document.upload_recovery_journal_store import (
+        _strict_recovery_journal_pairs_v1,
+        _reject_recovery_journal_constant_v1,
+        _strict_recovery_journal_float_v1,
+    )
+
+    return json.loads(
+        decoded,
+        object_pairs_hook=_strict_recovery_journal_pairs_v1,
+        parse_constant=_reject_recovery_journal_constant_v1,
+        parse_float=_strict_recovery_journal_float_v1,
+    )
+
+
+def _require_safe_uucd_persistence_path_v1(
+    path, *, directory=False, allow_missing=False
+):
+
+    from backend.server.pipelines.upload_document.upload_recovery_journal_store import (
+        _require_safe_recovery_journal_path_v1,
+        UploadRecoveryStoreError,
+    )
+
+    try:
+        return _require_safe_recovery_journal_path_v1(
+            path,
+            directory=directory,
+            allow_missing=allow_missing,
+        )
+
+    except UploadRecoveryStoreError as exc:
+        raise UUCDPersistencePathError(
+            "Unsafe canonical UUCD persistence storage."
+        ) from exc
+
+
+========================================================================
+FILE: backend/server/pipelines/connect_domain/website_knowledge_pipeline/website_knowledge_uucd_adapter_v1.py
+SHA256: b8dbad449de3c082d2dd0625f31a9ae294dd934513b89bceaa95c25548754f6b
+========================================================================
+"""
+Website Knowledge -> WUC -> UUCD -> Body Store convergence.
+
+Explicit invocation only. No queue submission, runtime activation,
+customer discovery, or automatic production execution.
+"""
+
+from pathlib import Path
+from typing import Any, Mapping
+
+from backend.server.website_unified_content.website_unified_content_engine_v1 import (
+    build_transient_website_unified_content_v1,
+)
+from backend.server.universal_unified_content_document.uucd_engine_v1 import (
+    build_transient_uucd_from_wuc_v1,
+    validate_universal_handoff_envelope_v1,
+)
+from backend.server.universal_article_body_store.body_store_runtime_v1 import (
+    execute_body_store_runtime_v1,
+)
+from backend.server.universal_unified_content_document.uucd_persistence_v1 import (
+    persist_finalized_uucd_v1,
+)
+
+
+def _converge_certified_website_article_v1(
+    *,
+    certified_source: Mapping[str, Any],
+    project_root: str | Path,
+    storage_enabled: bool = False,
+) -> dict[str, Any]:
+    """
+    Converge one certified website article using canonical engines.
+
+    Storage is opt-in. No automatic runtime or coordination work.
+    """
+
+    if not isinstance(certified_source, Mapping):
+        raise TypeError("certified_source must be a mapping.")
+
+    if not isinstance(storage_enabled, bool):
+        raise TypeError("storage_enabled must be boolean.")
+
+    if not storage_enabled:
+        raise PermissionError(
+            "Website Knowledge storage requires explicit opt-in."
+        )
+
+    root = Path(project_root).resolve(strict=True)
+
+    wuc = build_transient_website_unified_content_v1(
+        certified_source=certified_source,
+    )
+
+    envelope = build_transient_uucd_from_wuc_v1(wuc)
+
+    validate_universal_handoff_envelope_v1(envelope)
+
+    body_result = execute_body_store_runtime_v1(
+        {
+            "operation": "store",
+            "payload": {
+                "envelope": envelope,
+                "overwrite": False,
+            },
+        },
+        project_root=root,
+        raise_on_failure=True,
+    )
+
+    if (
+        body_result.get("success") is not True
+        or body_result.get("runtime_status") != "COMPLETED"
+    ):
+        raise RuntimeError("Body Store operation did not complete.")
+
+    stored = body_result.get("result")
+
+    if (
+        not isinstance(stored, Mapping)
+        or stored.get("write_status") != "STORED_AND_VERIFIED"
+    ):
+        raise RuntimeError("Body Store verification failed.")
+
+    finalized = stored.get("finalized_uucd_record")
+
+    if not isinstance(finalized, Mapping):
+        raise RuntimeError("Finalized UUCD record is missing.")
+
+    if (
+        finalized.get("body_status") != "STORED_AND_VERIFIED"
+        or finalized.get("metadata", {}).get("persistence_status")
+        != "READY_FOR_UUCD_PERSISTENCE"
+    ):
+        raise RuntimeError("UUCD record is not ready for persistence.")
+
+    persisted = persist_finalized_uucd_v1(
+        finalized,
+        project_root=root,
+        overwrite=False,
+    )
+
+    if persisted.get("persistence_status") != "PERSISTED_AND_VERIFIED":
+        raise RuntimeError("UUCD persistence verification failed.")
+
+    if (
+        persisted.get("persisted_uucd_record", {}).get("document_id")
+        != finalized.get("document_id")
+    ):
+        raise RuntimeError("Persisted document identity mismatch.")
+
+    return {
+        "status": "STORED_AND_PERSISTED",
+        "workspace_id": finalized["workspace_id"],
+        "document_id": finalized["document_id"],
+        "body_ref": finalized["body_ref"],
+        "content_hash": finalized["content_hash"],
+        "uucd_path": persisted["uucd_path"],
+        "body_write_status": stored["write_status"],
+        "uucd_persistence_status": persisted["persistence_status"],
+        "runtime_job_submitted": False,
+        "semantic_processing_performed": False,
+    }
+
+
+def converge_certified_wuc_descriptor_v1(
+    *,
+    workspace_id: str,
+    descriptor: Mapping[str, Any],
+    project_root: str | Path,
+    storage_enabled: bool = False,
+) -> dict[str, Any]:
+    """
+    Connect a certified Website Knowledge source descriptor
+    to the existing WUC/UUCD/Body Store adapter.
+
+    Explicit execution only. No automatic runtime submission.
+    """
+
+    if not isinstance(storage_enabled, bool):
+        raise TypeError("storage_enabled must be boolean.")
+
+    if not storage_enabled:
+        raise PermissionError(
+            "Website Knowledge convergence is disabled by default."
+        )
+
+    if not isinstance(workspace_id, str) or not workspace_id.strip():
+        raise ValueError("workspace_id must be nonempty.")
+
+    if not isinstance(descriptor, Mapping):
+        raise TypeError("descriptor must be a mapping.")
+
+    descriptor_workspace = descriptor.get("workspace_id")
+
+    if descriptor_workspace != workspace_id:
+        raise ValueError(
+            "Certified descriptor workspace identity mismatch."
+        )
+
+    from backend.server.website_unified_content.certified_wuc_input import (
+        load_article_validation_pass_contract_v1,
+        load_transient_certified_wuc_source_v1,
+    )
+
+    # Only the authoritative Article Validation PASS contract
+    # may establish certified source provenance.
+    contract = load_article_validation_pass_contract_v1(
+        workspace_id
+    )
+
+    if not isinstance(contract, Mapping):
+        raise ValueError(
+            "Authoritative certification contract is invalid."
+        )
+
+    if contract.get("workspace_id") != workspace_id:
+        raise ValueError(
+            "Authoritative certification workspace mismatch."
+        )
+
+    approved_descriptors = contract.get("descriptors")
+
+    if not isinstance(approved_descriptors, list):
+        raise ValueError(
+            "Authoritative PASS descriptors are missing."
+        )
+
+    source_id = descriptor.get("source_record_id")
+
+    matches = [
+        item
+        for item in approved_descriptors
+        if isinstance(item, Mapping)
+        and item.get("source_record_id") == source_id
+    ]
+
+    if len(matches) != 1:
+        raise PermissionError(
+            "Article is not uniquely present in the "
+            "authoritative PASS manifest."
+        )
+
+    authoritative_descriptor = dict(matches[0])
+
+    # Exact equality prevents the caller from substituting
+    # a different file, fingerprint, workspace or certificate.
+    if dict(descriptor) != authoritative_descriptor:
+        raise PermissionError(
+            "Supplied descriptor does not match the "
+            "authoritative certified article."
+        )
+
+    if authoritative_descriptor.get(
+        "article_validation_status"
+    ) != "PASS":
+        raise PermissionError(
+            "Article Validation status is not PASS."
+        )
+
+    if (
+        authoritative_descriptor.get(
+            "article_validation_run_id"
+        )
+        != contract.get("article_validation_run_id")
+        or authoritative_descriptor.get(
+            "article_validation_certificate_id"
+        )
+        != contract.get("article_validation_certificate_id")
+    ):
+        raise PermissionError(
+            "Article Validation provenance identifiers mismatch."
+        )
+
+    certified_source = load_transient_certified_wuc_source_v1(
+        authoritative_descriptor
+    )
+
+    if not isinstance(certified_source, Mapping):
+        raise TypeError(
+            "Certified-source loader returned an invalid result."
+        )
+
+    loaded_descriptor = certified_source.get("descriptor")
+
+    if not isinstance(loaded_descriptor, Mapping):
+        raise ValueError("Loaded certified descriptor is missing.")
+
+    if loaded_descriptor.get("workspace_id") != workspace_id:
+        raise ValueError(
+            "Loaded certified article workspace identity mismatch."
+        )
+
+    result = _converge_certified_website_article_v1(
+        certified_source=certified_source,
+        project_root=project_root,
+        storage_enabled=True,
+    )
+
+    if result.get("workspace_id") != workspace_id:
+        raise RuntimeError(
+            "Persisted Website Knowledge workspace mismatch."
+        )
+
+    return result
+
+
+========================================================================
+FILE: backend/server/pipelines/upload_document/upload_recovery_executor.py
+SHA256: 1c37de9ce4170e39e8e2b38336dd904bd65709ae756428858563bed04bf5aeb3
+========================================================================
+
+"""State-aware upload recovery through source governance convergence."""
+
+from pathlib import Path
+
+from backend.server.pipelines.upload_document.upload_content_transaction_lock import (
+    upload_content_transaction_lock,
+)
+from backend.server.pipelines.upload_document.upload_recovery_journal_store import (
+    read_upload_recovery_journal,
+    advance_upload_recovery_journal,
+    _require_safe_recovery_journal_path_v1,
+    _strict_recovery_journal_pairs_v1,
+    _reject_recovery_journal_constant_v1,
+    _strict_recovery_journal_float_v1,
+)
+from backend.server.pipelines.upload_document.upload_recovery_journal_contract import (
+    PREPARED,
+    SOURCE_COMMITTED,
+    UDUC_COMMITTED,
+    CONVERGENCE_COMPLETED,
+    COMPLETED,
+)
+from backend.server.pipelines.upload_document.upload_recovery_evidence_reader import (
+    inspect_upload_recovery_evidence,
+    MATCHED,
+)
+from backend.server.pipelines.upload_document.upload_recovery_content_integrity import (
+    verify_upload_recovery_content,
+)
+from backend.server.pipelines.upload_document.upload_recovery_uduc import (
+    reuse_or_create_recovery_uduc_v1,
+)
+from backend.server.pipelines.upload_document.content_identity_gate import (
+    canonical_upload_content_hash,
+)
+from backend.server.stores.upload_document_extractor import (
+    extract_upload_document_v1,
+)
+from backend.server.stores.upload_document_normalizer import (
+    normalize_uploaded_document_v1,
+)
+from backend.server.universal_unified_content_document.uucd_engine_v1 import (
+    build_transient_uucd_from_uduc_v1,
+)
+from backend.server.universal_article_body_store.body_store_writer_v1 import (
+    write_verified_body_from_envelope_v1,
+)
+from backend.server.universal_unified_content_document.uucd_persistence_v1 import (
+    persist_finalized_uucd_v1,
+)
+from backend.server.stores.persisted_uucd_source_governance_v1 import (
+    govern_persisted_uucd_source_v1,
+)
+from backend.server.stores.source_lifecycle_control import (
+    evaluate_source_semantic_readiness,
+)
+
+import json
+
+
+class UploadRecoveryExecutionError(RuntimeError):
+    """Recovery cannot safely continue."""
+
+
+def recover_upload_governance_v1(
+    *,
+    project_root,
+    workspace_id,
+    content_hash,
+    transaction_id,
+    timeout_seconds=15.0,
+):
+    """Resume an existing transaction through governance convergence.
+
+    Internal execution boundary only. Caller must establish
+    authorization to recover the specified transaction.
+    Never activates protected upload or executes downstream linking.
+    """
+
+    root = _require_safe_recovery_journal_path_v1(
+        Path(project_root), directory=True
+    )
+
+    identity = {
+        "project_root": root,
+        "workspace_id": workspace_id,
+        "content_hash": content_hash,
+    }
+
+    if not (root / "backend/server/main.py").is_file():
+        raise UploadRecoveryExecutionError(
+            "Invalid recovery project root."
+        )
+
+    with upload_content_transaction_lock(
+        project_root=root,
+        workspace_id=workspace_id,
+        timeout_seconds=timeout_seconds,
+    ):
+
+        journal = read_upload_recovery_journal(**identity)
+
+        if not isinstance(journal, dict):
+            raise UploadRecoveryExecutionError(
+                "Recovery journal unavailable."
+            )
+
+        if (
+            journal.get("transaction_id") != transaction_id
+            or journal.get("workspace_id") != workspace_id
+            or journal.get("content_hash") != content_hash
+        ):
+            raise UploadRecoveryExecutionError(
+                "Recovery transaction identity mismatch."
+            )
+
+        state = journal["state"]
+        initial_state = state
+        document_id = journal["document_id"]
+        stored_name = journal["stored_name"]
+
+        if state not in (
+            PREPARED,
+            SOURCE_COMMITTED,
+            UDUC_COMMITTED,
+            CONVERGENCE_COMPLETED,
+            COMPLETED,
+        ):
+            raise UploadRecoveryExecutionError(
+                "Unsupported recovery state."
+            )
+
+        observed = inspect_upload_recovery_evidence(
+            project_root=root,
+            journal=journal,
+        )
+
+        if observed.classification != MATCHED:
+            raise UploadRecoveryExecutionError(
+                "Source evidence requires reconciliation: "
+                + str(observed.classification)
+            )
+
+        verified = verify_upload_recovery_content(
+            project_root=root,
+            journal=journal,
+        )
+
+        if (
+            verified.content_matches is not True
+            or verified.actual_content_hash != content_hash
+            or verified.document_id != document_id
+        ):
+            raise UploadRecoveryExecutionError(
+                "Physical source verification failed."
+            )
+
+        source_dir = (
+            root / "backend/server/data/docs" / workspace_id
+        )
+
+        index_path = _require_safe_recovery_journal_path_v1(
+            source_dir / "index.json"
+        )
+
+        rows = json.loads(
+            index_path.read_text(encoding="utf-8"),
+            object_pairs_hook=_strict_recovery_journal_pairs_v1,
+            parse_constant=_reject_recovery_journal_constant_v1,
+            parse_float=_strict_recovery_journal_float_v1,
+        )
+
+        if not isinstance(rows, list):
+            raise UploadRecoveryExecutionError(
+                "Invalid source registry."
+            )
+
+        matches = [
+            row for row in rows
+            if isinstance(row, dict)
+            and row.get("doc_id") == document_id
+            and row.get("stored_name") == stored_name
+        ]
+
+        if len(matches) != 1:
+            raise UploadRecoveryExecutionError(
+                "Committed source registry identity is ambiguous."
+            )
+
+        source = _require_safe_recovery_journal_path_v1(
+            source_dir / stored_name
+        )
+
+        normalized = normalize_uploaded_document_v1(
+            extract_upload_document_v1(source)
+        )
+
+        if (
+            normalized.extraction_status != "success"
+            or normalized.normalization_status != "success"
+            or canonical_upload_content_hash(normalized.text)
+            != content_hash
+        ):
+            raise UploadRecoveryExecutionError(
+                "Recovery normalization verification failed."
+            )
+
+        def advance(expected, next_state):
+
+            result = advance_upload_recovery_journal(
+                **identity,
+                transaction_id=transaction_id,
+                expected_state=expected,
+                next_state=next_state,
+                document_id=document_id,
+                stored_name=stored_name,
+            )
+
+            if result.get("state") != next_state:
+                raise UploadRecoveryExecutionError(
+                    "Recovery checkpoint advancement failed."
+                )
+
+            return next_state
+
+        if state == PREPARED:
+            state = advance(PREPARED, SOURCE_COMMITTED)
+
+        uduc_result = reuse_or_create_recovery_uduc_v1(
+            project_root=root,
+            workspace_id=workspace_id,
+            document_id=document_id,
+            stored_name=stored_name,
+            normalized_content=normalized,
+            source_metadata=matches[0],
+            expected_content_hash=content_hash,
+            allow_create=(state == SOURCE_COMMITTED),
+        )
+
+        if uduc_result.get("ok") is not True:
+            raise UploadRecoveryExecutionError(
+                "Recovery UDUC verification failed."
+            )
+
+        if state == SOURCE_COMMITTED:
+            state = advance(SOURCE_COMMITTED, UDUC_COMMITTED)
+
+        envelope = build_transient_uucd_from_uduc_v1(
+            uduc_result["uduc"]
+        )
+
+        if envelope.get("envelope_status") != "READY_FOR_BODY_STORE":
+            raise UploadRecoveryExecutionError(
+                "Canonical UUCD envelope verification failed."
+            )
+
+        canonical = envelope["uucd_record"]
+        canonical_id = canonical["document_id"]
+
+        if (
+            canonical["workspace_id"] != workspace_id
+            or canonical["source_id"] != document_id
+            or canonical["content_hash"] != content_hash
+        ):
+            raise UploadRecoveryExecutionError(
+                "Canonical convergence identity mismatch."
+            )
+
+        already_converged = state in (
+            CONVERGENCE_COMPLETED, COMPLETED
+        )
+
+        # A committed convergence must never silently recreate
+        # missing physical evidence.
+
+        if already_converged:
+            for ref in (
+                canonical["body_ref"],
+                canonical["content_ref"],
+            ):
+                relative = Path(ref)
+
+                if relative.is_absolute() or ".." in relative.parts:
+                    raise UploadRecoveryExecutionError(
+                        "Invalid committed convergence reference."
+                    )
+
+                _require_safe_recovery_journal_path_v1(
+                    root / relative
+                )
+
+        body_result = write_verified_body_from_envelope_v1(
+            envelope,
+            project_root=root,
+            overwrite=False,
+        )
+
+        if body_result.get("write_status") != "STORED_AND_VERIFIED":
+            raise UploadRecoveryExecutionError(
+                "Recovery Body Store verification failed."
+            )
+
+        persisted = persist_finalized_uucd_v1(
+            body_result["finalized_uucd_record"],
+            project_root=root,
+            overwrite=False,
+        )
+
+        if persisted.get("persistence_status") != "PERSISTED_AND_VERIFIED":
+            raise UploadRecoveryExecutionError(
+                "Recovery permanent UUCD verification failed."
+            )
+
+        if already_converged:
+            if (
+                body_result["write_certificate"]["existing_file_action"]
+                != "EXISTING_IDENTICAL_REUSED"
+                or persisted["persistence_action"]
+                != "EXISTING_IDENTICAL_REUSED"
+            ):
+                raise UploadRecoveryExecutionError(
+                    "Committed convergence was not reused."
+                )
+
+        record = persisted["persisted_uucd_record"]
+
+        def readiness():
+            return evaluate_source_semantic_readiness(
+                workspace_id=workspace_id,
+                source_type="uploaded_document",
+                source_id=document_id,
+                document_id=canonical_id,
+                content_hash=content_hash,
+            )
+
+        if not already_converged:
+
+            governed = govern_persisted_uucd_source_v1(
+                record,
+                authorized_by="system",
+            )
+
+            if (
+                governed.get("status")
+                != "SOURCE_GOVERNANCE_COMPLETE"
+                or governed.get("document_id") != canonical_id
+                or governed.get("content_hash") != content_hash
+            ):
+                raise UploadRecoveryExecutionError(
+                    "Source governance continuation failed."
+                )
+
+        ready = readiness()
+
+        if (
+            ready.get("eligible") is not True
+            or ready.get("version_role") != "CURRENT"
+        ):
+            raise UploadRecoveryExecutionError(
+                "Exact source governance verification failed."
+            )
+
+        if state == UDUC_COMMITTED:
+            state = advance(
+                UDUC_COMMITTED,
+                CONVERGENCE_COMPLETED,
+            )
+
+        final_journal = read_upload_recovery_journal(**identity)
+
+        if (
+            final_journal.get("state") != state
+            or final_journal.get("transaction_id") != transaction_id
+            or final_journal.get("document_id") != document_id
+            or final_journal.get("stored_name") != stored_name
+        ):
+            raise UploadRecoveryExecutionError(
+                "Final recovery journal verification failed."
+            )
+
+        return {
+            "ok": True,
+            "status": "RECOVERY_GOVERNANCE_VERIFIED",
+            "workspace_id": workspace_id,
+            "transaction_id": transaction_id,
+            "source_document_id": document_id,
+            "canonical_uucd_document_id": canonical_id,
+            "content_hash": content_hash,
+            "initial_state": initial_state,
+            "final_state": state,
+            "uduc_disposition": uduc_result["disposition"],
+            "body_disposition": body_result[
+                "write_certificate"
+            ]["existing_file_action"],
+            "uucd_disposition": persisted["persistence_action"],
+            "governance_verified": True,
+            "downstream_execution_performed": False,
+            "full_upload_completion_advanced": False,
+        }
+
+
+========================================================================
+FILE: backend/server/pipelines/upload_document/uploaded_document_uucd_convergence_v1.py
+SHA256: f7167c3fd97c3e80f3975573578f4058a4d0b37afcc6f03f85801eb301082ff0
+========================================================================
+"""
+Canonical Uploaded Document UUCD Convergence Coordinator v1.
+
+Responsibility
+--------------
+Compose already-certified canonical stages after the Uploaded Document
+pipeline has produced a READY_FOR_BODY_STORE UUCD handoff envelope.
+
+Boundary:
+
+READY_FOR_BODY_STORE
+    -> Universal Article Body Store
+    -> STORED_AND_VERIFIED
+    -> READY_FOR_UUCD_PERSISTENCE
+    -> Canonical UUCD Persistence
+    -> PERSISTED_AND_VERIFIED
+    -> Source Governance
+
+This coordinator does NOT:
+- execute Universal Runtime Infrastructure;
+- create queue jobs;
+- execute Semantic Intelligence;
+- execute scorer.py;
+- execute linking;
+- execute highlighting.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Mapping
+
+from backend.server.stores.persisted_uucd_source_governance_v1 import (
+    govern_persisted_uucd_source_v1,
+)
+from backend.server.universal_article_body_store.body_store_writer_v1 import (
+    write_verified_body_from_envelope_v1,
+)
+from backend.server.universal_unified_content_document.uucd_persistence_v1 import (
+    persist_finalized_uucd_v1,
+)
+
+
+UPLOADED_DOCUMENT_UUCD_CONVERGENCE_VERSION = (
+    "uploaded_document_uucd_convergence_v1"
+)
+
+DEFAULT_PROJECT_ROOT = (
+    Path(__file__)
+    .resolve()
+    .parents[4]
+)
+
+
+class UploadedDocumentUUCDConvergenceError(
+    RuntimeError
+):
+    """Raised when canonical uploaded-document convergence fails."""
+
+
+def converge_uploaded_document_uucd_v1(
+    envelope: Mapping[str, Any],
+    *,
+    project_root: str | Path = DEFAULT_PROJECT_ROOT,
+    overwrite: bool = False,
+    authorized_by: str = "system",
+) -> dict[str, Any]:
+    """
+    Complete canonical convergence for one READY_FOR_BODY_STORE envelope.
+
+    The input envelope remains owned by the UUCD creation stage.
+    This function delegates all storage, persistence, and governance
+    responsibilities to their canonical modules.
+    """
+
+    if not isinstance(
+        envelope,
+        Mapping,
+    ):
+        raise UploadedDocumentUUCDConvergenceError(
+            "UUCD envelope must be a mapping."
+        )
+
+    if (
+        envelope.get(
+            "envelope_status"
+        )
+        != "READY_FOR_BODY_STORE"
+    ):
+        raise UploadedDocumentUUCDConvergenceError(
+            "UUCD envelope must be READY_FOR_BODY_STORE."
+        )
+
+    root = Path(
+        project_root
+    ).resolve()
+
+    # ------------------------------------------------------------
+    # 1. Universal Article Body Store
+    # ------------------------------------------------------------
+
+    body_store_result = (
+        write_verified_body_from_envelope_v1(
+            envelope,
+            project_root=root,
+            overwrite=overwrite,
+        )
+    )
+
+    if not isinstance(
+        body_store_result,
+        Mapping,
+    ):
+        raise UploadedDocumentUUCDConvergenceError(
+            "Body Store writer returned a non-mapping result."
+        )
+
+    if (
+        body_store_result.get(
+            "write_status"
+        )
+        != "STORED_AND_VERIFIED"
+    ):
+        raise UploadedDocumentUUCDConvergenceError(
+            "Body Store write did not reach STORED_AND_VERIFIED."
+        )
+
+    finalized_uucd_record = (
+        body_store_result.get(
+            "finalized_uucd_record"
+        )
+    )
+
+    if not isinstance(
+        finalized_uucd_record,
+        Mapping,
+    ):
+        raise UploadedDocumentUUCDConvergenceError(
+            "Body Store result does not contain finalized_uucd_record."
+        )
+
+    if (
+        finalized_uucd_record.get(
+            "body_status"
+        )
+        != "STORED_AND_VERIFIED"
+    ):
+        raise UploadedDocumentUUCDConvergenceError(
+            "Finalized UUCD body_status is not STORED_AND_VERIFIED."
+        )
+
+    finalized_metadata = (
+        finalized_uucd_record.get(
+            "metadata"
+        )
+    )
+
+    if (
+        not isinstance(
+            finalized_metadata,
+            Mapping,
+        )
+        or finalized_metadata.get(
+            "persistence_status"
+        )
+        != "READY_FOR_UUCD_PERSISTENCE"
+    ):
+        raise UploadedDocumentUUCDConvergenceError(
+            "Finalized UUCD is not READY_FOR_UUCD_PERSISTENCE."
+        )
+
+    finalized_handoff = (
+        finalized_uucd_record.get(
+            "handoff"
+        )
+    )
+
+    if (
+        not isinstance(
+            finalized_handoff,
+            Mapping,
+        )
+        or finalized_handoff.get(
+            "eligible_for_uucd_persistence"
+        )
+        is not True
+        or finalized_handoff.get(
+            "body_store_verified"
+        )
+        is not True
+    ):
+        raise UploadedDocumentUUCDConvergenceError(
+            "Finalized UUCD persistence handoff is invalid."
+        )
+
+    # ------------------------------------------------------------
+    # 2. Canonical UUCD Persistence
+    # ------------------------------------------------------------
+
+    persistence_result = (
+        persist_finalized_uucd_v1(
+            finalized_uucd_record,
+            project_root=root,
+            overwrite=overwrite,
+        )
+    )
+
+    if not isinstance(
+        persistence_result,
+        Mapping,
+    ):
+        raise UploadedDocumentUUCDConvergenceError(
+            "UUCD persistence returned a non-mapping result."
+        )
+
+    if (
+        persistence_result.get(
+            "persistence_status"
+        )
+        != "PERSISTED_AND_VERIFIED"
+    ):
+        raise UploadedDocumentUUCDConvergenceError(
+            "UUCD persistence did not reach PERSISTED_AND_VERIFIED."
+        )
+
+    persisted_uucd_record = (
+        persistence_result.get(
+            "persisted_uucd_record"
+        )
+    )
+
+    if not isinstance(
+        persisted_uucd_record,
+        Mapping,
+    ):
+        raise UploadedDocumentUUCDConvergenceError(
+            "Persistence result does not contain persisted_uucd_record."
+        )
+
+    persistence = (
+        persisted_uucd_record.get(
+            "persistence"
+        )
+    )
+
+    if (
+        not isinstance(
+            persistence,
+            Mapping,
+        )
+        or persistence.get(
+            "persistence_status"
+        )
+        != "PERSISTED_AND_VERIFIED"
+    ):
+        raise UploadedDocumentUUCDConvergenceError(
+            "Persisted UUCD record is not PERSISTED_AND_VERIFIED."
+        )
+
+    if (
+        persisted_uucd_record.get(
+            "body_status"
+        )
+        != "STORED_AND_VERIFIED"
+    ):
+        raise UploadedDocumentUUCDConvergenceError(
+            "Persisted UUCD body_status is not STORED_AND_VERIFIED."
+        )
+
+    if (
+        "content_body"
+        in persisted_uucd_record
+    ):
+        raise UploadedDocumentUUCDConvergenceError(
+            "Permanent UUCD must not contain content_body."
+        )
+
+    # ------------------------------------------------------------
+    # 3. Source Authorization + Lifecycle + Version Governance
+    # ------------------------------------------------------------
+
+    governance_result = (
+        govern_persisted_uucd_source_v1(
+            persisted_uucd_record,
+            authorized_by=authorized_by,
+        )
+    )
+
+    if not isinstance(
+        governance_result,
+        Mapping,
+    ):
+        raise UploadedDocumentUUCDConvergenceError(
+            "Source governance returned a non-mapping result."
+        )
+
+    if (
+        governance_result.get(
+            "status"
+        )
+        != "SOURCE_GOVERNANCE_COMPLETE"
+    ):
+        raise UploadedDocumentUUCDConvergenceError(
+            "Source governance did not complete successfully."
+        )
+
+    return {
+        "schema_version":
+            "uploaded_document_uucd_convergence_result_v1",
+
+        "convergence_version":
+            UPLOADED_DOCUMENT_UUCD_CONVERGENCE_VERSION,
+
+        "status":
+            "UPLOADED_DOCUMENT_UUCD_CONVERGENCE_COMPLETE",
+
+        "workspace_id":
+            persisted_uucd_record.get(
+                "workspace_id"
+            ),
+
+        "source_type":
+            persisted_uucd_record.get(
+                "source_type"
+            ),
+
+        "source_id":
+            persisted_uucd_record.get(
+                "source_id"
+            ),
+
+        "document_id":
+            persisted_uucd_record.get(
+                "document_id"
+            ),
+
+        "content_hash":
+            persisted_uucd_record.get(
+                "content_hash"
+            ),
+
+        "body_ref":
+            persisted_uucd_record.get(
+                "body_ref"
+            ),
+
+        "content_ref":
+            persisted_uucd_record.get(
+                "content_ref"
+            ),
+
+        "body_store_result":
+            dict(
+                body_store_result
+            ),
+
+        "persistence_result":
+            dict(
+                persistence_result
+            ),
+
+        "governance_result":
+            dict(
+                governance_result
+            ),
+
+        "runtime_executed":
+            False,
+
+        "queue_job_created":
+            False,
+
+        "semantic_processing_performed":
+            False,
+
+        "next_stage":
+            "semantic_readiness_gate",
+    }
+
+
+__all__ = [
+    "UPLOADED_DOCUMENT_UUCD_CONVERGENCE_VERSION",
+    "DEFAULT_PROJECT_ROOT",
+    "UploadedDocumentUUCDConvergenceError",
+    "converge_uploaded_document_uucd_v1",
+]

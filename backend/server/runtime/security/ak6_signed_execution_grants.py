@@ -156,3 +156,254 @@ def require_signed_ak6_execution_authority(*, job, worker_id: str, action: str, 
         job=job, worker_id=worker_id, action=action, phase=phase,
         payload=payload, public_key_bytes=raw_public, nonce=payload["nonce"],
     )
+
+
+def verify_dynamic_execution_grant_evidence_v1(
+    *,
+    envelope,
+    authoritative_binding,
+    trusted_public_key_bytes,
+    now_epoch,
+):
+    """Verify cryptographic and identity consistency.
+
+    This function is a verification primitive only.
+
+    The authoritative binding and pinned public key MUST
+    originate from trusted application infrastructure.
+
+    This function does not establish customer authentication,
+    authenticate the worker process, claim a job, verify a
+    persisted lease, consume a nonce, or grant execution.
+
+    Production execution must additionally enforce those
+    requirements through the existing security authorities.
+    """
+
+    import base64
+    import json
+    import re
+
+    from collections.abc import Mapping
+
+    from cryptography.exceptions import InvalidSignature
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+        Ed25519PublicKey,
+    )
+
+    def deny(reason):
+        raise PermissionError(
+            "DYNAMIC_GRANT_DENY_" + reason
+        )
+
+    if (
+        not isinstance(envelope, Mapping)
+        or set(envelope) != {
+            "payload",
+            "signature",
+        }
+    ):
+        deny("ENVELOPE")
+
+    if not isinstance(
+        authoritative_binding,
+        Mapping,
+    ):
+        deny("AUTHORITATIVE_BINDING")
+
+    if (
+        type(trusted_public_key_bytes) is not bytes
+        or len(trusted_public_key_bytes) != 32
+    ):
+        deny("TRUSTED_KEY")
+
+    if (
+        type(now_epoch) is not int
+        or now_epoch < 0
+    ):
+        deny("CLOCK")
+
+    identity_fields = (
+        "principal_id",
+        "tenant_id",
+        "workspace_id",
+        "domain",
+        "workflow_id",
+        "correlation_id",
+        "job_id",
+        "job_type",
+        "handler_ref",
+        "registration_fingerprint",
+        "authorization_decision_id",
+        "worker_id",
+    )
+
+    required_fields = set(
+        identity_fields
+    ) | {
+        "version",
+        "not_before",
+        "expires_at",
+        "nonce",
+        "actions",
+    }
+
+    payload = envelope["payload"]
+
+    if (
+        not isinstance(payload, dict)
+        or set(payload) != required_fields
+    ):
+        deny("PAYLOAD_FIELDS")
+
+    if payload["version"] != (
+        "LINKCRAFTOR-DYNAMIC-ED25519-v1"
+    ):
+        deny("VERSION")
+
+    for field in identity_fields:
+
+        expected = authoritative_binding.get(field)
+        supplied = payload[field]
+
+        for value in (expected, supplied):
+
+            if (
+                not isinstance(value, str)
+                or not value
+                or value != value.strip()
+                or len(value) > 2048
+                or any(
+                    ord(character) < 32
+                    or ord(character) == 127
+                    for character in value
+                )
+            ):
+                deny("IDENTITY_" + field.upper())
+
+        if supplied != expected:
+
+            deny("BINDING_" + field.upper())
+
+    fingerprint = payload[
+        "registration_fingerprint"
+    ]
+
+    if re.fullmatch(
+        r"[0-9a-f]{64}",
+        fingerprint,
+    ) is None:
+
+        deny("REGISTRATION_FINGERPRINT")
+
+    if payload["actions"] != [
+        "claim",
+        "execute",
+    ]:
+
+        deny("ACTIONS")
+
+    nonce = payload["nonce"]
+
+    if (
+        not isinstance(nonce, str)
+        or re.fullmatch(
+            r"[0-9a-f]{64}",
+            nonce,
+        ) is None
+    ):
+
+        deny("NONCE")
+
+    start = payload["not_before"]
+    end = payload["expires_at"]
+
+    if (
+        type(start) is not int
+        or type(end) is not int
+        or start < 0
+        or end <= start
+        or end - start > 900
+    ):
+
+        deny("VALIDITY_WINDOW")
+
+    if not start <= now_epoch < end:
+
+        deny("EXPIRED_OR_NOT_YET_VALID")
+
+    signature_text = envelope["signature"]
+
+    if (
+        not isinstance(signature_text, str)
+        or len(signature_text) > 128
+    ):
+
+        deny("SIGNATURE_FORMAT")
+
+    try:
+
+        signature = base64.b64decode(
+            signature_text,
+            validate=True,
+        )
+
+    except (ValueError, TypeError) as exc:
+
+        raise PermissionError(
+            "DYNAMIC_GRANT_DENY_SIGNATURE_ENCODING"
+        ) from exc
+
+    if len(signature) != 64:
+
+        deny("SIGNATURE_LENGTH")
+
+    try:
+
+        canonical = json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+
+        Ed25519PublicKey.from_public_bytes(
+            trusted_public_key_bytes
+        ).verify(
+            signature,
+            canonical,
+        )
+
+    except (
+        InvalidSignature,
+        ValueError,
+        TypeError,
+        UnicodeError,
+    ) as exc:
+
+        raise PermissionError(
+            "DYNAMIC_GRANT_DENY_SIGNATURE_INVALID"
+        ) from exc
+
+    return {
+        "ok": True,
+        **{
+            field: payload[field]
+            for field in identity_fields
+        },
+        "nonce": nonce,
+        "not_before": start,
+        "expires_at": end,
+        "signature_verified": True,
+        "identity_binding_verified": True,
+        "validity_window_verified": True,
+        "trusted_issuer_provisioning_verified": False,
+        "customer_authentication_verified": False,
+        "worker_authentication_verified": False,
+        "persisted_claim_verified": False,
+        "active_lease_verified": False,
+        "replay_protection_verified": False,
+        "execution_authorized": False,
+    }

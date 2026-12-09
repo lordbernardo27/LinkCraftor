@@ -1357,9 +1357,15 @@ def execute_registered_runtime_job_v1(
 
     # Completion persistence errors also propagate rather than
     # being disguised as handler failures.
-    complete_registered_job_v1(job)
+    if job_type == "site_sources_stage":
+        complete_registered_job_v1(
+            job,
+            site_sources_result=result,
+        )
+    else:
+        complete_registered_job_v1(job)
 
-    return {
+    execution_result = {
         "ok": True,
         "job_id": job_id,
         "workspace_id": workspace_id,
@@ -1367,3 +1373,87 @@ def execute_registered_runtime_job_v1(
         "dispatch_mode": "universal_runtime_registration",
         "result": result,
     }
+
+    if job_type == "site_sources_stage":
+
+        # The predecessor has already completed.
+        # Website Knowledge continuation must not turn
+        # that successful predecessor into a failed job.
+
+        try:
+
+            from backend.server.pipelines.connect_domain.website_knowledge_pipeline.runtime_registration import (
+                continue_website_knowledge_from_completed_job_v1,
+            )
+
+            continuation = (
+                continue_website_knowledge_from_completed_job_v1(
+                    site_sources_job_id=job_id,
+                )
+            )
+
+            if (
+                not isinstance(continuation, Mapping)
+                or continuation.get("ok") is not True
+            ):
+                raise RuntimeError(
+                    "WEBSITE_KNOWLEDGE_CONTINUATION_UNCONFIRMED"
+                )
+
+            execution_result[
+                "website_knowledge_continuation"
+            ] = continuation
+
+        except Exception as exc:
+
+            failure = {
+                "ok": False,
+                "site_sources_job_id": job_id,
+                "workspace_id": workspace_id,
+                "execution_status":
+                    "WEBSITE_KNOWLEDGE_CONTINUATION_FAILED",
+                "error_type": type(exc).__name__,
+                "error": str(exc),
+                "runtime_submitted": None,
+                "submission_state_confirmed": False,
+                "processing_started": False,
+                "acquisition_complete": False,
+                "downstream_release": False,
+                "recovery_required": True,
+            }
+
+            # Reuse existing event recording.
+            # Do not change the completed predecessor status.
+
+            try:
+
+                from backend.server.orchestration.job_store import (
+                    append_job_event,
+                )
+
+                append_job_event(
+                    job_id=job_id,
+                    old_status="completed",
+                    new_status="completed",
+                    metadata={
+                        "event":
+                            "website_knowledge_continuation_failed",
+                        "website_knowledge_continuation":
+                            dict(failure),
+                    },
+                )
+
+                failure["failure_event_recorded"] = True
+
+            except Exception as event_exc:
+
+                failure["failure_event_recorded"] = False
+                failure["failure_event_error"] = (
+                    str(event_exc)
+                )
+
+            execution_result[
+                "website_knowledge_continuation"
+            ] = failure
+
+    return execution_result
