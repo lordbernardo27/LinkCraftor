@@ -1,0 +1,2858 @@
+
+===========================================================================
+FILE: backend/server/architecture_registry/security_domain_inventory_bridge.py
+SHA256: 8a50b86f47fd9c078011fc7fd0ccce84dd370f13f932eae809e18181e9b23b1f
+
+FUNCTION: ingest_connected_domain
+CATEGORIES: status_writers
+LINES: 361-445
+DECORATORS: []
+def ingest_connected_domain(
+        self,
+        *,
+        security_domain_id: str,
+        domain: str,
+        workspace_id: str,
+        environment: str,
+        site_url: Optional[str] = None,
+        workspace_name: Optional[str] = None,
+        workspace_profile_reference: Optional[str] = None,
+        connection_status: Optional[str] = None,
+        connected_at: Optional[str] = None,
+        status: str = "active",
+        domain_type: str = "domain",
+    ) -> Dict[str, Any]:
+
+        from backend.server.pipelines.connect_domain.website_knowledge_pipeline.coordinator import (
+            _normalize_domain,
+        )
+
+        normalized_domain = _normalize_domain(
+            domain
+        )
+
+        identity = {
+            "security_domain_id":
+                security_domain_id,
+            "hostname":
+                normalized_domain,
+            "domain_type":
+                domain_type,
+            "environment":
+                environment,
+            "status":
+                status,
+            "source_authority":
+                "canonical-connect-domain-coordinator",
+            "workspace_id":
+                str(workspace_id).strip(),
+            "site_url":
+                str(site_url or "").strip(),
+            "workspace_name":
+                str(workspace_name or "").strip(),
+            "workspace_profile_reference":
+                str(
+                    workspace_profile_reference
+                    or ""
+                ).strip(),
+            "connection_status":
+                str(
+                    connection_status
+                    or ""
+                ).strip(),
+            "connected_at":
+                connected_at,
+            "source_type":
+                "domain",
+        }
+
+        existing = None
+
+        try:
+            existing = self.by_hostname(
+                normalized_domain
+            )
+        except KeyError:
+            pass
+
+        if existing is not None:
+
+            identity[
+                "security_domain_id"
+            ] = existing[
+                "security_domain_id"
+            ]
+
+            return self.register(
+                {
+                    **existing,
+                    **identity,
+                },
+                replace=True,
+            )
+
+        return self.register(identity)
+
+===========================================================================
+FILE: backend/server/pipelines/connect_domain/activation.py
+SHA256: 1ab29f05d1256e8e6f5dd62bb5ead4b8f79e92691256407c3d45f38fe97a75df
+
+FUNCTION: activate_connected_domain_pipeline
+CATEGORIES: status_writers
+LINES: 83-410
+DECORATORS: []
+def activate_connected_domain_pipeline(
+    *,
+    runtime_gateway: Any,
+    workspace_id: str | None = None,
+    workspace_name: str | None = None,
+    domain: str | None = None,
+    site_url: str | None = None,
+    url: str | None = None,
+    payload_by_stage: Mapping[str, Any] | None = None,
+    metadata: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    repository = getattr(runtime_gateway, "workflow_repository", None)
+    if repository is None:
+        raise ConnectedDomainActivationError(
+            "Runtime Coordination Gateway has no workflow repository."
+        )
+    supplied = dict(payload_by_stage or {})
+    hydrated_payloads: dict[str, dict[str, Any]] = {}
+    for stage_id in CONNECTED_DOMAIN_STAGE_IDS:
+        stage_payload = supplied.get(stage_id, {})
+        if not isinstance(stage_payload, Mapping):
+            raise ConnectedDomainActivationError(
+                f"Payload for {stage_id} must be a mapping."
+            )
+        hydrated_payloads[stage_id] = {
+            **dict(stage_payload),
+            RUNTIME_PAYLOAD_HYDRATOR_KEY: CONNECTED_DOMAIN_HYDRATOR_REF,
+        }
+
+    # F20.2: Validate the request before writing an identity claim.
+    _f20_preflight = coordinate_connect_domain_pipeline(
+        workspace_id=workspace_id,
+        workspace_name=workspace_name,
+        domain=domain,
+        site_url=site_url,
+        url=url,
+        payload_by_stage=hydrated_payloads,
+        metadata={
+            **dict(metadata or {}),
+            "activation_authority": "activate_connected_domain_pipeline",
+            "hydration_authority": CONNECTED_DOMAIN_HYDRATOR_REF,
+        },
+    )
+    from pathlib import Path as _F20Path
+    from backend.server.pipelines.connect_domain.workspace_identity_allocator import (
+        select_workspace_id as _f20_select_workspace_id,
+        WorkspaceIdentityConflict as _F20IdentityConflict,
+    )
+    from backend.server.pipelines.connect_domain.workspace_identity_reservation import (
+        reserve_workspace_identity as _f20_reserve_workspace_identity,
+    )
+
+    _f20_data_root = _F20Path("backend/server/data").resolve()
+
+    # PHASE11_CONNECT_DOMAIN_ACTIVATION_TRANSACTION_V1
+    from backend.server.pipelines.connect_domain.workspace_identity_lock import (
+        workspace_identity_lock as _activation_transaction_lock,
+    )
+    with _activation_transaction_lock(
+        _f20_data_root / 'coordination' / 'connect_domain_activation',
+        timeout=60.0,
+    ):
+
+        try:
+            _f20_selected_id = _f20_select_workspace_id(
+                _f20_preflight.domain,
+                _f20_data_root,
+            )
+
+            if (
+                workspace_id is not None
+                and workspace_id != _f20_selected_id
+            ):
+                raise _F20IdentityConflict(
+                    "Supplied workspace ID conflicts with canonical ownership"
+                )
+        except _F20IdentityConflict as exc:
+            raise ConnectedDomainActivationConflictError(
+                "Workspace identity selection conflict."
+            ) from exc
+
+        # Revalidate all stage payloads against the selected identity.
+        intent = coordinate_connect_domain_pipeline(
+            workspace_id=_f20_selected_id,
+            workspace_name=workspace_name,
+            domain=domain,
+            site_url=site_url,
+            url=url,
+            payload_by_stage=hydrated_payloads,
+            metadata={
+                **dict(metadata or {}),
+                "activation_authority": "activate_connected_domain_pipeline",
+                "hydration_authority": CONNECTED_DOMAIN_HYDRATOR_REF,
+            },
+        )
+        # Reserve only after authoritative coordination validation.
+        # Recheck under the cross-process lock to reject allocation races.
+        try:
+            _f20_reserved_id = _f20_reserve_workspace_identity(
+                intent.domain,
+                _f20_data_root,
+                expected_workspace_id=_f20_selected_id,
+            )
+        except _F20IdentityConflict as exc:
+            raise ConnectedDomainActivationConflictError(
+                "Workspace identity reservation conflict."
+            ) from exc
+
+        if _f20_reserved_id != intent.workspace_id:
+            raise ConnectedDomainActivationConflictError(
+                "Reserved identity differs from coordination intent."
+            )
+
+        # A3.2: Validate the canonical workspace profile identity
+        # before creating or submitting runtime work.
+        from pathlib import Path as _WorkspacePath
+        import json as _workspace_json
+
+        _workspace_root = _WorkspacePath(
+            "backend/server/data/workspaces"
+        ).resolve()
+
+        _workspace_id = str(intent.workspace_id)
+
+        _workspace_dir = (
+            _workspace_root / _workspace_id
+        ).resolve()
+
+        if (
+            not _workspace_id
+            or _workspace_dir.parent != _workspace_root
+        ):
+            raise ConnectedDomainActivationError(
+                "Invalid canonical workspace directory identity."
+            )
+
+        _profile_path = (
+            _workspace_dir / "workspace_profile.json"
+        )
+
+        _existing_profile = None
+
+        if _profile_path.exists():
+            try:
+                _existing_profile = _workspace_json.loads(
+                    _profile_path.read_text(
+                        encoding="utf-8-sig"
+                    )
+                )
+            except (OSError, ValueError) as exc:
+                raise ConnectedDomainActivationError(
+                    "Existing workspace profile cannot be read."
+                ) from exc
+
+            if not isinstance(_existing_profile, dict):
+                raise ConnectedDomainActivationError(
+                    "Existing workspace profile is invalid."
+                )
+
+            if (
+                _existing_profile.get("workspace_id")
+                != intent.workspace_id
+                or str(
+                    _existing_profile.get("domain") or ""
+                ).lower() != str(intent.domain).lower()
+                or _existing_profile.get("workspace_mode")
+                not in ("domain", "connect_domain")
+            ):
+                raise ConnectedDomainActivationConflictError(
+                    "Existing workspace identity conflicts with "
+                    "Connected Domain activation."
+                )
+
+        manifest = build_connected_domain_pipeline_manifest(
+            workflow_id=intent.workflow_id,
+        )
+        coordinator_contract = build_connected_domain_coordinator_contract()
+        now = _timestamp()
+        workflow = UniversalWorkflow(
+            workflow_id=intent.workflow_id,
+            workflow_type=coordinator_contract.workflow_type,
+            workflow_version=coordinator_contract.workflow_version,
+            workspace_id=intent.workspace_id,
+            coordinator_id=coordinator_contract.coordinator_id,
+            coordinator_version=coordinator_contract.coordinator_version,
+            correlation_id=intent.correlation_id,
+            parent_workflow_id=None,
+            root_workflow_id=intent.workflow_id,
+            status=UniversalWorkflowStatus.CREATED,
+            input_reference=None,
+            context=dict(intent.context),
+            metadata={
+                **dict(intent.metadata),
+                "activation_version": CONNECTED_DOMAIN_ACTIVATION_VERSION,
+                "manifest_identity_fingerprint": manifest.identity_fingerprint(),
+                "manifest_content_fingerprint": manifest.content_fingerprint(),
+            },
+            current_stage=CONNECTED_DOMAIN_STAGE_IDS[0],
+            pending_stages=CONNECTED_DOMAIN_STAGE_IDS,
+            idempotency_key="connected_domain:" + intent.workflow_id,
+            created_at=now,
+            updated_at=now,
+        )
+        try:
+            existing = repository.load_workflow_record(intent.workflow_id)
+        except WorkflowPersistenceNotFoundError:
+            persistence = repository.save_workflow(workflow)
+            persisted_workflow = workflow
+            workflow_created = True
+        else:
+            persisted_workflow = existing.workflow
+            if (
+                persisted_workflow.workspace_id != intent.workspace_id
+                or persisted_workflow.correlation_id != intent.correlation_id
+                or persisted_workflow.workflow_type != coordinator_contract.workflow_type
+            ):
+                raise ConnectedDomainActivationConflictError(
+                    "Existing workflow identity conflicts with Connect Domain request."
+                )
+            persistence = existing.evidence
+            workflow_created = False
+
+        try:
+            connection = connect_connected_domain_to_universal_coordination(
+                runtime_gateway=runtime_gateway,
+                execution_plan=manifest.execution_plan,
+                stage_references=manifest.stage_references,
+                workspace_id=intent.workspace_id,
+                workspace_name=intent.workspace_name,
+                domain=intent.domain,
+                site_url=intent.site_url,
+                workflow_id=intent.workflow_id,
+                correlation_id=intent.correlation_id,
+                payload_by_stage=hydrated_payloads,
+                metadata=dict(intent.metadata),
+                execution_semantics="dependency_ordered",
+            )
+            submission = connection.runtime_submission
+        except Exception as exc:
+            raise ConnectedDomainPartialActivationError(
+                phase="runtime_submission",
+                submission_confirmed=None,
+            ) from exc
+
+        # Persist the workspace identity only after the canonical
+        # runtime submission has returned successfully.
+        # Never overwrite an existing customer workspace profile.
+        try:
+            if _existing_profile is None:
+                if _profile_path.exists():
+                    raise ConnectedDomainActivationError(
+                        "Workspace profile appeared during activation; "
+                        "refusing to overwrite it."
+                    )
+
+                from backend.server.pipelines.connect_domain.coordinator import (
+                    _persist_workspace_profile,
+                )
+
+                _persist_workspace_profile(
+                    workspace_id=intent.workspace_id,
+                    workspace_name=intent.workspace_name,
+                    workspace_mode="domain",
+                    domain=intent.domain,
+                    site_url=intent.site_url,
+                )
+        except Exception as exc:
+            raise ConnectedDomainPartialActivationError(
+                phase="workspace_profile_persistence",
+                submission_confirmed=True,
+            ) from exc
+
+        # Successful submission means processing, not completed.
+        job_ids = tuple(getattr(submission, "job_ids", ()) or ())
+
+        try:
+            four_pipeline_activation = (
+                _coordinate_four_pipeline_activation_v1(
+                    intent=intent,
+                    canonical_submission=submission,
+                )
+            )
+        except Exception:
+            # The canonical submission and workspace profile
+            # already exist. Do not resubmit or report that
+            # the connection operation never occurred.
+            four_pipeline_activation = {
+                "contract_version": "four_pipeline_activation_v1",
+                "workspace_id": intent.workspace_id,
+                "domain": intent.domain,
+                "workflow_id": intent.workflow_id,
+                "pipeline_count": 4,
+                "confirmed_pipeline_count": None,
+                "activation_status": "activation_unconfirmed",
+                "all_pipelines_activated": False,
+                "automatic_processing_complete": False,
+                "input_dependent_pipelines_ready": False,
+                "pipelines": {},
+                "error_code":
+                    "FOUR_PIPELINE_ACTIVATION_REQUIRES_RECONCILIATION",
+            }
+
+        return {
+            "four_pipeline_activation": four_pipeline_activation,
+            "ok": True,
+            "connected": False,
+            "connection_status": "processing",
+            "execution_mode": "asynchronous",
+            "workspace_id": intent.workspace_id,
+            "workspace_name": intent.workspace_name,
+            "workspace_mode": "connect_domain",
+            "domain": intent.domain,
+            "site_url": intent.site_url,
+            "workflow_id": intent.workflow_id,
+            "correlation_id": intent.correlation_id,
+            "workflow_created": workflow_created,
+            "workflow_status": persisted_workflow.status.value,
+            "job_ids": list(job_ids),
+            "stage_ids": list(CONNECTED_DOMAIN_STAGE_IDS),
+            "pipeline": {
+                "pipeline_id": "connect_domain",
+                "manifest_finalized": True,
+                "runtime_submission_connected": True,
+                "hydration_connected": True,
+            },
+            "persistence": _plain(persistence),
+            "runtime_submission": _plain(submission),
+        }
+
+FUNCTION: _confirm_existing_input_pipeline_readiness_v1
+CATEGORIES: readiness_functions
+LINES: 859-929
+DECORATORS: []
+def _confirm_existing_input_pipeline_readiness_v1(
+    *,
+    context,
+    activation_reference,
+    pipeline,
+    entry_points,
+):
+    """Confirm structural readiness of existing entry points.
+
+    This is not upload admission, execution authorization,
+    document processing or phrase extraction.
+    """
+
+    import json
+    from pathlib import Path
+
+    from backend.server.pipelines.connect_domain.four_pipeline_activation_coordinator import (
+        build_pipeline_activation_reference_v1,
+    )
+
+    expected_reference = build_pipeline_activation_reference_v1(
+        context=context,
+        pipeline=pipeline,
+    )
+
+    if activation_reference != expected_reference:
+        raise ValueError("INPUT_PIPELINE_REFERENCE_MISMATCH")
+
+    root = Path(
+        "backend/server/data/workspaces"
+    ).resolve()
+
+    workspace = (
+        root / context.workspace_id
+    ).resolve()
+
+    if workspace.parent != root:
+        raise ValueError("INPUT_PIPELINE_WORKSPACE_INVALID")
+
+    profile = json.loads(
+        (workspace / "workspace_profile.json").read_text(
+            encoding="utf-8-sig"
+        )
+    )
+
+    if (
+        not isinstance(profile, dict)
+        or profile.get("workspace_id") != context.workspace_id
+        or str(profile.get("domain") or "").lower()
+            != context.domain
+        or profile.get("workspace_mode")
+            not in ("domain", "connect_domain")
+    ):
+        raise ValueError("INPUT_PIPELINE_WORKSPACE_MISMATCH")
+
+    if not entry_points or not all(
+        callable(entry) for entry in entry_points
+    ):
+        raise RuntimeError("INPUT_PIPELINE_ENTRY_POINT_UNAVAILABLE")
+
+    return {
+        "pipeline": pipeline,
+        "workspace_id": context.workspace_id,
+        "domain": context.domain,
+        "workflow_id": context.workflow_id,
+        "activation_reference": activation_reference,
+        "ready": True,
+        "processing_started": False,
+        "processing_complete": False,
+        "runtime_submitted": False,
+    }
+
+FUNCTION: _uploaded_document_readiness_v1
+CATEGORIES: readiness_functions
+LINES: 932-946
+DECORATORS: []
+def _uploaded_document_readiness_v1(
+    *,
+    context,
+    activation_reference,
+):
+    from backend.server.pipelines.upload_document import (
+        run_upload_document,
+    )
+
+    return _confirm_existing_input_pipeline_readiness_v1(
+        context=context,
+        activation_reference=activation_reference,
+        pipeline="uploaded_document_pipeline",
+        entry_points=(run_upload_document,),
+    )
+
+FUNCTION: _smart_phrase_readiness_v1
+CATEGORIES: readiness_functions
+LINES: 949-970
+DECORATORS: []
+def _smart_phrase_readiness_v1(
+    *,
+    context,
+    activation_reference,
+):
+    from backend.server.pipelines.upload_document.uploaded_document_to_highlight_pipeline.coordinator import (
+        run_uploaded_document_to_highlight_pipeline,
+    )
+
+    from backend.server.stores.smart_phrase_extractor import (
+        extract_smart_phrases,
+    )
+
+    return _confirm_existing_input_pipeline_readiness_v1(
+        context=context,
+        activation_reference=activation_reference,
+        pipeline="smart_phrase_extractor_pipeline",
+        entry_points=(
+            run_uploaded_document_to_highlight_pipeline,
+            extract_smart_phrases,
+        ),
+    )
+
+===========================================================================
+FILE: backend/server/pipelines/connect_domain/coordinator.py
+SHA256: bb49a2d228e0239f981b008798210f182efc2844cfd6b4f6cd39e13a4d03178d
+
+FUNCTION: _persist_workspace_profile
+CATEGORIES: status_writers
+LINES: 66-163
+DECORATORS: []
+def _persist_workspace_profile(
+    *,
+    workspace_id: str,
+    workspace_name: str,
+    workspace_mode: str,
+    domain: str,
+    site_url: str | None,
+) -> Path:
+    profile_dir = (
+        Path("backend/server/data/workspaces")
+        / workspace_id
+    )
+
+    profile_path = profile_dir / "workspace_profile.json"
+    profile_dir.mkdir(parents=True, exist_ok=True)
+
+    existing: Dict[str, Any] = {}
+
+    if profile_path.exists():
+        try:
+            loaded = json.loads(
+                profile_path.read_text(encoding="utf-8-sig")
+            )
+        except (OSError, ValueError, UnicodeError) as exc:
+            raise HTTPException(
+                status_code=409,
+                detail="Existing workspace profile is unreadable",
+            ) from exc
+
+        if not isinstance(loaded, dict):
+            raise HTTPException(
+                status_code=409,
+                detail="Existing workspace profile is invalid",
+            )
+
+        if loaded.get("workspace_id") != workspace_id:
+            raise HTTPException(
+                status_code=409,
+                detail="Existing workspace identity mismatch",
+            )
+
+        existing_domain = loaded.get("domain")
+
+        if not isinstance(existing_domain, str):
+            raise HTTPException(
+                status_code=409,
+                detail="Existing workspace domain is missing",
+            )
+
+        try:
+            canonical_existing_domain = _normalize_domain(
+                existing_domain
+            )
+        except HTTPException as exc:
+            raise HTTPException(
+                status_code=409,
+                detail="Existing workspace domain is invalid",
+            ) from exc
+
+        if canonical_existing_domain != domain:
+            raise HTTPException(
+                status_code=409,
+                detail="Workspace ID belongs to another domain",
+            )
+
+        existing = loaded
+
+    now = _now_iso()
+
+    profile = {
+        **existing,
+        "schema_version": "workspace_profile_v2",
+        "workspace_id": workspace_id,
+        "workspace_name": workspace_name,
+        "workspace_mode": workspace_mode,
+        "domain": domain,
+        "site_url": str(site_url or "").strip(),
+        "source_type": "domain",
+        "connection_status": "processing",
+        "created_at": existing.get("created_at") or now,
+        "connected_at": None,
+        "updated_at": now,
+    }
+
+    temporary_path = profile_path.with_suffix(".json.tmp")
+
+    temporary_path.write_text(
+        json.dumps(
+            profile,
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    temporary_path.replace(profile_path)
+
+    return profile_path
+
+FUNCTION: run_connect_domain
+CATEGORIES: status_writers
+LINES: 166-272
+DECORATORS: []
+def run_connect_domain(
+    *,
+    workspace_id: str | None = None,
+    workspace_name: str | None = None,
+    workspace_mode: str = "domain",
+    domain: str | None = None,
+    site_url: str | None = None,
+    url: str | None = None,
+) -> Dict[str, Any]:
+    """
+    Persist the Domain Workspace identity and queue both pipelines.
+    """
+
+    normalized_mode = str(
+        workspace_mode or "domain"
+    ).strip().lower()
+
+    if normalized_mode != "domain":
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "The Connect Domain endpoint accepts only "
+                "workspace_mode='domain'."
+            ),
+        )
+
+    clean_domain = _normalize_domain(
+        domain or url or site_url
+    )
+
+    resolved_workspace_id = _resolve_workspace_id(
+        workspace_id,
+        clean_domain,
+    )
+
+    resolved_workspace_name = _normalize_workspace_name(
+        workspace_name,
+        clean_domain,
+    )
+
+    profile_path = _persist_workspace_profile(
+        workspace_id=resolved_workspace_id,
+        workspace_name=resolved_workspace_name,
+        workspace_mode=normalized_mode,
+        domain=clean_domain,
+        site_url=site_url,
+    )
+
+    registration = ensure_linking_target_pipeline_registration()
+
+    pipeline_1_job = submit_universal_job(
+        workspace_id=resolved_workspace_id,
+        job_type=LINKING_TARGET_PIPELINE_BATCH,
+        pipeline="linking_target_pipeline",
+        stage=LINKING_TARGET_PIPELINE_BATCH,
+        payload={
+            "workspace_id": resolved_workspace_id,
+            "workspace_name": resolved_workspace_name,
+            "workspace_mode": normalized_mode,
+            "domain": clean_domain,
+            "site_url": str(site_url or "").strip(),
+            "source_type": "website",
+            "pipeline": "linking_target_pipeline",
+            "trigger": "canonical_connect_domain_coordinator",
+        },
+    )
+
+    pipeline_2 = run_website_knowledge_pipeline(
+        workspace_id=resolved_workspace_id,
+        domain=clean_domain,
+        url=url,
+    )
+
+    pipeline_1_queued = (
+        (pipeline_1_job.get("orchestration") or {}).get("status")
+        == "queued"
+    )
+
+    overall_ok = bool(
+        pipeline_1_queued
+        and pipeline_2.get("ok")
+    )
+
+    return {
+        "ok": overall_ok,
+        "workspace_id": resolved_workspace_id,
+        "workspace_name": resolved_workspace_name,
+        "workspace_mode": normalized_mode,
+        "domain": clean_domain,
+        "site_url": str(site_url or "").strip(),
+        "connected": overall_ok,
+        "connection_status": (
+            ("processing" if overall_ok else ("pending_runtime_integration" if pipeline_1_queued and pipeline_2.get("execution_status") == "PENDING_RUNTIME_INTEGRATION" else "queue_creation_failed"))
+        ),
+        "execution_mode": "asynchronous",
+        "workspace_profile": str(profile_path),
+        "pipelines": {
+            "linking_target_pipeline": {
+                "ok": pipeline_1_queued,
+                "execution_status": "QUEUED_AWAITING_WORKER",
+                "job_type": LINKING_TARGET_PIPELINE_BATCH,
+                "job": pipeline_1_job,
+                "runtime_registration": registration,
+            },
+            "website_knowledge_pipeline": pipeline_2,
+        },
+    }
+
+===========================================================================
+FILE: backend/server/pipelines/connect_domain/website_knowledge_pipeline/coordinator.py
+SHA256: 04018203c58dec0816251733feede37cfce788f30ad845da6748dc66b4931e1b
+
+FUNCTION: run_website_knowledge_pipeline
+CATEGORIES: status_writers
+LINES: 202-258
+DECORATORS: []
+def run_website_knowledge_pipeline(
+    *,
+    workspace_id: str | None = None,
+    domain: str | None = None,
+    url: str | None = None,
+) -> Dict[str, Any]:
+    """
+    Start Connect Domain Pipeline 2 — Website Knowledge Pipeline.
+
+    This function records the domain connection and creates the existing
+    website_connection_batch job without executing the full workload inside
+    the HTTP route.
+    """
+
+    clean_domain = _normalize_domain(domain or url)
+
+    resolved_workspace_id = _resolve_workspace_id(
+        workspace_id,
+        clean_domain,
+    )
+
+    connected_at = _now_iso()
+
+    live_domain_payload = {
+        "schema_version": "live_domain_connection_v1",
+        "workspace_id": resolved_workspace_id,
+        "domain": clean_domain,
+        "source_type": "website",
+        "status": "pending_runtime_integration",
+        "connection_status": "pending_runtime_integration",
+        "connected_at": connected_at,
+        "updated_at": connected_at,
+        "pipeline": "website_knowledge_pipeline",
+    }
+
+    live_domain_path = (
+        Path("backend/server/data/live_domains")
+        / f"live_domain_{resolved_workspace_id}.json"
+    )
+
+    _write_json(
+        live_domain_path,
+        live_domain_payload,
+    )
+
+
+    return {
+        "ok": False,
+        "workspace_id": resolved_workspace_id,
+        "domain": clean_domain,
+        "connected": True,
+        "connection_status": "pending_runtime_integration",
+        "execution_status": "PENDING_RUNTIME_INTEGRATION",
+        "pipeline": "website_knowledge_pipeline",
+        "live_domain_record": str(live_domain_path),
+        "job": None,
+    }
+
+===========================================================================
+FILE: backend/server/pipelines/upload_document/upload_recovery_executor.py
+SHA256: 1a5e4bd0c7456d037f2067721b5464cb99dc3899560cd10e04eba72dd983d28a
+
+FUNCTION: readiness
+CATEGORIES: readiness_functions
+LINES: 172-173
+DECORATORS: []
+def readiness():
+                return evaluate_source_semantic_readiness(workspace_id=workspace_id, source_type='uploaded_document', source_id=document_id, document_id=canonical_id, content_hash=content_hash)
+
+===========================================================================
+FILE: backend/server/routes/site_workspace.py
+SHA256: 44b7c5126fcd80cc623bcad34470aa008dbe0f8a51652e319b13cb74d702df52
+
+FUNCTION: connect_domain
+CATEGORIES: status_writers
+LINES: 31-182
+DECORATORS: ["router.post('/connect_domain')"]
+def connect_domain(
+    payload: ConnectDomainRequest,
+    request: Request,
+) -> Dict[str, Any]:
+    """Submit one Connected Domain workflow through the canonical runtime."""
+    # F11: Reject invalid requests before runtime activation.
+    from backend.server.pipelines.connect_domain.coordinator import (
+        ConnectedDomainPipelineCoordinatorError,
+        coordinate_connect_domain_pipeline,
+    )
+
+    if payload.workspace_mode != "domain":
+        raise HTTPException(
+            status_code=400,
+            detail="Connect Domain requires workspace_mode='domain'.",
+        )
+
+    try:
+        coordinate_connect_domain_pipeline(
+            workspace_id=payload.workspace_id,
+            workspace_name=payload.workspace_name,
+            domain=payload.domain,
+            site_url=payload.site_url,
+            url=payload.url,
+        )
+    except ConnectedDomainPipelineCoordinatorError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Invalid Connect Domain request. "
+                "Check the domain, workspace ID, and website URL."
+            ),
+        ) from exc
+
+    # A3.2_9_7_14_12_LOCAL_EXISTING_WORKSPACE_REOPEN
+    # Temporary development-only path. Not customer authorization.
+    # Must remain disabled outside local development.
+    import os
+    import json
+    from pathlib import Path
+
+    if (
+        os.environ.get("LC_DEV_EXISTING_WORKSPACE_REOPEN") == "1"
+        and request.client is not None
+        and request.client.host in ("127.0.0.1", "::1")
+    ):
+        from backend.server.pipelines.connect_domain.workspace_identity_allocator import (
+            select_workspace_id,
+            WorkspaceIdentityConflict,
+            _canonical_domain,
+        )
+
+        root = Path("backend/server/data").resolve()
+
+        try:
+            canonical_domain = _canonical_domain(payload.domain)
+            selected_id = select_workspace_id(canonical_domain, root)
+        except (WorkspaceIdentityConflict, ValueError, TypeError):
+            selected_id = None
+
+        if selected_id:
+            profile_path = (
+                root / "workspaces" / selected_id /
+                "workspace_profile.json"
+            )
+            live_path = (
+                root / "live_domains" /
+                f"live_domain_{selected_id}.json"
+            )
+
+            if profile_path.is_file() and live_path.is_file():
+                try:
+                    profile = json.loads(
+                        profile_path.read_text(encoding="utf-8-sig")
+                    )
+                    live = json.loads(
+                        live_path.read_text(encoding="utf-8-sig")
+                    )
+                except (OSError, ValueError, UnicodeError):
+                    profile = None
+                    live = None
+
+                if (
+                    isinstance(profile, dict)
+                    and isinstance(live, dict)
+                    and profile.get("workspace_id") == selected_id
+                    and live.get("workspace_id") == selected_id
+                    and profile.get("domain") == canonical_domain
+                    and live.get("domain") == canonical_domain
+                    and profile.get("workspace_mode") in (
+                        "domain", "connect_domain"
+                    )
+                    and (
+                        payload.workspace_id is None
+                        or payload.workspace_id == selected_id
+                    )
+                ):
+                    return {
+                        "ok": True,
+                        "workspace_id": selected_id,
+                        "domain": canonical_domain,
+                        "workspace_name": profile.get("workspace_name"),
+                        "connection_status": profile.get(
+                            "connection_status", "pending"
+                        ),
+                        "existing_workspace": True,
+                        "reopened": True,
+                        "runtime_submission": None,
+                    }
+
+    runtime_gateway = getattr(
+        request.app.state,
+        "runtime_coordination_gateway",
+        None,
+    )
+    if runtime_gateway is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Runtime Coordination Gateway is unavailable.",
+        )
+    from backend.server.pipelines.connect_domain.activation import (
+        activate_connected_domain_pipeline,
+        ConnectedDomainActivationConflictError,
+    )
+    try:
+        return activate_connected_domain_pipeline(
+            runtime_gateway=runtime_gateway,
+            workspace_id=payload.workspace_id,
+            workspace_name=payload.workspace_name,
+            domain=payload.domain,
+            site_url=payload.site_url,
+            url=payload.url,
+        )
+
+    except ConnectedDomainActivationConflictError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Workspace identity conflict. "
+                "Verify the existing workspace before retrying."
+            ),
+        ) from exc
+    except Exception as exc:
+        # The submission or persistence state may be uncertain.
+        # Never automatically retry or claim no work occurred.
+        raise HTTPException(
+            status_code=500,
+            detail=(
+                "Could not complete or confirm the workspace "
+                "connection. Verify workspace status before retrying."
+            ),
+        ) from exc
+
+===========================================================================
+FILE: backend/server/routes/workspace_autosave.py
+SHA256: af101463734c72c9b865f989e5c7fbbe4619ac6422252f54071dcfd9a4948ccc
+
+FUNCTION: list_saved_workspace_sessions
+CATEGORIES: status_routes
+LINES: 234-270
+DECORATORS: ["router.get('/saved-sessions')"]
+def list_saved_workspace_sessions(workspace_id: str) -> Dict[str, Any]:
+    workspace_id = workspace_id.strip()
+
+    if not workspace_id:
+        raise HTTPException(status_code=400, detail="workspace_id is required")
+
+    from backend.server.stores.workspace_session_store import saved_sessions_root
+
+    root = saved_sessions_root(workspace_id)
+    sessions = []
+
+    if root.exists():
+        for session_dir in sorted(root.iterdir(), reverse=True):
+            if not session_dir.is_dir():
+                continue
+
+            manifest = read_json(session_dir / "manifest.json") or {}
+
+            if not isinstance(manifest, dict):
+                manifest = {}
+
+            sessions.append({
+                "session_id": manifest.get("session_id") or session_dir.name,
+                "title": manifest.get("title") or session_dir.name,
+                "domain": manifest.get("domain") or "",
+                "created_at": manifest.get("created_at") or "",
+                "updated_at": manifest.get("updated_at") or "",
+                "active_document_id": manifest.get("active_document_id") or "",
+                "path": str(session_dir),
+            })
+
+    return {
+        "ok": True,
+        "workspace_id": workspace_id,
+        "count": len(sessions),
+        "sessions": sessions,
+    }
+
+FUNCTION: load_saved_workspace_session
+CATEGORIES: status_routes
+LINES: 274-306
+DECORATORS: ["router.get('/saved-session')"]
+def load_saved_workspace_session(workspace_id: str, session_id: str) -> Dict[str, Any]:
+    workspace_id = workspace_id.strip()
+    session_id = session_id.strip()
+
+    if not workspace_id:
+        raise HTTPException(status_code=400, detail="workspace_id is required")
+
+    if not session_id:
+        raise HTTPException(status_code=400, detail="session_id is required")
+
+    root = session_root(workspace_id, session_id)
+
+    if not root.exists():
+        raise HTTPException(status_code=404, detail="saved session not found")
+
+    manifest = read_json(root / "manifest.json") or {}
+    documents = read_json(root / "documents" / "documents.json") or {}
+    imported_sitemaps = read_json(root / "imports" / "imported_sitemaps.json") or {}
+    draft_topics = read_json(root / "drafts" / "draft_topics.json") or {}
+    engine_state = read_json(root / "engine" / "session_state.json") or {}
+    decisions = read_json(root / "decisions" / "decisions.json") or {}
+
+    return {
+        "ok": True,
+        "workspace_id": workspace_id,
+        "session_id": session_id,
+        "manifest": manifest,
+        "documents": documents,
+        "imported_sitemaps": imported_sitemaps,
+        "draft_topics": draft_topics,
+        "engine_state": engine_state,
+        "decisions": decisions,
+    }
+
+FUNCTION: list_workspace_folder_items
+CATEGORIES: status_routes, status_writers
+LINES: 311-369
+DECORATORS: ["router.get('/workspace-folder')"]
+def list_workspace_folder_items() -> Dict[str, Any]:
+    from backend.server.stores.workspace_session_store import DATA_DIR
+
+    items = []
+
+    if DATA_DIR.exists():
+        for ws_dir in sorted(DATA_DIR.iterdir()):
+            if not ws_dir.is_dir():
+                continue
+
+            workspace_id = ws_dir.name
+            profile_path = ws_dir / "workspace_profile.json"
+            profile = read_json(profile_path) or {}
+
+            saved_root = ws_dir / "saved_sessions"
+            latest_updated = ""
+            latest_session_id = ""
+
+            if saved_root.exists():
+                for session_dir in saved_root.iterdir():
+                    if not session_dir.is_dir():
+                        continue
+
+                    manifest = read_json(session_dir / "manifest.json") or {}
+                    if not isinstance(manifest, dict):
+                        manifest = {}
+
+                    updated_at = manifest.get("updated_at") or manifest.get("created_at") or ""
+
+                    if updated_at > latest_updated:
+                        latest_updated = updated_at
+                        latest_session_id = manifest.get("session_id") or session_dir.name
+
+            workspace_name = ""
+            if isinstance(profile, dict):
+                workspace_name = profile.get("workspace_name") or ""
+
+            if not workspace_name:
+                workspace_name = workspace_id.replace("ws_", "").replace("_", " ").title()
+
+            # LC_WORKSPACE_FOLDER_METADATA_3_2_5
+            items.append({
+                "workspace_id": workspace_id,
+                "workspace_name": workspace_name,
+                "latest_session_id": latest_session_id,
+                "updated_at": latest_updated,
+                "workspace_mode": profile.get("workspace_mode") if isinstance(profile, dict) else "",
+                "site_url": profile.get("site_url") if isinstance(profile, dict) else "",
+                "domain": profile.get("domain") if isinstance(profile, dict) else "",
+                "source_type": profile.get("source_type") if isinstance(profile, dict) else "",
+                # LC_WORK_FOLDER_CONNECTION_STATUS_6_8_BACKEND
+                "connection_status": profile.get("connection_status") if isinstance(profile, dict) else "",
+            })
+
+    return {
+        "ok": True,
+        "count": len(items),
+        "workspaces": items,
+    }
+
+FUNCTION: disconnect_workspace_domain
+CATEGORIES: status_writers
+LINES: 423-465
+DECORATORS: ["router.post('/disconnect_domain')"]
+def disconnect_workspace_domain(payload: Dict[str, Any]) -> Dict[str, Any]:
+    workspace_id = str(payload.get("workspace_id") or "").strip()
+
+    if not workspace_id:
+        raise HTTPException(status_code=400, detail="workspace_id is required")
+
+    from backend.server.stores.workspace_session_store import workspace_root
+
+    root = workspace_root(workspace_id)
+    root.mkdir(parents=True, exist_ok=True)
+
+    profile_path = root / "workspace_profile.json"
+    profile = read_json(profile_path) or {}
+
+    if not isinstance(profile, dict):
+        profile = {}
+
+    old_domain = str(profile.get("domain") or "").strip()
+
+    profile["workspace_id"] = workspace_id
+    profile["domain"] = ""
+    profile["connection_status"] = "disconnected"
+    profile["disconnected_at"] = utc_now_iso()
+    profile["updated_at"] = utc_now_iso()
+
+    if "site_url" not in profile:
+        profile["site_url"] = ""
+
+    if "workspace_mode" not in profile:
+        profile["workspace_mode"] = "blank"
+
+    if "source_type" not in profile:
+        profile["source_type"] = profile.get("workspace_mode") or "blank"
+
+    write_json(profile_path, profile)
+
+    return {
+        "ok": True,
+        "workspace_id": workspace_id,
+        "old_domain": old_domain,
+        "connection_status": "disconnected",
+        "workspace": profile,
+    }
+
+===========================================================================
+FILE: backend/server/runtime/universal_orchestration/runtime_handoff.py
+SHA256: 395ccf830011fb953d3db8f72980cef5a210c9891ec39f064054698e5c49ba6b
+
+FUNCTION: _require_stage_readiness
+CATEGORIES: readiness_functions
+LINES: 126-144
+DECORATORS: []
+def _require_stage_readiness(
+    value: Any,
+) -> UniversalOrchestrationStageReadiness:
+
+    if not isinstance(
+        value,
+        UniversalOrchestrationStageReadiness,
+    ):
+
+        raise UniversalOrchestrationRuntimeHandoffError(
+            (
+                "stage_readiness must be a "
+                "UniversalOrchestrationStageReadiness."
+            ),
+            code="invalid_runtime_handoff_stage_readiness",
+            value=value,
+        )
+
+    return value
+
+===========================================================================
+FILE: backend/server/runtime/universal_orchestration/stage_readiness.py
+SHA256: 707182130e42d783d13081ad54ebd801f584fe26bf6e85c7d8069204119a29b1
+
+FUNCTION: _validate_stage_readiness_alignment
+CATEGORIES: readiness_functions
+LINES: 121-202
+DECORATORS: []
+def _validate_stage_readiness_alignment(
+    *,
+    dependency_resolution: (
+        UniversalOrchestrationDependencyResolution
+    ),
+    execution_plan: UniversalOrchestrationExecutionPlan,
+) -> None:
+
+    if (
+        dependency_resolution.identity
+        != execution_plan.identity
+    ):
+
+        raise UniversalOrchestrationStageReadinessError(
+            (
+                "Dependency Resolution and Execution Plan "
+                "must belong to the same orchestration identity."
+            ),
+            code="stage_readiness_identity_mismatch",
+            value=(
+                dependency_resolution.identity.orchestration_run_id,
+                execution_plan.identity.orchestration_run_id,
+            ),
+        )
+
+    job_id = (
+        dependency_resolution.job_id
+    )
+
+    if (
+        job_id
+        not in execution_plan.job_map
+    ):
+
+        raise UniversalOrchestrationStageReadinessError(
+            (
+                "Dependency Resolution target job must "
+                "exist in the Execution Plan."
+            ),
+            code="stage_readiness_target_not_in_execution_plan",
+            value=job_id,
+        )
+
+    planned_job = (
+        execution_plan.job_map[
+            job_id
+        ]
+    )
+
+    if (
+        planned_job
+        != dependency_resolution.target_job
+    ):
+
+        raise UniversalOrchestrationStageReadinessError(
+            (
+                "Dependency Resolution target_job must "
+                "exactly match the planned UniversalJob."
+            ),
+            code="stage_readiness_target_job_mismatch",
+            value=job_id,
+        )
+
+    planned_dependencies = (
+        execution_plan.dependency_map[
+            job_id
+        ]
+    )
+
+    if (
+        planned_dependencies
+        != dependency_resolution.dependency_job_ids
+    ):
+
+        raise UniversalOrchestrationStageReadinessError(
+            (
+                "Dependency Resolution dependency structure "
+                "must match the Execution Plan."
+            ),
+            code="stage_readiness_dependency_structure_mismatch",
+            value=job_id,
+        )
+
+FUNCTION: classify_universal_orchestration_stage_readiness
+CATEGORIES: readiness_functions
+LINES: 205-251
+DECORATORS: []
+def classify_universal_orchestration_stage_readiness(
+    dependency_resolution: Any,
+) -> UniversalOrchestrationStageReadinessClassification:
+
+    resolution = (
+        _require_dependency_resolution(
+            dependency_resolution
+        )
+    )
+
+    if (
+        resolution.has_terminal_dependency_failure
+    ):
+
+        return (
+            UniversalOrchestrationStageReadinessClassification
+            .BLOCKED
+        )
+
+    if (
+        resolution.has_unresolved_dependencies
+        or
+        resolution.has_missing_dependency_evidence
+    ):
+
+        return (
+            UniversalOrchestrationStageReadinessClassification
+            .WAITING
+        )
+
+    if (
+        resolution.all_dependencies_satisfied
+    ):
+
+        return (
+            UniversalOrchestrationStageReadinessClassification
+            .READY
+        )
+
+    raise UniversalOrchestrationStageReadinessError(
+        (
+            "Dependency Resolution evidence does not map "
+            "to a canonical readiness classification."
+        ),
+        code="inconsistent_stage_readiness_evidence",
+        value=resolution.job_id,
+    )
+
+FUNCTION: reason_for_universal_orchestration_stage_readiness
+CATEGORIES: readiness_functions
+LINES: 254-287
+DECORATORS: []
+def reason_for_universal_orchestration_stage_readiness(
+    dependency_resolution: Any,
+) -> UniversalOrchestrationStageReadinessReason:
+
+    classification = (
+        classify_universal_orchestration_stage_readiness(
+            dependency_resolution
+        )
+    )
+
+    if (
+        classification
+        is UniversalOrchestrationStageReadinessClassification.BLOCKED
+    ):
+
+        return (
+            UniversalOrchestrationStageReadinessReason
+            .TERMINAL_DEPENDENCY_FAILURE
+        )
+
+    if (
+        classification
+        is UniversalOrchestrationStageReadinessClassification.WAITING
+    ):
+
+        return (
+            UniversalOrchestrationStageReadinessReason
+            .DEPENDENCY_EVIDENCE_PENDING
+        )
+
+    return (
+        UniversalOrchestrationStageReadinessReason
+        .ALL_DEPENDENCIES_SATISFIED
+    )
+
+FUNCTION: evaluate_universal_orchestration_stage_readiness
+CATEGORIES: readiness_functions
+LINES: 512-529
+DECORATORS: []
+def evaluate_universal_orchestration_stage_readiness(
+    *,
+    dependency_resolution: Any,
+    execution_plan: Any,
+) -> UniversalOrchestrationStageReadiness:
+
+    return UniversalOrchestrationStageReadiness(
+        dependency_resolution=(
+            _require_dependency_resolution(
+                dependency_resolution
+            )
+        ),
+        execution_plan=(
+            _require_execution_plan(
+                execution_plan
+            )
+        ),
+    )
+
+FUNCTION: explain_universal_orchestration_stage_readiness_v1
+CATEGORIES: readiness_functions
+LINES: 532-655
+DECORATORS: []
+def explain_universal_orchestration_stage_readiness_v1(
+) -> Mapping[str, Any]:
+
+    return MappingProxyType(
+        {
+            "phase":
+                "5.1.6",
+
+            "component":
+                "Universal Orchestration Stage Readiness Evaluation",
+
+            "version":
+                UNIVERSAL_ORCHESTRATION_STAGE_READINESS_VERSION,
+
+            "schema_version":
+                UNIVERSAL_ORCHESTRATION_STAGE_READINESS_SCHEMA_VERSION,
+
+            "stored_fields": (
+                "dependency_resolution",
+                "execution_plan",
+                "schema_version",
+            ),
+
+            "classifications": (
+                "ready",
+                "waiting",
+                "blocked",
+            ),
+
+            "precedence_rule": (
+                "BLOCKED outranks WAITING; WAITING outranks READY."
+            ),
+
+            "blocked_rule": (
+                "Any terminally-unsatisfied dependency evidence "
+                "classifies the target as BLOCKED."
+            ),
+
+            "waiting_rule": (
+                "Without terminal dependency failure, unresolved "
+                "or missing dependency evidence classifies the "
+                "target as WAITING."
+            ),
+
+            "ready_rule": (
+                "Without terminal failure, unresolved dependencies, "
+                "or missing evidence, all dependencies satisfied "
+                "classifies the target as READY."
+            ),
+
+            "zero_dependency_rule": (
+                "A zero-dependency target is READY because its "
+                "dependency prerequisites are vacuously satisfied."
+            ),
+
+            "target_status_boundary": (
+                "5.1.6 does not inspect target UniversalJob.status; "
+                "readiness is dependency-prerequisite evidence, not "
+                "job lifecycle or runtime-handoff eligibility."
+            ),
+
+            "handoff_boundary": (
+                "Whether a READY target may actually proceed to "
+                "runtime handoff belongs to 5.1.7."
+            ),
+
+            "suspension_boundary": (
+                "Suspension/resume eligibility belongs to 5.1.12."
+            ),
+
+            "dependency_boundary": (
+                "Dependency status interpretation belongs to frozen "
+                "5.1.4 Dependency Resolution."
+            ),
+
+            "planning_boundary": (
+                "Dependency graph topology belongs to frozen "
+                "5.1.5 Execution Planning."
+            ),
+
+            "alignment_rule": (
+                "Dependency Resolution and Execution Plan must share "
+                "the same orchestration identity and exact target "
+                "UniversalJob/dependency structure."
+            ),
+
+            "prohibitions": (
+                "does not inspect target UniversalJob.status",
+                "does not use job priority",
+                "does not use queue priority",
+                "does not use created_at",
+                "does not use scheduled_at",
+                "does not use retry or attempt counts",
+                "does not evaluate worker health",
+                "does not evaluate worker capability",
+                "does not evaluate worker capacity",
+                "does not evaluate worker availability",
+                "does not evaluate queue capacity",
+                "does not evaluate backpressure",
+                "does not evaluate lease availability",
+                "does not transition orchestration state",
+                "does not perform runtime handoff",
+                "does not coordinate actual fan-out",
+                "does not coordinate actual fan-in",
+                "does not evaluate conditional branches",
+                "does not enqueue jobs",
+                "does not dequeue jobs",
+                "does not claim jobs",
+                "does not assign workers",
+                "does not acquire worker leases",
+                "does not register runtime handlers",
+                "does not dispatch runtime handlers",
+                "does not execute runtime handlers",
+                "does not execute jobs",
+                "does not access Runtime State Store",
+                "does not persist readiness",
+                "does not import Universal Coordination Framework",
+                "does not invoke pipeline coordinators",
+                "does not use wall clock",
+                "does not perform filesystem I/O",
+                "does not perform network I/O",
+            ),
+        }
+    )
+
+===========================================================================
+FILE: backend/server/runtime/universal_queue/scheduling.py
+SHA256: aa3a2d8548390b3f5ba9709d2942f780ba9e1213d6bda24d0429bad74a79b870
+
+FUNCTION: evaluate_universal_queue_readiness
+CATEGORIES: readiness_functions
+LINES: 457-527
+DECORATORS: []
+def evaluate_universal_queue_readiness(
+    *,
+    scheduled_at: str | None,
+    evaluation_time: str,
+) -> UniversalQueueReadiness:
+    """
+    Evaluate time eligibility only.
+
+    No sleeping, persistence, queue mutation or status transition
+    is performed.
+    """
+
+    canonical_scheduled = (
+        normalize_universal_queue_scheduled_at(
+            scheduled_at
+        )
+    )
+
+    canonical_evaluation = (
+        normalize_universal_queue_evaluation_time(
+            evaluation_time
+        )
+    )
+
+    if canonical_scheduled is None:
+
+        return UniversalQueueReadiness(
+            scheduled_at=None,
+            evaluation_time=canonical_evaluation,
+            eligible=True,
+            immediate=True,
+            seconds_until_eligible=0.0,
+            reason="immediate",
+        )
+
+    scheduled_dt = (
+        _canonical_to_datetime(
+            canonical_scheduled
+        )
+    )
+
+    evaluation_dt = (
+        _canonical_to_datetime(
+            canonical_evaluation
+        )
+    )
+
+    delta = (
+        scheduled_dt
+        - evaluation_dt
+    ).total_seconds()
+
+    if delta <= 0:
+
+        return UniversalQueueReadiness(
+            scheduled_at=canonical_scheduled,
+            evaluation_time=canonical_evaluation,
+            eligible=True,
+            immediate=False,
+            seconds_until_eligible=0.0,
+            reason="scheduled_time_reached",
+        )
+
+    return UniversalQueueReadiness(
+        scheduled_at=canonical_scheduled,
+        evaluation_time=canonical_evaluation,
+        eligible=False,
+        immediate=False,
+        seconds_until_eligible=delta,
+        reason="scheduled_for_future",
+    )
+
+===========================================================================
+FILE: backend/server/semantic_intelligence/end_to_end_semantic_intelligence_certification_v1.py
+SHA256: 5a3d88c6337e9894e5fc687a2e8c064bb25438e01f964ba611cc7fd2e34fb533
+
+FUNCTION: validate_end_to_end_readiness_handoff_v1
+CATEGORIES: readiness_functions
+LINES: 5448-6500
+DECORATORS: []
+def validate_end_to_end_readiness_handoff_v1(
+    boundary_result: dict[str, Any],
+) -> dict[str, Any]:
+    """
+    4.6.30G ? End-to-End Readiness & Handoff Validation.
+
+    Validates that the certified Universal Semantic Intelligence system
+    is ready for downstream read-only consumption.
+
+    This stage defines and validates handoff readiness only.
+    It does not perform runtime integration, persistence, target
+    resolution, linking decisions, highlighting, or semantic mutation.
+    """
+
+    if not isinstance(
+        boundary_result,
+        dict,
+    ):
+        raise EndToEndSemanticIntelligenceCertificationError(
+            "boundary_result must be a dictionary."
+        )
+
+    expected = {
+        "schema":
+            "mutation_decision_resolver_boundary_certification_result_v1",
+
+        "certification_version":
+            END_TO_END_SEMANTIC_INTELLIGENCE_CERTIFICATION_VERSION,
+
+        "phase":
+            END_TO_END_SEMANTIC_INTELLIGENCE_CERTIFICATION_PHASE,
+
+        "patch":
+            "4.6.30F",
+
+        "status":
+            "MUTATION_DECISION_RESOLVER_BOUNDARIES_CERTIFIED",
+
+        "policy":
+            "CERTIFIED_MUTATION_DECISION_RESOLVER_BOUNDARIES",
+
+        "next":
+            "end_to_end_readiness_handoff_validation",
+    }
+
+    for key, expected_value in expected.items():
+
+        if boundary_result.get(
+            key
+        ) != expected_value:
+
+            raise EndToEndSemanticIntelligenceCertificationError(
+                "Invalid 4.6.30F lifecycle field: "
+                f"{key}"
+            )
+
+    required_true = (
+        "mutation_boundary_certified",
+        "decision_boundary_certified",
+        "resolver_boundary_certified",
+        "ownership_boundary_certified",
+    )
+
+    for flag in required_true:
+
+        if boundary_result.get(
+            flag
+        ) is not True:
+
+            raise EndToEndSemanticIntelligenceCertificationError(
+                "Required 4.6.30F boundary certification missing: "
+                f"{flag}"
+            )
+
+    prohibited_states = (
+        "truth_adjudicated",
+        "truth_promoted",
+        "semantic_state_mutated",
+        "new_semantic_decision_created",
+        "semantic_memory_written",
+        "semantic_memory_mutated",
+        "learning_engine_output_mutated",
+        "graph_mutated",
+        "authority_rescored",
+        "claim_integrity_redecided",
+        "conflict_reclassified",
+        "guard_disposition_changed",
+        "candidate_scored",
+        "route_assigned",
+        "target_created",
+        "target_repartitioned",
+        "internal_target_selected",
+        "semantic_target_selected",
+        "external_target_selected",
+        "target_selected",
+        "target_scored",
+        "external_url_discovery_performed",
+        "runtime_reasoning_performed",
+        "linking_decision_performed",
+        "highlight_created",
+        "runtime_integration_performed",
+        "persistence_performed",
+    )
+
+    for flag in prohibited_states:
+
+        if boundary_result.get(
+            flag
+        ) is not False:
+
+            raise EndToEndSemanticIntelligenceCertificationError(
+                "Unsafe 4.6.30G input state: "
+                f"{flag}"
+            )
+
+    boundary_bundle = boundary_result.get(
+        "mutation_decision_resolver_boundary_bundle"
+    )
+
+    if not isinstance(
+        boundary_bundle,
+        dict,
+    ):
+        raise EndToEndSemanticIntelligenceCertificationError(
+            "mutation_decision_resolver_boundary_bundle "
+            "must be a dictionary."
+        )
+
+    if (
+        boundary_bundle.get("schema")
+        != "mutation_decision_resolver_boundary_certification_bundle_v1"
+    ):
+        raise EndToEndSemanticIntelligenceCertificationError(
+            "Invalid mutation/decision/resolver bundle schema."
+        )
+
+    for flag in (
+        "mutation_boundary_certified",
+        "decision_boundary_certified",
+        "resolver_boundary_certified",
+        "ownership_boundary_certified",
+        "all_boundary_records_certified",
+        "semantic_certification_observational_only",
+    ):
+        if boundary_bundle.get(
+            flag
+        ) is not True:
+
+            raise EndToEndSemanticIntelligenceCertificationError(
+                "Required boundary bundle guarantee missing: "
+                f"{flag}"
+            )
+
+    source_preservation_result = boundary_result.get(
+        "source_preservation_result"
+    )
+
+    if not isinstance(
+        source_preservation_result,
+        dict,
+    ):
+        raise EndToEndSemanticIntelligenceCertificationError(
+            "source_preservation_result must be a dictionary."
+        )
+
+    required_preservation_true = (
+        "preservation_boundary_certified",
+        "non_truth_boundary_certified",
+        "semantic_meaning_preserved",
+        "source_identity_preserved",
+        "provenance_preserved",
+        "lineage_preserved",
+        "conflict_exception_context_preserved",
+        "uncertainty_preserved",
+        "retrieval_state_preserved",
+        "truth_separation_preserved",
+        "decision_trace_preserved",
+    )
+
+    for flag in required_preservation_true:
+
+        if source_preservation_result.get(
+            flag
+        ) is not True:
+
+            raise EndToEndSemanticIntelligenceCertificationError(
+                "Required preservation guarantee missing: "
+                f"{flag}"
+            )
+
+    source_memory_object_ids = boundary_result.get(
+        "source_memory_object_ids"
+    )
+
+    source_memory_object_count = boundary_result.get(
+        "source_memory_object_count"
+    )
+
+    if not isinstance(
+        source_memory_object_ids,
+        tuple,
+    ):
+        raise EndToEndSemanticIntelligenceCertificationError(
+            "source_memory_object_ids must be a tuple."
+        )
+
+    if (
+        not isinstance(
+            source_memory_object_count,
+            int,
+        )
+        or source_memory_object_count
+        != len(
+            source_memory_object_ids
+        )
+    ):
+        raise EndToEndSemanticIntelligenceCertificationError(
+            "Source memory object count mismatch."
+        )
+
+    if len(
+        source_memory_object_ids
+    ) != len(
+        set(
+            source_memory_object_ids
+        )
+    ):
+        raise EndToEndSemanticIntelligenceCertificationError(
+            "Source memory object IDs must be unique."
+        )
+
+    source_semantic_memory_package_id = boundary_result.get(
+        "source_semantic_memory_package_id"
+    )
+
+    source_semantic_memory_package_digest = boundary_result.get(
+        "source_semantic_memory_package_digest"
+    )
+
+    source_semantic_memory_lineage_root_id = boundary_result.get(
+        "source_semantic_memory_lineage_root_id"
+    )
+
+    source_explainability_package_id = boundary_result.get(
+        "source_explainability_package_id"
+    )
+
+    source_explainability_package_digest = boundary_result.get(
+        "source_explainability_package_digest"
+    )
+
+    if (
+        not isinstance(
+            source_semantic_memory_package_id,
+            str,
+        )
+        or not source_semantic_memory_package_id.startswith(
+            "finalsemanticmemory:v1:"
+        )
+    ):
+        raise EndToEndSemanticIntelligenceCertificationError(
+            "Invalid Semantic Memory package identity."
+        )
+
+    if (
+        not isinstance(
+            source_semantic_memory_package_digest,
+            str,
+        )
+        or len(
+            source_semantic_memory_package_digest
+        )
+        != 64
+    ):
+        raise EndToEndSemanticIntelligenceCertificationError(
+            "Invalid Semantic Memory package digest."
+        )
+
+    if (
+        not isinstance(
+            source_semantic_memory_lineage_root_id,
+            str,
+        )
+        or not source_semantic_memory_lineage_root_id.startswith(
+            "semanticmemorylineageroot:v1:"
+        )
+    ):
+        raise EndToEndSemanticIntelligenceCertificationError(
+            "Invalid Semantic Memory lineage root."
+        )
+
+    if (
+        not isinstance(
+            source_explainability_package_id,
+            str,
+        )
+        or not source_explainability_package_id.startswith(
+            "finalexplainability:v1:"
+        )
+    ):
+        raise EndToEndSemanticIntelligenceCertificationError(
+            "Invalid Explainability package identity."
+        )
+
+    if (
+        source_explainability_package_id
+        != "finalexplainability:v1:"
+        + source_explainability_package_digest
+    ):
+        raise EndToEndSemanticIntelligenceCertificationError(
+            "Explainability package ID/digest mismatch."
+        )
+
+    handoff_destinations = (
+        {
+            "destination":
+                "SEMANTIC_INTELLIGENCE_RUNTIME_READER",
+
+            "purpose":
+                "READ_CERTIFIED_SEMANTIC_STATE",
+
+            "mode":
+                "READ_ONLY",
+
+            "ready":
+                True,
+
+            "integration_performed":
+                False,
+        },
+        {
+            "destination":
+                "EDITOR_EXPLANATION_SURFACE",
+
+            "purpose":
+                "DISPLAY_USER_FACING_EXPLANATION",
+
+            "mode":
+                "READ_ONLY",
+
+            "ready":
+                True,
+
+            "integration_performed":
+                False,
+        },
+        {
+            "destination":
+                "API_EXPLANATION_SURFACE",
+
+            "purpose":
+                "EXPOSE_CERTIFIED_EXPLANATION_RESULT",
+
+            "mode":
+                "READ_ONLY",
+
+            "ready":
+                True,
+
+            "integration_performed":
+                False,
+        },
+        {
+            "destination":
+                "OWNER_CONTROL_CONSOLE_AUDIT_SURFACE",
+
+            "purpose":
+                "DISPLAY_PROVENANCE_LINEAGE_BOUNDARY_AND_AUDIT_STATE",
+
+            "mode":
+                "READ_ONLY",
+
+            "ready":
+                True,
+
+            "integration_performed":
+                False,
+        },
+        {
+            "destination":
+                "DOWNSTREAM_LINKING_CONSUMERS",
+
+            "purpose":
+                "CONSUME_CERTIFIED_SEMANTIC_CONTEXT_WITHOUT_TRANSFERRING_OWNERSHIP",
+
+            "mode":
+                "READ_ONLY_INPUT",
+
+            "ready":
+                True,
+
+            "integration_performed":
+                False,
+        },
+        {
+            "destination":
+                "SEMANTIC_PERSISTENCE_ADAPTER",
+
+            "purpose":
+                "FUTURE_PERSISTENCE_OF_CERTIFIED_PACKAGE",
+
+            "mode":
+                "CONTRACT_READY_ONLY",
+
+            "ready":
+                True,
+
+            "integration_performed":
+                False,
+        },
+    )
+
+    handoff_records = []
+
+    for index, item in enumerate(
+        handoff_destinations,
+        start=1,
+    ):
+
+        payload = {
+            "destination":
+                item[
+                    "destination"
+                ],
+
+            "purpose":
+                item[
+                    "purpose"
+                ],
+
+            "mode":
+                item[
+                    "mode"
+                ],
+
+            "source_boundary_bundle_id":
+                boundary_bundle.get(
+                    "boundary_bundle_id"
+                ),
+
+            "source_explainability_package_id":
+                source_explainability_package_id,
+        }
+
+        serialized = json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+        )
+
+        digest = hashlib.sha256(
+            serialized.encode(
+                "utf-8"
+            )
+        ).hexdigest()
+
+        handoff_records.append(
+            {
+                "schema":
+                    "semantic_intelligence_handoff_readiness_record_v1",
+
+                "handoff_record_id":
+                    "semantichandoff:v1:"
+                    + digest,
+
+                "handoff_record_digest":
+                    digest,
+
+                "handoff_index":
+                    index,
+
+                "destination":
+                    item[
+                        "destination"
+                    ],
+
+                "purpose":
+                    item[
+                        "purpose"
+                    ],
+
+                "mode":
+                    item[
+                        "mode"
+                    ],
+
+                "ready":
+                    True,
+
+                "source_identity_preserved":
+                    True,
+
+                "semantic_meaning_preserved":
+                    True,
+
+                "provenance_preserved":
+                    True,
+
+                "lineage_preserved":
+                    True,
+
+                "uncertainty_preserved":
+                    True,
+
+                "truth_separation_preserved":
+                    True,
+
+                "ownership_transfer_performed":
+                    False,
+
+                "semantic_state_mutated":
+                    False,
+
+                "target_resolution_performed":
+                    False,
+
+                "linking_decision_performed":
+                    False,
+
+                "runtime_integration_performed":
+                    False,
+
+                "persistence_performed":
+                    False,
+            }
+        )
+
+    handoff_records = tuple(
+        handoff_records
+    )
+
+    readiness_contract = {
+        "schema":
+            "end_to_end_semantic_readiness_handoff_contract_v1",
+
+        "canonical_owner":
+            "END_TO_END_SEMANTIC_INTELLIGENCE_CERTIFICATION",
+
+        "certified_output_may_be_read_downstream":
+            True,
+
+        "semantic_meaning_must_survive_handoff":
+            True,
+
+        "source_identity_must_survive_handoff":
+            True,
+
+        "provenance_must_survive_handoff":
+            True,
+
+        "lineage_must_survive_handoff":
+            True,
+
+        "conflict_exception_context_must_survive_handoff":
+            True,
+
+        "uncertainty_must_survive_handoff":
+            True,
+
+        "retrieval_state_must_survive_handoff":
+            True,
+
+        "truth_separation_must_survive_handoff":
+            True,
+
+        "decision_trace_must_survive_handoff":
+            True,
+
+        "handoff_must_not_transfer_component_ownership":
+            True,
+
+        "runtime_reader_must_remain_read_only":
+            True,
+
+        "editor_surface_must_not_become_reasoning_engine":
+            True,
+
+        "api_surface_must_not_become_reasoning_engine":
+            True,
+
+        "owner_console_must_not_mutate_semantic_state":
+            True,
+
+        "downstream_linking_consumers_must_retain_own_decision_ownership":
+            True,
+
+        "persistence_adapter_must_not_reinterpret_semantic_truth":
+            True,
+
+        "handoff_validation_must_not_execute_integration":
+            True,
+
+        "handoff_validation_must_not_perform_persistence":
+            True,
+
+        "handoff_validation_must_not_create_select_or_score_target":
+            True,
+
+        "handoff_validation_must_not_assign_route":
+            True,
+
+        "handoff_validation_must_not_make_linking_decision":
+            True,
+
+        "handoff_validation_must_not_create_highlight":
+            True,
+
+        "handoff_validation_must_not_perform_runtime_reasoning":
+            True,
+
+        "unsafe_or_incomplete_handoff_must_fail_closed":
+            True,
+    }
+
+    readiness_domains = (
+        "CANONICAL_COMPONENT_REGISTRY_READY",
+        "CROSS_COMPONENT_IDENTITY_READY",
+        "CROSS_COMPONENT_LINEAGE_READY",
+        "PRESERVATION_BOUNDARY_READY",
+        "NON_TRUTH_BOUNDARY_READY",
+        "MUTATION_BOUNDARY_READY",
+        "DECISION_BOUNDARY_READY",
+        "RESOLVER_BOUNDARY_READY",
+        "OWNERSHIP_BOUNDARY_READY",
+        "SEMANTIC_MEMORY_LINEAGE_READY",
+        "EXPLAINABILITY_PACKAGE_READY",
+        "DOWNSTREAM_READ_ONLY_HANDOFF_READY",
+    )
+
+    bundle_payload = {
+        "source_boundary_bundle_id":
+            boundary_bundle.get(
+                "boundary_bundle_id"
+            ),
+
+        "source_component_registry_id":
+            boundary_result.get(
+                "source_component_registry_id"
+            ),
+
+        "source_semantic_memory_package_id":
+            source_semantic_memory_package_id,
+
+        "source_explainability_package_id":
+            source_explainability_package_id,
+
+        "handoff_record_ids":
+            tuple(
+                record[
+                    "handoff_record_id"
+                ]
+                for record in handoff_records
+            ),
+
+        "readiness_domains":
+            readiness_domains,
+    }
+
+    serialized_bundle = json.dumps(
+        bundle_payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+
+    bundle_digest = hashlib.sha256(
+        serialized_bundle.encode(
+            "utf-8"
+        )
+    ).hexdigest()
+
+    readiness_bundle = {
+        "schema":
+            "end_to_end_readiness_handoff_validation_bundle_v1",
+
+        "readiness_bundle_id":
+            "semanticreadinesshandoff:v1:"
+            + bundle_digest,
+
+        "readiness_bundle_digest":
+            bundle_digest,
+
+        "source_boundary_bundle_id":
+            boundary_bundle.get(
+                "boundary_bundle_id"
+            ),
+
+        "source_boundary_bundle_digest":
+            boundary_bundle.get(
+                "boundary_bundle_digest"
+            ),
+
+        "source_component_registry_id":
+            boundary_result.get(
+                "source_component_registry_id"
+            ),
+
+        "source_identity_lineage_validation_bundle_id":
+            boundary_result.get(
+                "source_identity_lineage_validation_bundle_id"
+            ),
+
+        "source_preservation_bundle_id":
+            boundary_result.get(
+                "source_preservation_bundle_id"
+            ),
+
+        "source_semantic_memory_package_id":
+            source_semantic_memory_package_id,
+
+        "source_semantic_memory_package_digest":
+            source_semantic_memory_package_digest,
+
+        "source_semantic_memory_lineage_root_id":
+            source_semantic_memory_lineage_root_id,
+
+        "source_memory_object_ids":
+            tuple(
+                source_memory_object_ids
+            ),
+
+        "source_memory_object_count":
+            source_memory_object_count,
+
+        "source_explainability_package_id":
+            source_explainability_package_id,
+
+        "source_explainability_package_digest":
+            source_explainability_package_digest,
+
+        "readiness_domains":
+            readiness_domains,
+
+        "readiness_domain_count":
+            len(
+                readiness_domains
+            ),
+
+        "handoff_records":
+            handoff_records,
+
+        "handoff_record_count":
+            len(
+                handoff_records
+            ),
+
+        "readiness_contract":
+            readiness_contract,
+
+        "canonical_component_registry_ready":
+            True,
+
+        "cross_component_identity_ready":
+            True,
+
+        "cross_component_lineage_ready":
+            True,
+
+        "preservation_boundary_ready":
+            True,
+
+        "non_truth_boundary_ready":
+            True,
+
+        "mutation_boundary_ready":
+            True,
+
+        "decision_boundary_ready":
+            True,
+
+        "resolver_boundary_ready":
+            True,
+
+        "ownership_boundary_ready":
+            True,
+
+        "semantic_memory_lineage_ready":
+            True,
+
+        "explainability_package_ready":
+            True,
+
+        "downstream_read_only_handoff_ready":
+            True,
+
+        "runtime_reader_ready":
+            True,
+
+        "editor_explanation_surface_ready":
+            True,
+
+        "api_explanation_surface_ready":
+            True,
+
+        "owner_console_audit_surface_ready":
+            True,
+
+        "downstream_linking_consumers_ready":
+            True,
+
+        "persistence_adapter_contract_ready":
+            True,
+
+        "end_to_end_readiness_validated":
+            True,
+
+        "handoff_validated":
+            True,
+
+        "truth_adjudicated":
+            False,
+
+        "truth_promoted":
+            False,
+
+        "semantic_state_mutated":
+            False,
+
+        "new_reasoning_performed":
+            False,
+
+        "candidate_scored":
+            False,
+
+        "route_assigned":
+            False,
+
+        "target_created":
+            False,
+
+        "target_repartitioned":
+            False,
+
+        "target_selected":
+            False,
+
+        "target_scored":
+            False,
+
+        "external_url_discovery_performed":
+            False,
+
+        "runtime_reasoning_performed":
+            False,
+
+        "linking_decision_performed":
+            False,
+
+        "highlight_created":
+            False,
+
+        "ownership_transfer_performed":
+            False,
+
+        "runtime_integration_performed":
+            False,
+
+        "persistence_performed":
+            False,
+    }
+
+    return {
+        "schema":
+            "end_to_end_readiness_handoff_validation_result_v1",
+
+        "certification_version":
+            END_TO_END_SEMANTIC_INTELLIGENCE_CERTIFICATION_VERSION,
+
+        "phase":
+            END_TO_END_SEMANTIC_INTELLIGENCE_CERTIFICATION_PHASE,
+
+        "patch":
+            "4.6.30G",
+
+        "status":
+            "END_TO_END_READINESS_HANDOFF_VALIDATED",
+
+        "source_component_registry_id":
+            boundary_result.get(
+                "source_component_registry_id"
+            ),
+
+        "source_component_registry_digest":
+            boundary_result.get(
+                "source_component_registry_digest"
+            ),
+
+        "source_identity_lineage_validation_bundle_id":
+            boundary_result.get(
+                "source_identity_lineage_validation_bundle_id"
+            ),
+
+        "source_preservation_bundle_id":
+            boundary_result.get(
+                "source_preservation_bundle_id"
+            ),
+
+        "source_boundary_bundle_id":
+            boundary_bundle.get(
+                "boundary_bundle_id"
+            ),
+
+        "source_boundary_bundle_digest":
+            boundary_bundle.get(
+                "boundary_bundle_digest"
+            ),
+
+        "source_semantic_memory_package_id":
+            source_semantic_memory_package_id,
+
+        "source_semantic_memory_package_digest":
+            source_semantic_memory_package_digest,
+
+        "source_semantic_memory_lineage_root_id":
+            source_semantic_memory_lineage_root_id,
+
+        "source_memory_object_ids":
+            tuple(
+                source_memory_object_ids
+            ),
+
+        "source_memory_object_count":
+            source_memory_object_count,
+
+        "source_explainability_package_id":
+            source_explainability_package_id,
+
+        "source_explainability_package_digest":
+            source_explainability_package_digest,
+
+        "readiness_handoff_bundle":
+            readiness_bundle,
+
+        "source_boundary_result":
+            copy.deepcopy(
+                boundary_result
+            ),
+
+        "end_to_end_readiness_validated":
+            True,
+
+        "handoff_validated":
+            True,
+
+        "runtime_reader_ready":
+            True,
+
+        "editor_explanation_surface_ready":
+            True,
+
+        "api_explanation_surface_ready":
+            True,
+
+        "owner_console_audit_surface_ready":
+            True,
+
+        "downstream_linking_consumers_ready":
+            True,
+
+        "persistence_adapter_contract_ready":
+            True,
+
+        "truth_adjudicated":
+            False,
+
+        "truth_promoted":
+            False,
+
+        "semantic_state_mutated":
+            False,
+
+        "new_semantic_decision_created":
+            False,
+
+        "semantic_memory_written":
+            False,
+
+        "semantic_memory_mutated":
+            False,
+
+        "learning_engine_output_mutated":
+            False,
+
+        "graph_mutated":
+            False,
+
+        "authority_rescored":
+            False,
+
+        "claim_integrity_redecided":
+            False,
+
+        "conflict_reclassified":
+            False,
+
+        "guard_disposition_changed":
+            False,
+
+        "candidate_scored":
+            False,
+
+        "route_assigned":
+            False,
+
+        "target_created":
+            False,
+
+        "target_repartitioned":
+            False,
+
+        "internal_target_selected":
+            False,
+
+        "semantic_target_selected":
+            False,
+
+        "external_target_selected":
+            False,
+
+        "target_selected":
+            False,
+
+        "target_scored":
+            False,
+
+        "external_url_discovery_performed":
+            False,
+
+        "runtime_reasoning_performed":
+            False,
+
+        "linking_decision_performed":
+            False,
+
+        "highlight_created":
+            False,
+
+        "ownership_transfer_performed":
+            False,
+
+        "runtime_integration_performed":
+            False,
+
+        "persistence_performed":
+            False,
+
+        "policy":
+            "CERTIFIED_END_TO_END_READINESS_AND_HANDOFF",
+
+        "next":
+            "final_semantic_intelligence_certification_result",
+    }
+
+===========================================================================
+FILE: backend/server/stores/source_lifecycle_control.py
+SHA256: d3341aa1883b97b0362ae49a904f669781eeb54e4b26b0f71f5101dcb78b303d
+
+FUNCTION: evaluate_source_semantic_readiness
+CATEGORIES: readiness_functions
+LINES: 779-789
+DECORATORS: []
+def evaluate_source_semantic_readiness(*, workspace_id: str, source_type: str, source_id: str, document_id: str='', content_hash: str='') -> Dict[str, Any]:
+    _, registry = _load_validated_lifecycle_registry_v1(
+        workspace_id=workspace_id,
+    )
+    if registry is None:
+        registry = {"sources": {}}
+    return _evaluate_source_semantic_readiness_from_registry_v1(
+        registry=registry, workspace_id=workspace_id,
+        source_type=source_type, source_id=source_id,
+        document_id=document_id, content_hash=content_hash,
+    )
+
+FUNCTION: _evaluate_source_semantic_readiness_from_registry_v1
+CATEGORIES: readiness_functions
+LINES: 792-849
+DECORATORS: []
+def _evaluate_source_semantic_readiness_from_registry_v1(*, registry, workspace_id: str, source_type: str, source_id: str, document_id: str='', content_hash: str='') -> Dict[str, Any]:
+    key = _source_key(source_type, source_id)
+    source = registry.get('sources', {}).get(key)
+    reasons: List[str] = []
+    version_role = 'UNRESOLVED'
+    matched_snapshot_id = None
+    matched_asset_version_id = None
+    version_integrity_error = None
+    if not isinstance(source, dict):
+        reasons.append('SOURCE_NOT_REGISTERED')
+        source = {}
+    else:
+        if source.get('status') != 'active':
+            reasons.append('SOURCE_NOT_ACTIVE')
+        if source.get('authorization_status') != 'AUTHORIZED':
+            reasons.append('SOURCE_NOT_AUTHORIZED')
+        if source.get('workspace_authorized') is not True:
+            reasons.append('WORKSPACE_NOT_AUTHORIZED')
+        if not str(source.get('latest_snapshot_id') or '').strip():
+            reasons.append('SOURCE_SNAPSHOT_REFERENCE_MISSING')
+        if not str(source.get('latest_asset_version_id') or '').strip():
+            reasons.append('VERSION_ASSET_REFERENCE_MISSING')
+        if source.get('version_status') != 'VERSION_REGISTRY_ALIGNED':
+            reasons.append('VERSION_REGISTRY_NOT_ALIGNED')
+        if source.get('active_semantic_processing') is not True:
+            reasons.append('ACTIVE_SEMANTIC_PROCESSING_DISABLED')
+        if source.get('semantic_processing_authorized') is not True:
+            reasons.append('SEMANTIC_PROCESSING_NOT_AUTHORIZED')
+        if source.get('semantic_authorization_status') != 'AUTHORIZED':
+            reasons.append('SEMANTIC_AUTHORIZATION_NOT_AUTHORIZED')
+        if document_id and document_id not in (source.get('document_ids') or []):
+            reasons.append('DOCUMENT_NOT_REGISTERED_TO_SOURCE')
+        try:
+            inspected_versions = _inspect_source_version_registry_v1(source)
+            if inspected_versions['latest'] is not None:
+                _require_current_version_metadata_alignment_v1(source, inspected_versions['latest'])
+            if inspected_versions['latest'] is None:
+                reasons.append('CURRENT_SOURCE_VERSION_UNAVAILABLE')
+            elif not document_id and (not content_hash):
+                version_role = 'SOURCE_LEVEL'
+            elif not document_id or not content_hash:
+                reasons.append('EXACT_VERSION_IDENTITY_REQUIRED')
+            else:
+                resolved = resolve_source_version_v1(source, document_id=document_id, content_hash=content_hash)
+                version_role = resolved['version_role']
+                if resolved['matched'] is not True:
+                    reasons.append('CONTENT_VERSION_NOT_REGISTERED')
+                else:
+                    matched_version = resolved['version']
+                    matched_snapshot_id = matched_version['snapshot_id']
+                    matched_asset_version_id = matched_version['asset_version_id']
+                    if version_role != 'CURRENT':
+                        reasons.append('HISTORICAL_SOURCE_VERSION')
+        except (ValueError, TypeError) as exc:
+            reasons.append('SOURCE_VERSION_INTEGRITY_INVALID')
+            version_integrity_error = str(exc)
+    eligible = len(reasons) == 0
+    return {'schema_version': 'source_semantic_readiness_v1', 'workspace_id': _safe_ws(workspace_id), 'source_key': key, 'source_type': source_type, 'source_id': source_id, 'document_id': document_id, 'eligible': eligible, 'readiness_status': 'READY' if eligible else 'BLOCKED', 'reasons': reasons, 'source': source, 'version_role': version_role, 'snapshot_id': matched_snapshot_id, 'asset_version_id': matched_asset_version_id, 'version_integrity_error': version_integrity_error, 'is_current_version': version_role == 'CURRENT'}
+
+FUNCTION: evaluate_source_synchronization_readiness_v1
+CATEGORIES: readiness_functions
+LINES: 986-1039
+DECORATORS: []
+def evaluate_source_synchronization_readiness_v1(
+    *,
+    workspace_id: str,
+    source_type: str,
+    source_id: str,
+) -> Dict[str, Any]:
+
+    registry = load_lifecycle_control(workspace_id)
+
+    key = _source_key(source_type, source_id)
+
+    source = registry.get("sources", {}).get(key)
+
+    reasons = []
+
+    if not isinstance(source, dict):
+
+        reasons.append("SOURCE_NOT_REGISTERED")
+        source = {}
+
+    else:
+
+        if source.get("status") != "active":
+            reasons.append("SOURCE_NOT_ACTIVE")
+
+        if source.get("authorization_status") != "AUTHORIZED":
+            reasons.append("SOURCE_NOT_AUTHORIZED")
+
+        if source.get("workspace_authorized") is not True:
+            reasons.append("WORKSPACE_NOT_AUTHORIZED")
+
+        if source.get("sync_allowed") is not True:
+            reasons.append("SOURCE_SYNCHRONIZATION_DISABLED")
+
+        if source.get(
+            "physical_delete_pending_explicit_purge"
+        ) is True:
+
+            reasons.append("SOURCE_PENDING_EXPLICIT_PURGE")
+
+    eligible = not reasons
+
+    return {
+        "schema_version": "source_sync_readiness_v1",
+        "workspace_id": _safe_ws(workspace_id),
+        "source_key": key,
+        "source_type": source_type,
+        "source_id": source_id,
+        "eligible": eligible,
+        "readiness_status": (
+            "READY" if eligible else "BLOCKED"
+        ),
+        "reasons": reasons,
+    }
+
+===========================================================================
+{'readiness_functions': 15, 'status_routes': 3, 'status_writers': 8}
+Implementation files modified: 0
+Phase 11 activation fingerprint: PASS

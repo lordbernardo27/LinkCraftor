@@ -130,6 +130,111 @@ def _result_passed(
     )
 
 
+
+def _load_verified_udare_reconstruction_v1(
+    *,
+    workspace_id: str,
+    html_id: str,
+    source_url: str,
+) -> dict[str, Any]:
+    """Read the authoritative persisted UDARE result; never reconstruct."""
+    import json
+    from pathlib import Path
+    from backend.server.stores.udare_store import (
+        get_udare_store_paths_v1,
+        load_udare_article_document_v1,
+        UdareStoreSchemaError,
+    )
+
+    paths = get_udare_store_paths_v1(workspace_id)
+    metadata_root = Path(paths["metadata"])
+    matches = []
+
+    for metadata_path in sorted(metadata_root.glob("*.json")):
+        record = json.loads(
+            metadata_path.read_text(encoding="utf-8-sig")
+        )
+        if not isinstance(record, dict):
+            raise UdareStoreSchemaError(
+                "Invalid UDARE metadata record."
+            )
+
+        if record.get("html_id") == html_id:
+            matches.append((metadata_path, record))
+
+    if len(matches) != 1:
+        raise UdareStoreSchemaError(
+            "Expected exactly one persisted UDARE document "
+            f"for html_id={html_id!r}; found {len(matches)}."
+        )
+
+    metadata_path, record = matches[0]
+    document_id = str(record.get("document_id") or "")
+
+    if (
+        not document_id
+        or record.get("workspace_id") != workspace_id
+        or record.get("html_id") != html_id
+        or record.get("source_url") != source_url
+        or record.get("reconstruction_status") != "completed"
+        or record.get("udare_engine") != EXPECTED_UDARE_ENGINE
+    ):
+        raise UdareStoreSchemaError(
+            "Persisted UDARE identity or status mismatch."
+        )
+
+    loaded = load_udare_article_document_v1(
+        workspace_id=workspace_id,
+        document_id=document_id,
+    )
+
+    if not isinstance(loaded, dict) or loaded.get("ok") is not True:
+        raise UdareStoreSchemaError(
+            "Persisted UDARE article could not be verified."
+        )
+
+    verified_record = loaded.get("record")
+    if (
+        not isinstance(verified_record, dict)
+        or verified_record.get("workspace_id") != workspace_id
+        or verified_record.get("document_id") != document_id
+        or verified_record.get("html_id") != html_id
+        or verified_record.get("source_url") != source_url
+        or Path(loaded.get("metadata_path") or "").resolve()
+            != metadata_path.resolve()
+    ):
+        raise UdareStoreSchemaError(
+            "Verified UDARE document lineage mismatch."
+        )
+
+    evidence = verified_record.get("structured_reconstruction")
+    if not isinstance(evidence, dict):
+        raise UdareStoreSchemaError(
+            "Persisted UDARE reconstruction evidence missing."
+        )
+
+    reconstruction = evidence.get("payload")
+    if (
+        not isinstance(reconstruction, dict)
+        or reconstruction.get("ok") is not True
+        or reconstruction.get("engine") != EXPECTED_UDARE_ENGINE
+        or not str(reconstruction.get("article_body") or "").strip()
+        or not isinstance(reconstruction.get("content_blocks"), list)
+        or not isinstance(reconstruction.get("headings"), list)
+        or (
+            reconstruction.get("url")
+            and reconstruction["url"] != source_url
+        )
+    ):
+        raise UdareStoreSchemaError(
+            "Persisted UDARE reconstruction is incomplete."
+        )
+
+    # The canonical reader already verifies the document digest,
+    # structured-evidence digest and cross-field consistency.
+    return reconstruction
+
+
 def run_certified_website_article_batch_v1(
     *,
     workspace_id: str,
@@ -316,42 +421,7 @@ def run_certified_website_article_batch_v1(
 
         try:
             reconstruction = (
-                reconstruct_universal_dom_article_v1(
-                    html_text=
-                        raw_html,
-
-                    url=
-                        url,
-
-                    title=
-                        source_title,
-
-                    metadata={
-                        "workspace_id":
-                            workspace_id,
-
-                        "html_id":
-                            html_id,
-
-                        "batch_id":
-                            batch_id,
-
-                        "batch_index":
-                            batch_index,
-
-                        "batch_count":
-                            batch_count,
-
-                        "source_stage":
-                            "raw_website_html_store",
-
-                        "target_stage":
-                            (
-                                "certified_website_"
-                                "article_store"
-                            ),
-                    },
-                )
+                _load_verified_udare_reconstruction_v1(workspace_id=workspace_id, html_id=html_id, source_url=url)
             )
 
         except Exception as exc:

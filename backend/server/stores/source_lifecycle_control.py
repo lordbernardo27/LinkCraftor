@@ -52,8 +52,100 @@ def _read_json(path: Path, default: Any) -> Any:
     return data
 
 
+def _sync_directory_metadata_v1(directory: Path) -> None:
+    """Synchronize POSIX directory metadata.
+
+    Windows uses write-through publication instead.
+    Physical storage durability requires separate certification.
+    """
+    if os.name == "nt":
+        return
+
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    fd = os.open(directory, flags)
+
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _replace_file_with_durability_v1(
+    source: Path,
+    destination: Path,
+) -> None:
+    """Publish a same-directory replacement."""
+    source = Path(source)
+    destination = Path(destination)
+
+    if source.parent.resolve() != destination.parent.resolve():
+        raise ValueError(
+            "DURABLE_REPLACEMENT_REQUIRES_SAME_DIRECTORY"
+        )
+
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        move = ctypes.WinDLL(
+            "kernel32",
+            use_last_error=True,
+        ).MoveFileExW
+
+        move.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+        ]
+        move.restype = wintypes.BOOL
+
+        MOVEFILE_REPLACE_EXISTING = 0x1
+        MOVEFILE_WRITE_THROUGH = 0x8
+
+        if not move(
+            str(source),
+            str(destination),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    else:
+        source.replace(destination)
+        _sync_directory_metadata_v1(destination.parent)
+
+
+def _retire_transaction_journal_v1(path: Path) -> None:
+    """Retire a verified transaction journal."""
+    path = Path(path)
+
+    if os.name == "nt":
+        import uuid
+
+        retired = path.with_name(
+            "." + path.name + "." + uuid.uuid4().hex + ".retired"
+        )
+
+        _replace_file_with_durability_v1(path, retired)
+
+        retired.unlink()
+
+    else:
+        path.unlink()
+        _sync_directory_metadata_v1(path.parent)
+
+
 def _write_json(path: Path, data: Any) -> Path:
+    missing_directories = []
+    parent = path.parent
+
+    while not parent.exists():
+        missing_directories.append(parent)
+        parent = parent.parent
+
     path.parent.mkdir(parents=True, exist_ok=True)
+
+    for directory in reversed(missing_directories):
+        _sync_directory_metadata_v1(directory.parent)
     payload = json.dumps(
         data,
         indent=2,
@@ -77,7 +169,7 @@ def _write_json(path: Path, data: Any) -> Path:
         # process holds a file handle. Retry only WinError 32.
         for attempt in range(5):
             try:
-                tmp.replace(path)
+                _replace_file_with_durability_v1(tmp, path)
                 break
             except PermissionError as exc:
                 if (
@@ -777,7 +869,19 @@ def authorize_semantic_processing(
 
 
 def evaluate_source_semantic_readiness(*, workspace_id: str, source_type: str, source_id: str, document_id: str='', content_hash: str='') -> Dict[str, Any]:
-    registry = load_lifecycle_control(workspace_id)
+    _, registry = _load_validated_lifecycle_registry_v1(
+        workspace_id=workspace_id,
+    )
+    if registry is None:
+        registry = {"sources": {}}
+    return _evaluate_source_semantic_readiness_from_registry_v1(
+        registry=registry, workspace_id=workspace_id,
+        source_type=source_type, source_id=source_id,
+        document_id=document_id, content_hash=content_hash,
+    )
+
+
+def _evaluate_source_semantic_readiness_from_registry_v1(*, registry, workspace_id: str, source_type: str, source_id: str, document_id: str='', content_hash: str='') -> Dict[str, Any]:
     key = _source_key(source_type, source_id)
     source = registry.get('sources', {}).get(key)
     reasons: List[str] = []
@@ -835,6 +939,120 @@ def evaluate_source_semantic_readiness(*, workspace_id: str, source_type: str, s
             version_integrity_error = str(exc)
     eligible = len(reasons) == 0
     return {'schema_version': 'source_semantic_readiness_v1', 'workspace_id': _safe_ws(workspace_id), 'source_key': key, 'source_type': source_type, 'source_id': source_id, 'document_id': document_id, 'eligible': eligible, 'readiness_status': 'READY' if eligible else 'BLOCKED', 'reasons': reasons, 'source': source, 'version_role': version_role, 'snapshot_id': matched_snapshot_id, 'asset_version_id': matched_asset_version_id, 'version_integrity_error': version_integrity_error, 'is_current_version': version_role == 'CURRENT'}
+
+
+def _load_validated_lifecycle_registry_v1(*, workspace_id):
+    from backend.server.runtime.security.semantic_memory_canonical_record_ownership import validate_workspace_id
+    import stat as _stat
+    workspace_id = validate_workspace_id(workspace_id)
+    path = lifecycle_control_path(workspace_id)
+    lexical = Path(os.path.abspath(str(path)))
+    root = Path(LIFECYCLE_CONTROL_DIR).resolve()
+    if (lexical.resolve().parent != root / workspace_id
+            or lexical.name != f"source_lifecycle_control_{workspace_id}.json"):
+        raise ValueError("LIFECYCLE_REGISTRY_UNSAFE_PATH")
+    for component in (lexical, *lexical.parents):
+        junction = getattr(component, "is_junction", None)
+        if component.is_symlink() or (callable(junction) and junction()):
+            raise ValueError("LIFECYCLE_REGISTRY_UNSAFE_PATH")
+        if component == component.parent:
+            continue
+        try:
+            physical_stat = component.stat()
+        except FileNotFoundError:
+            continue
+        if not any(entry.name == component.name for entry in component.parent.iterdir()):
+            raise ValueError("LIFECYCLE_REGISTRY_UNSAFE_PATH")
+        if _stat.S_ISREG(physical_stat.st_mode) and physical_stat.st_nlink != 1:
+            raise ValueError("LIFECYCLE_REGISTRY_UNSAFE_PATH")
+    try:
+        raw = path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return path, None
+    except UnicodeError as exc:
+        raise ValueError("LIFECYCLE_REGISTRY_INVALID") from exc
+    except OSError as exc:
+        raise RuntimeError("LIFECYCLE_REGISTRY_UNAVAILABLE") from exc
+    try:
+        registry = json.loads(raw)
+    except (ValueError, UnicodeError) as exc:
+        raise ValueError("LIFECYCLE_REGISTRY_INVALID") from exc
+    if not isinstance(registry, dict):
+        raise ValueError("LIFECYCLE_REGISTRY_INVALID")
+    if type(registry.get("workspace_id")) is not str or registry["workspace_id"] != workspace_id:
+        raise ValueError("LIFECYCLE_REGISTRY_OWNERSHIP_MISMATCH")
+    if registry.get("schema_version") != LIFECYCLE_CONTROL_SCHEMA_VERSION:
+        raise ValueError("LIFECYCLE_REGISTRY_SCHEMA_MISMATCH")
+    records = registry.get("sources")
+    if not isinstance(records, dict) or not isinstance(registry.get("events"), list):
+        raise ValueError("LIFECYCLE_REGISTRY_INVALID")
+    document_owners = {}
+    for source_key, source in records.items():
+        if not isinstance(source, dict):
+            raise ValueError("LIFECYCLE_SOURCE_RECORD_INVALID")
+        source_type, source_id = source.get("source_type"), source.get("source_id")
+        if (type(source_type) is not str or not source_type or type(source_id) is not str or not source_id
+                or source_key != _source_key(source_type, source_id) or source.get("source_key") != source_key):
+            raise ValueError("LIFECYCLE_SOURCE_IDENTITY_MISMATCH")
+        membership = source.get("document_ids", [])
+        if (not isinstance(membership, list) or any(type(item) is not str or not item or item != item.strip() for item in membership)
+                or len(set(membership)) != len(membership)):
+            raise ValueError("LIFECYCLE_SOURCE_MEMBERSHIP_INVALID")
+        for document_id in membership:
+            if document_id in document_owners and document_owners[document_id] != source_key:
+                raise ValueError("LIFECYCLE_DOCUMENT_OWNERSHIP_CONFLICT")
+            document_owners[document_id] = source_key
+    return path, registry
+
+
+def assess_workspace_source_governance_v1(*, workspace_id):
+    path, registry = _load_validated_lifecycle_registry_v1(
+        workspace_id=workspace_id,
+    )
+    count_fields = ("registered_source_count", "active_source_count", "inactive_source_count",
+                    "eligible_source_count", "ineligible_source_count", "current_version_count",
+                    "historical_version_count", "registered_version_count", "invalid_version_source_count",
+                    "unversioned_source_count")
+    result = {"schema_version":"workspace_source_governance_assessment_v1", "workspace_id":workspace_id,
+              "registry_status":"NOT_INITIALIZED", "registry_ref":None,
+              **{key:None for key in count_fields}, "source_type_counts":{}, "source_status_counts":{},
+              "readiness_reason_counts":{}, "integrity_findings":[], "assessment_scope":"SOURCE_LEVEL",
+              "execution_authority_granted":False}
+    if registry is None:
+        return result
+    records = registry['sources']
+    result.update({key:0 for key in count_fields})
+    result.update(registry_status="AVAILABLE", registry_ref=str(path), registered_source_count=len(records))
+    def increment(container, key):
+        container[key] = container.get(key, 0) + 1
+    for source_key, source in records.items():
+        source_type, source_id = source["source_type"], source["source_id"]
+        status = source.get("status")
+        if type(status) is not str or not status:
+            raise ValueError("LIFECYCLE_SOURCE_STATUS_INVALID")
+        increment(result["source_type_counts"], source_type)
+        increment(result["source_status_counts"], status)
+        result["active_source_count" if status == "active" else "inactive_source_count"] += 1
+        readiness = _evaluate_source_semantic_readiness_from_registry_v1(registry=registry, workspace_id=workspace_id,
+                                                                       source_type=source_type, source_id=source_id)
+        result["eligible_source_count" if readiness["eligible"] is True else "ineligible_source_count"] += 1
+        for reason in readiness["reasons"]:
+            increment(result["readiness_reason_counts"], reason)
+        versions = source.get("versions", [])
+        if isinstance(versions, list):
+            result["registered_version_count"] += len(versions)
+        if readiness.get("version_integrity_error") is not None:
+            result["invalid_version_source_count"] += 1
+            result["integrity_findings"].append({"source_key":source_key,"code":"SOURCE_VERSION_INTEGRITY_INVALID",
+                                                 "message":readiness["version_integrity_error"]})
+            continue
+        inspected = _inspect_source_version_registry_v1(source)
+        if inspected["latest"] is None:
+            result["unversioned_source_count"] += 1
+        else:
+            result["current_version_count"] += 1
+            result["historical_version_count"] += len(inspected["versions"]) - 1
+    return result
 
 def explain_source_lifecycle_control_v1() -> Dict[str, Any]:
     return {

@@ -1293,6 +1293,8 @@ def run_udare_reconstruction_job_v1(
                         reconstruction
                     ),
 
+                "reconstruction_evidence": reconstruction,
+
                 "article_document":
                     article_document,
 

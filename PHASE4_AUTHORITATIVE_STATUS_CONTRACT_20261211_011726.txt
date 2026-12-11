@@ -1,0 +1,1966 @@
+===========================================================================
+A3.2 - PHASE 4.6 / 4.7
+TARGETED AUTHORITATIVE STATUS CONTRACT
+===========================================================================
+
+FILE: backend/server/routes/site_workspace.py
+SHA256: 44b7c5126fcd80cc623bcad34470aa008dbe0f8a51652e319b13cb74d702df52
+
+FUNCTION: connect_domain
+LINES: 31-182
+DECORATORS: ["router.post('/connect_domain')"]
+def connect_domain(
+    payload: ConnectDomainRequest,
+    request: Request,
+) -> Dict[str, Any]:
+    """Submit one Connected Domain workflow through the canonical runtime."""
+    # F11: Reject invalid requests before runtime activation.
+    from backend.server.pipelines.connect_domain.coordinator import (
+        ConnectedDomainPipelineCoordinatorError,
+        coordinate_connect_domain_pipeline,
+    )
+
+    if payload.workspace_mode != "domain":
+        raise HTTPException(
+            status_code=400,
+            detail="Connect Domain requires workspace_mode='domain'.",
+        )
+
+    try:
+        coordinate_connect_domain_pipeline(
+            workspace_id=payload.workspace_id,
+            workspace_name=payload.workspace_name,
+            domain=payload.domain,
+            site_url=payload.site_url,
+            url=payload.url,
+        )
+    except ConnectedDomainPipelineCoordinatorError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Invalid Connect Domain request. "
+                "Check the domain, workspace ID, and website URL."
+            ),
+        ) from exc
+
+    # A3.2_9_7_14_12_LOCAL_EXISTING_WORKSPACE_REOPEN
+    # Temporary development-only path. Not customer authorization.
+    # Must remain disabled outside local development.
+    import os
+    import json
+    from pathlib import Path
+
+    if (
+        os.environ.get("LC_DEV_EXISTING_WORKSPACE_REOPEN") == "1"
+        and request.client is not None
+        and request.client.host in ("127.0.0.1", "::1")
+    ):
+        from backend.server.pipelines.connect_domain.workspace_identity_allocator import (
+            select_workspace_id,
+            WorkspaceIdentityConflict,
+            _canonical_domain,
+        )
+
+        root = Path("backend/server/data").resolve()
+
+        try:
+            canonical_domain = _canonical_domain(payload.domain)
+            selected_id = select_workspace_id(canonical_domain, root)
+        except (WorkspaceIdentityConflict, ValueError, TypeError):
+            selected_id = None
+
+        if selected_id:
+            profile_path = (
+                root / "workspaces" / selected_id /
+                "workspace_profile.json"
+            )
+            live_path = (
+                root / "live_domains" /
+                f"live_domain_{selected_id}.json"
+            )
+
+            if profile_path.is_file() and live_path.is_file():
+                try:
+                    profile = json.loads(
+                        profile_path.read_text(encoding="utf-8-sig")
+                    )
+                    live = json.loads(
+                        live_path.read_text(encoding="utf-8-sig")
+                    )
+                except (OSError, ValueError, UnicodeError):
+                    profile = None
+                    live = None
+
+                if (
+                    isinstance(profile, dict)
+                    and isinstance(live, dict)
+                    and profile.get("workspace_id") == selected_id
+                    and live.get("workspace_id") == selected_id
+                    and profile.get("domain") == canonical_domain
+                    and live.get("domain") == canonical_domain
+                    and profile.get("workspace_mode") in (
+                        "domain", "connect_domain"
+                    )
+                    and (
+                        payload.workspace_id is None
+                        or payload.workspace_id == selected_id
+                    )
+                ):
+                    return {
+                        "ok": True,
+                        "workspace_id": selected_id,
+                        "domain": canonical_domain,
+                        "workspace_name": profile.get("workspace_name"),
+                        "connection_status": profile.get(
+                            "connection_status", "pending"
+                        ),
+                        "existing_workspace": True,
+                        "reopened": True,
+                        "runtime_submission": None,
+                    }
+
+    runtime_gateway = getattr(
+        request.app.state,
+        "runtime_coordination_gateway",
+        None,
+    )
+    if runtime_gateway is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Runtime Coordination Gateway is unavailable.",
+        )
+    from backend.server.pipelines.connect_domain.activation import (
+        activate_connected_domain_pipeline,
+        ConnectedDomainActivationConflictError,
+    )
+    try:
+        return activate_connected_domain_pipeline(
+            runtime_gateway=runtime_gateway,
+            workspace_id=payload.workspace_id,
+            workspace_name=payload.workspace_name,
+            domain=payload.domain,
+            site_url=payload.site_url,
+            url=payload.url,
+        )
+
+    except ConnectedDomainActivationConflictError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Workspace identity conflict. "
+                "Verify the existing workspace before retrying."
+            ),
+        ) from exc
+    except Exception as exc:
+        # The submission or persistence state may be uncertain.
+        # Never automatically retry or claim no work occurred.
+        raise HTTPException(
+            status_code=500,
+            detail=(
+                "Could not complete or confirm the workspace "
+                "connection. Verify workspace status before retrying."
+            ),
+        ) from exc
+
+FILE: backend/server/routes/workspace_autosave.py
+SHA256: af101463734c72c9b865f989e5c7fbbe4619ac6422252f54071dcfd9a4948ccc
+
+FUNCTION: create_blank_workspace
+LINES: 84-128
+DECORATORS: ["router.post('/create_blank')"]
+def create_blank_workspace(payload: Dict[str, Any]) -> Dict[str, Any]:
+    workspace_id = str(payload.get("workspace_id") or "").strip()
+    workspace_name = str(payload.get("workspace_name") or "").strip()
+    session_id = str(payload.get("session_id") or "").strip()
+
+    if not workspace_id:
+        raise HTTPException(status_code=400, detail="workspace_id is required")
+
+    if not workspace_name:
+        workspace_name = workspace_id.replace("ws_", "").replace("_", " ").title()
+
+    if not session_id:
+        session_id = create_session_id("blank_session")
+
+    ensure_workspace_saved_session_dirs(workspace_id)
+    ensure_session_dirs(workspace_id, session_id)
+
+    root = workspace_root(workspace_id)
+    now = utc_now_iso()
+
+    profile = {
+        "workspace_id": workspace_id,
+        "workspace_name": workspace_name,
+        "workspace_mode": "blank",
+        "source_type": "blank",
+        "created_at": now,
+        "updated_at": now,
+    }
+
+    write_json(root / "workspace_profile.json", profile)
+
+    create_session_manifest(
+        workspace_id=workspace_id,
+        session_id=session_id,
+        domain="",
+        title=workspace_name,
+    )
+
+    return {
+        "ok": True,
+        "workspace": profile,
+        "workspace_id": workspace_id,
+        "workspace_name": workspace_name,
+        "session_id": session_id,
+    }
+
+FUNCTION: list_saved_workspace_sessions
+LINES: 234-270
+DECORATORS: ["router.get('/saved-sessions')"]
+def list_saved_workspace_sessions(workspace_id: str) -> Dict[str, Any]:
+    workspace_id = workspace_id.strip()
+
+    if not workspace_id:
+        raise HTTPException(status_code=400, detail="workspace_id is required")
+
+    from backend.server.stores.workspace_session_store import saved_sessions_root
+
+    root = saved_sessions_root(workspace_id)
+    sessions = []
+
+    if root.exists():
+        for session_dir in sorted(root.iterdir(), reverse=True):
+            if not session_dir.is_dir():
+                continue
+
+            manifest = read_json(session_dir / "manifest.json") or {}
+
+            if not isinstance(manifest, dict):
+                manifest = {}
+
+            sessions.append({
+                "session_id": manifest.get("session_id") or session_dir.name,
+                "title": manifest.get("title") or session_dir.name,
+                "domain": manifest.get("domain") or "",
+                "created_at": manifest.get("created_at") or "",
+                "updated_at": manifest.get("updated_at") or "",
+                "active_document_id": manifest.get("active_document_id") or "",
+                "path": str(session_dir),
+            })
+
+    return {
+        "ok": True,
+        "workspace_id": workspace_id,
+        "count": len(sessions),
+        "sessions": sessions,
+    }
+
+FUNCTION: load_saved_workspace_session
+LINES: 274-306
+DECORATORS: ["router.get('/saved-session')"]
+def load_saved_workspace_session(workspace_id: str, session_id: str) -> Dict[str, Any]:
+    workspace_id = workspace_id.strip()
+    session_id = session_id.strip()
+
+    if not workspace_id:
+        raise HTTPException(status_code=400, detail="workspace_id is required")
+
+    if not session_id:
+        raise HTTPException(status_code=400, detail="session_id is required")
+
+    root = session_root(workspace_id, session_id)
+
+    if not root.exists():
+        raise HTTPException(status_code=404, detail="saved session not found")
+
+    manifest = read_json(root / "manifest.json") or {}
+    documents = read_json(root / "documents" / "documents.json") or {}
+    imported_sitemaps = read_json(root / "imports" / "imported_sitemaps.json") or {}
+    draft_topics = read_json(root / "drafts" / "draft_topics.json") or {}
+    engine_state = read_json(root / "engine" / "session_state.json") or {}
+    decisions = read_json(root / "decisions" / "decisions.json") or {}
+
+    return {
+        "ok": True,
+        "workspace_id": workspace_id,
+        "session_id": session_id,
+        "manifest": manifest,
+        "documents": documents,
+        "imported_sitemaps": imported_sitemaps,
+        "draft_topics": draft_topics,
+        "engine_state": engine_state,
+        "decisions": decisions,
+    }
+
+FUNCTION: list_workspace_folder_items
+LINES: 311-369
+DECORATORS: ["router.get('/workspace-folder')"]
+def list_workspace_folder_items() -> Dict[str, Any]:
+    from backend.server.stores.workspace_session_store import DATA_DIR
+
+    items = []
+
+    if DATA_DIR.exists():
+        for ws_dir in sorted(DATA_DIR.iterdir()):
+            if not ws_dir.is_dir():
+                continue
+
+            workspace_id = ws_dir.name
+            profile_path = ws_dir / "workspace_profile.json"
+            profile = read_json(profile_path) or {}
+
+            saved_root = ws_dir / "saved_sessions"
+            latest_updated = ""
+            latest_session_id = ""
+
+            if saved_root.exists():
+                for session_dir in saved_root.iterdir():
+                    if not session_dir.is_dir():
+                        continue
+
+                    manifest = read_json(session_dir / "manifest.json") or {}
+                    if not isinstance(manifest, dict):
+                        manifest = {}
+
+                    updated_at = manifest.get("updated_at") or manifest.get("created_at") or ""
+
+                    if updated_at > latest_updated:
+                        latest_updated = updated_at
+                        latest_session_id = manifest.get("session_id") or session_dir.name
+
+            workspace_name = ""
+            if isinstance(profile, dict):
+                workspace_name = profile.get("workspace_name") or ""
+
+            if not workspace_name:
+                workspace_name = workspace_id.replace("ws_", "").replace("_", " ").title()
+
+            # LC_WORKSPACE_FOLDER_METADATA_3_2_5
+            items.append({
+                "workspace_id": workspace_id,
+                "workspace_name": workspace_name,
+                "latest_session_id": latest_session_id,
+                "updated_at": latest_updated,
+                "workspace_mode": profile.get("workspace_mode") if isinstance(profile, dict) else "",
+                "site_url": profile.get("site_url") if isinstance(profile, dict) else "",
+                "domain": profile.get("domain") if isinstance(profile, dict) else "",
+                "source_type": profile.get("source_type") if isinstance(profile, dict) else "",
+                # LC_WORK_FOLDER_CONNECTION_STATUS_6_8_BACKEND
+                "connection_status": profile.get("connection_status") if isinstance(profile, dict) else "",
+            })
+
+    return {
+        "ok": True,
+        "count": len(items),
+        "workspaces": items,
+    }
+
+FUNCTION: save_workspace_folder_name
+LINES: 373-415
+DECORATORS: ["router.post('/workspace-folder/name')"]
+def save_workspace_folder_name(payload: Dict[str, Any]) -> Dict[str, Any]:
+    workspace_id = str(payload.get("workspace_id") or "").strip()
+    workspace_name = str(payload.get("workspace_name") or "").strip()
+
+    if not workspace_id:
+        raise HTTPException(status_code=400, detail="workspace_id is required")
+
+    if not workspace_name:
+        raise HTTPException(status_code=400, detail="workspace_name is required")
+
+    from backend.server.stores.workspace_session_store import workspace_root
+
+    root = workspace_root(workspace_id)
+    root.mkdir(parents=True, exist_ok=True)
+
+    profile_path = root / "workspace_profile.json"
+    existing = read_json(profile_path) or {}
+    if not isinstance(existing, dict):
+        existing = {}
+
+    # LC_WORKSPACE_PROFILE_STANDARD_STRUCTURE_4_4
+    now = utc_now_iso()
+
+    data = dict(existing)
+    data["workspace_id"] = workspace_id
+    data["workspace_name"] = workspace_name
+    data["workspace_mode"] = str(payload.get("workspace_mode") or data.get("workspace_mode") or "").strip()
+    data["domain"] = str(payload.get("domain") or data.get("domain") or "").strip()
+    data["site_url"] = str(payload.get("site_url") or data.get("site_url") or "").strip()
+    data["source_type"] = str(payload.get("source_type") or data.get("source_type") or "").strip()
+    data["created_at"] = str(data.get("created_at") or now)
+    data["updated_at"] = now
+
+    # Keep legacy sitemap_url only if an old caller still sends it.
+    if payload.get("sitemap_url") is not None:
+        data["sitemap_url"] = str(payload.get("sitemap_url") or "").strip()
+
+    write_json(profile_path, data)
+
+    return {
+        "ok": True,
+        "workspace": data,
+    }
+
+FUNCTION: disconnect_workspace_domain
+LINES: 423-465
+DECORATORS: ["router.post('/disconnect_domain')"]
+def disconnect_workspace_domain(payload: Dict[str, Any]) -> Dict[str, Any]:
+    workspace_id = str(payload.get("workspace_id") or "").strip()
+
+    if not workspace_id:
+        raise HTTPException(status_code=400, detail="workspace_id is required")
+
+    from backend.server.stores.workspace_session_store import workspace_root
+
+    root = workspace_root(workspace_id)
+    root.mkdir(parents=True, exist_ok=True)
+
+    profile_path = root / "workspace_profile.json"
+    profile = read_json(profile_path) or {}
+
+    if not isinstance(profile, dict):
+        profile = {}
+
+    old_domain = str(profile.get("domain") or "").strip()
+
+    profile["workspace_id"] = workspace_id
+    profile["domain"] = ""
+    profile["connection_status"] = "disconnected"
+    profile["disconnected_at"] = utc_now_iso()
+    profile["updated_at"] = utc_now_iso()
+
+    if "site_url" not in profile:
+        profile["site_url"] = ""
+
+    if "workspace_mode" not in profile:
+        profile["workspace_mode"] = "blank"
+
+    if "source_type" not in profile:
+        profile["source_type"] = profile.get("workspace_mode") or "blank"
+
+    write_json(profile_path, profile)
+
+    return {
+        "ok": True,
+        "workspace_id": workspace_id,
+        "old_domain": old_domain,
+        "connection_status": "disconnected",
+        "workspace": profile,
+    }
+
+FILE: backend/server/stores/workspace_governance.py
+SHA256: 34922341799b808f47b56d1571be003a5853f2dadca82513fad2c017ea053a1d
+
+FILE: backend/server/pipelines/connect_domain/coordinator.py
+SHA256: bb49a2d228e0239f981b008798210f182efc2844cfd6b4f6cd39e13a4d03178d
+
+FUNCTION: _persist_workspace_profile
+LINES: 66-163
+DECORATORS: []
+def _persist_workspace_profile(
+    *,
+    workspace_id: str,
+    workspace_name: str,
+    workspace_mode: str,
+    domain: str,
+    site_url: str | None,
+) -> Path:
+    profile_dir = (
+        Path("backend/server/data/workspaces")
+        / workspace_id
+    )
+
+    profile_path = profile_dir / "workspace_profile.json"
+    profile_dir.mkdir(parents=True, exist_ok=True)
+
+    existing: Dict[str, Any] = {}
+
+    if profile_path.exists():
+        try:
+            loaded = json.loads(
+                profile_path.read_text(encoding="utf-8-sig")
+            )
+        except (OSError, ValueError, UnicodeError) as exc:
+            raise HTTPException(
+                status_code=409,
+                detail="Existing workspace profile is unreadable",
+            ) from exc
+
+        if not isinstance(loaded, dict):
+            raise HTTPException(
+                status_code=409,
+                detail="Existing workspace profile is invalid",
+            )
+
+        if loaded.get("workspace_id") != workspace_id:
+            raise HTTPException(
+                status_code=409,
+                detail="Existing workspace identity mismatch",
+            )
+
+        existing_domain = loaded.get("domain")
+
+        if not isinstance(existing_domain, str):
+            raise HTTPException(
+                status_code=409,
+                detail="Existing workspace domain is missing",
+            )
+
+        try:
+            canonical_existing_domain = _normalize_domain(
+                existing_domain
+            )
+        except HTTPException as exc:
+            raise HTTPException(
+                status_code=409,
+                detail="Existing workspace domain is invalid",
+            ) from exc
+
+        if canonical_existing_domain != domain:
+            raise HTTPException(
+                status_code=409,
+                detail="Workspace ID belongs to another domain",
+            )
+
+        existing = loaded
+
+    now = _now_iso()
+
+    profile = {
+        **existing,
+        "schema_version": "workspace_profile_v2",
+        "workspace_id": workspace_id,
+        "workspace_name": workspace_name,
+        "workspace_mode": workspace_mode,
+        "domain": domain,
+        "site_url": str(site_url or "").strip(),
+        "source_type": "domain",
+        "connection_status": "processing",
+        "created_at": existing.get("created_at") or now,
+        "connected_at": None,
+        "updated_at": now,
+    }
+
+    temporary_path = profile_path.with_suffix(".json.tmp")
+
+    temporary_path.write_text(
+        json.dumps(
+            profile,
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    temporary_path.replace(profile_path)
+
+    return profile_path
+
+FUNCTION: run_connect_domain
+LINES: 166-272
+DECORATORS: []
+def run_connect_domain(
+    *,
+    workspace_id: str | None = None,
+    workspace_name: str | None = None,
+    workspace_mode: str = "domain",
+    domain: str | None = None,
+    site_url: str | None = None,
+    url: str | None = None,
+) -> Dict[str, Any]:
+    """
+    Persist the Domain Workspace identity and queue both pipelines.
+    """
+
+    normalized_mode = str(
+        workspace_mode or "domain"
+    ).strip().lower()
+
+    if normalized_mode != "domain":
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "The Connect Domain endpoint accepts only "
+                "workspace_mode='domain'."
+            ),
+        )
+
+    clean_domain = _normalize_domain(
+        domain or url or site_url
+    )
+
+    resolved_workspace_id = _resolve_workspace_id(
+        workspace_id,
+        clean_domain,
+    )
+
+    resolved_workspace_name = _normalize_workspace_name(
+        workspace_name,
+        clean_domain,
+    )
+
+    profile_path = _persist_workspace_profile(
+        workspace_id=resolved_workspace_id,
+        workspace_name=resolved_workspace_name,
+        workspace_mode=normalized_mode,
+        domain=clean_domain,
+        site_url=site_url,
+    )
+
+    registration = ensure_linking_target_pipeline_registration()
+
+    pipeline_1_job = submit_universal_job(
+        workspace_id=resolved_workspace_id,
+        job_type=LINKING_TARGET_PIPELINE_BATCH,
+        pipeline="linking_target_pipeline",
+        stage=LINKING_TARGET_PIPELINE_BATCH,
+        payload={
+            "workspace_id": resolved_workspace_id,
+            "workspace_name": resolved_workspace_name,
+            "workspace_mode": normalized_mode,
+            "domain": clean_domain,
+            "site_url": str(site_url or "").strip(),
+            "source_type": "website",
+            "pipeline": "linking_target_pipeline",
+            "trigger": "canonical_connect_domain_coordinator",
+        },
+    )
+
+    pipeline_2 = run_website_knowledge_pipeline(
+        workspace_id=resolved_workspace_id,
+        domain=clean_domain,
+        url=url,
+    )
+
+    pipeline_1_queued = (
+        (pipeline_1_job.get("orchestration") or {}).get("status")
+        == "queued"
+    )
+
+    overall_ok = bool(
+        pipeline_1_queued
+        and pipeline_2.get("ok")
+    )
+
+    return {
+        "ok": overall_ok,
+        "workspace_id": resolved_workspace_id,
+        "workspace_name": resolved_workspace_name,
+        "workspace_mode": normalized_mode,
+        "domain": clean_domain,
+        "site_url": str(site_url or "").strip(),
+        "connected": overall_ok,
+        "connection_status": (
+            ("processing" if overall_ok else ("pending_runtime_integration" if pipeline_1_queued and pipeline_2.get("execution_status") == "PENDING_RUNTIME_INTEGRATION" else "queue_creation_failed"))
+        ),
+        "execution_mode": "asynchronous",
+        "workspace_profile": str(profile_path),
+        "pipelines": {
+            "linking_target_pipeline": {
+                "ok": pipeline_1_queued,
+                "execution_status": "QUEUED_AWAITING_WORKER",
+                "job_type": LINKING_TARGET_PIPELINE_BATCH,
+                "job": pipeline_1_job,
+                "runtime_registration": registration,
+            },
+            "website_knowledge_pipeline": pipeline_2,
+        },
+    }
+
+FILE: backend/server/runtime/runtime_coordination_gateway.py
+SHA256: cbdd2a416bd1245d6c8359ece02e520b1ce28d9a530add41b0ff940ed6707e8d
+
+FUNCTION: apply_runtime_terminal_lifecycle
+LINES: 458-640
+DECORATORS: []
+def apply_runtime_terminal_lifecycle(
+        self,
+        *,
+        job_id: str,
+        terminal_intake: Any = None,
+        occurred_at: str | None = None,
+        **kwargs: Any,
+    ) -> RuntimeWorkflowLifecycleResult:
+        if "workflow_repository" in kwargs:
+            raise RuntimeCoordinationGatewayError(
+                "workflow_repository is owned by RuntimeCoordinationGateway."
+            )
+        intake_authority = (
+            _intake_runtime_terminal_stage_result
+            if terminal_intake is None
+            else terminal_intake
+        )
+        intake_result = intake_authority(
+            job_id=job_id,
+            workflow_repository=self.workflow_repository,
+            **kwargs,
+        )
+        workflow_id = str(getattr(intake_result, "workflow_id", "") or "").strip()
+        stage_id = str(getattr(intake_result, "stage_id", "") or "").strip()
+        correlation_id = str(getattr(intake_result, "correlation_id", "") or "").strip()
+        disposition = str(getattr(intake_result, "disposition", "") or "").strip().lower()
+        if disposition not in {"completed", "failed"}:
+            raise RuntimeCoordinationGatewayError(
+                "Terminal intake disposition must be completed or failed."
+            )
+        record = self.workflow_repository.load_workflow_record(workflow_id)
+        workflow = record.workflow
+        if workflow.correlation_id != correlation_id:
+            raise RuntimeCoordinationGatewayError(
+                "Workflow correlation identity conflicts with terminal intake."
+            )
+        pending = tuple(item for item in workflow.pending_stages if item != stage_id)
+        completed = tuple(workflow.completed_stages)
+        failed = tuple(workflow.failed_stages)
+        processed = dict(getattr(intake_result, "processed_result", {}) or {})
+        timestamp = str(occurred_at or datetime.now(timezone.utc).isoformat()).strip()
+        previous_status = workflow.status
+        history_entry = None
+        metadata = dict(workflow.metadata)
+
+        if previous_status in {
+            UniversalWorkflowStatus.COMPLETED,
+            UniversalWorkflowStatus.FAILED,
+            UniversalWorkflowStatus.CANCELLED,
+            UniversalWorkflowStatus.ABORTED,
+        }:
+            require_terminal_state_mutation_allowed(
+                previous_status,
+                previous_status,
+            )
+
+        if disposition == "completed":
+            if stage_id in failed:
+                raise RuntimeCoordinationGatewayError(
+                    "Completed stage is already recorded as failed."
+                )
+            if stage_id not in completed:
+                completed = completed + (stage_id,)
+            requested_status = (
+                UniversalWorkflowStatus.COMPLETED
+                if not pending
+                else previous_status
+            )
+            changes = {
+                "status": requested_status,
+                "current_stage": None if not pending else pending[0],
+                "completed_stages": completed,
+                "pending_stages": pending,
+                "updated_at": timestamp,
+                "result_reference": processed.get("result_reference") or workflow.result_reference,
+                "artifact_references": tuple(dict.fromkeys(
+                    tuple(workflow.artifact_references)
+                    + tuple(processed.get("artifact_references", ()) or ())
+                )),
+                "completed_at": timestamp if not pending else workflow.completed_at,
+                "failure_code": None,
+                "failure_message": None,
+                "failure_details": {},
+            }
+        else:
+            if stage_id in completed:
+                raise RuntimeCoordinationGatewayError(
+                    "Failed stage is already recorded as completed."
+                )
+            if stage_id not in failed:
+                failed = failed + (stage_id,)
+            requested_status = UniversalWorkflowStatus.FAILED
+            changes = {
+                "status": requested_status,
+                "current_stage": None,
+                "failed_stages": failed,
+                "pending_stages": pending,
+                "updated_at": timestamp,
+                "failed_at": timestamp,
+                "failure_code": str(processed.get("failure_code") or "runtime_stage_failed"),
+                "failure_message": str(processed.get("failure_message") or "Runtime stage failed."),
+                "failure_details": dict(processed.get("failure_details", {}) or {}),
+            }
+
+        if requested_status != previous_status:
+            require_terminal_state_mutation_allowed(previous_status, requested_status)
+            require_valid_workflow_transition(previous_status, requested_status)
+            event_material = (
+                f"{workflow_id}|{job_id}|{stage_id}|"
+                f"{previous_status.value}|{requested_status.value}"
+            )
+            history_entry = create_lifecycle_history_entry(
+                event_id="runtime_" + hashlib.sha256(event_material.encode("utf-8")).hexdigest(),
+                workflow_id=workflow_id,
+                correlation_id=correlation_id,
+                from_state=previous_status,
+                to_state=requested_status,
+                occurred_at=timestamp,
+                reason=f"Runtime stage {stage_id} {disposition}.",
+                source="runtime_coordination_gateway",
+                metadata={"job_id": job_id, "stage_id": stage_id, "disposition": disposition},
+            )
+            existing_history = tuple(metadata.get("lifecycle_history", ()) or ())
+            history_objects = []
+            for item in existing_history:
+                if not isinstance(item, Mapping):
+                    raise RuntimeCoordinationGatewayError(
+                        "Stored lifecycle history entry must be a mapping."
+                    )
+                history_objects.append(
+                    LifecycleHistoryEntry(
+                        event_id=item["event_id"],
+                        workflow_id=item["workflow_id"],
+                        correlation_id=item["correlation_id"],
+                        from_state=UniversalWorkflowStatus.coerce(item["from_state"]),
+                        to_state=UniversalWorkflowStatus.coerce(item["to_state"]),
+                        occurred_at=item["occurred_at"],
+                        reason=item.get("reason"),
+                        source=item.get("source"),
+                        actor_id=item.get("actor_id"),
+                        metadata=item.get("metadata", {}),
+                        transition_validation_version=item["transition_validation_version"],
+                        state_machine_version=item["state_machine_version"],
+                        history_version=item["history_version"],
+                    )
+                )
+            updated_history = append_lifecycle_history(tuple(history_objects), history_entry)
+            metadata["lifecycle_history"] = tuple(dict(item.to_dict()) for item in updated_history)
+            changes["metadata"] = metadata
+
+        updated_workflow = replace(workflow, **changes)
+        persistence = self.workflow_repository.save_workflow(
+            updated_workflow,
+            expected_current_fingerprint=(
+                record.evidence.workflow_content_fingerprint
+            ),
+        )
+        return RuntimeWorkflowLifecycleResult(
+            job_id=str(job_id),
+            workflow_id=workflow_id,
+            correlation_id=correlation_id,
+            stage_id=stage_id,
+            disposition=disposition,
+            previous_status=previous_status.value,
+            current_status=updated_workflow.status.value,
+            workflow=updated_workflow,
+            terminal_intake=intake_result,
+            persistence_evidence=persistence,
+            lifecycle_history_entry=history_entry,
+            evidence={
+                "terminal_intake": "intake_runtime_terminal_stage_result",
+                "transition_validation": "require_valid_workflow_transition",
+                "terminal_protection": "require_terminal_state_mutation_allowed",
+                "history_authority": "append_lifecycle_history",
+                "persistence_authority": "WorkflowRepository.save_workflow",
+                "optimistic_concurrency": True,
+                "second_lifecycle_created": False,
+                "second_repository_created": False,
+                "handler_executed": False,
+                "job_created": False,
+                "queue_claimed": False,
+            },
+        )
+
+FILE: backend/server/coordination/workflow_persistence/repository.py
+SHA256: e7a8379fabf9047f150e24df4b2b9f138f4ce285c1b3d3ec43dd2f1a454c69db
+
+FUNCTION: save_workflow
+LINES: 239-423
+DECORATORS: []
+def save_workflow(
+        self,
+        workflow: UniversalWorkflow,
+        *,
+        expected_current_fingerprint: Optional[str] = None,
+    ) -> WorkflowPersistenceEvidence:
+        if not isinstance(
+            workflow,
+            UniversalWorkflow,
+        ):
+            raise TypeError(
+                "workflow must be a UniversalWorkflow."
+            )
+
+        validation = workflow.validate()
+
+        if not validation.is_valid:
+            raise WorkflowPersistenceIntegrityError(
+                "Workflow contract validation failed: "
+                + "; ".join(validation.violations)
+            )
+
+        workflow_id = _required_text(
+            workflow.workflow_id,
+            field_name="workflow_id",
+        )
+
+        target = self.workflow_path(
+            workflow_id
+        )
+
+        with self._lock:
+            if expected_current_fingerprint is not None:
+                expected = _required_text(
+                    expected_current_fingerprint,
+                    field_name=(
+                        "expected_current_fingerprint"
+                    ),
+                )
+
+                if not target.is_file():
+                    raise WorkflowPersistenceConflictError(
+                        "Expected an existing workflow, "
+                        "but no persisted workflow exists."
+                    )
+
+                current = self.load_workflow_record(
+                    workflow_id
+                )
+
+                if (
+                    current.evidence
+                    .workflow_content_fingerprint
+                    != expected
+                ):
+                    raise WorkflowPersistenceConflictError(
+                        "Persisted workflow fingerprint "
+                        "does not match the expected value."
+                    )
+
+            workflow_payload = (
+                workflow.to_canonical_dict()
+            )
+
+            content_fingerprint = (
+                workflow.content_fingerprint()
+            )
+
+            identity_fingerprint = (
+                workflow.identity_fingerprint()
+            )
+
+            persisted_at = _utc_now()
+
+            document_without_fingerprint = {
+                "schema_version": (
+                    WORKFLOW_PERSISTENCE_DOCUMENT_SCHEMA_VERSION
+                ),
+                "persistence_version": (
+                    WORKFLOW_PERSISTENCE_VERSION
+                ),
+                "workflow_id": workflow_id,
+                "workflow_contract_version": (
+                    workflow.contract_version
+                ),
+                "workflow_content_fingerprint": (
+                    content_fingerprint
+                ),
+                "workflow_identity_fingerprint": (
+                    identity_fingerprint
+                ),
+                "persisted_at": persisted_at,
+                "workflow": workflow_payload,
+            }
+
+            document_fingerprint = _sha256_payload(
+                document_without_fingerprint
+            )
+
+            document = dict(
+                document_without_fingerprint
+            )
+
+            document["document_fingerprint"] = (
+                document_fingerprint
+            )
+
+            payload = (
+                json.dumps(
+                    document,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    indent=2,
+                )
+                + "\n"
+            )
+
+            descriptor, temporary_name = (
+                tempfile.mkstemp(
+                    dir=str(self._root),
+                    prefix=".workflow_",
+                    suffix=".tmp",
+                )
+            )
+
+            temporary = Path(
+                temporary_name
+            )
+
+            try:
+                with os.fdopen(
+                    descriptor,
+                    "w",
+                    encoding="utf-8",
+                    newline="\n",
+                ) as stream:
+                    stream.write(payload)
+                    stream.flush()
+                    os.fsync(
+                        stream.fileno()
+                    )
+
+                _atomic_replace_with_windows_retry(
+                    temporary,
+                    target,
+                )
+
+                try:
+                    directory_descriptor = os.open(
+                        str(self._root),
+                        os.O_RDONLY,
+                    )
+                except OSError:
+                    directory_descriptor = None
+
+                if directory_descriptor is not None:
+                    try:
+                        os.fsync(
+                            directory_descriptor
+                        )
+                    except OSError:
+                        pass
+                    finally:
+                        os.close(
+                            directory_descriptor
+                        )
+
+            finally:
+                if temporary.exists():
+                    temporary.unlink()
+
+            return WorkflowPersistenceEvidence(
+                workflow_id=workflow_id,
+                path=str(target),
+                workflow_content_fingerprint=(
+                    content_fingerprint
+                ),
+                workflow_identity_fingerprint=(
+                    identity_fingerprint
+                ),
+                document_fingerprint=(
+                    document_fingerprint
+                ),
+                persisted_at=persisted_at,
+            )
+
+FUNCTION: load_workflow_record
+LINES: 425-617
+DECORATORS: []
+def load_workflow_record(
+        self,
+        workflow_id: Any,
+    ) -> WorkflowPersistenceRecord:
+        normalized_id = _required_text(
+            workflow_id,
+            field_name="workflow_id",
+        )
+
+        target = self.workflow_path(
+            normalized_id
+        )
+
+        with self._lock:
+            if not target.is_file():
+                raise WorkflowPersistenceNotFoundError(
+                    "Persisted workflow does not exist: "
+                    + normalized_id
+                )
+
+            try:
+                document = json.loads(
+                    target.read_text(
+                        encoding="utf-8"
+                    )
+                )
+            except (
+                OSError,
+                json.JSONDecodeError,
+            ) as error:
+                raise WorkflowPersistenceIntegrityError(
+                    "Persisted workflow document "
+                    "cannot be decoded."
+                ) from error
+
+            if not isinstance(
+                document,
+                Mapping,
+            ):
+                raise WorkflowPersistenceIntegrityError(
+                    "Persisted workflow document "
+                    "must be a mapping."
+                )
+
+            if (
+                document.get("schema_version")
+                != WORKFLOW_PERSISTENCE_DOCUMENT_SCHEMA_VERSION
+            ):
+                raise WorkflowPersistenceIntegrityError(
+                    "Unsupported workflow persistence schema."
+                )
+
+            if (
+                document.get("persistence_version")
+                != WORKFLOW_PERSISTENCE_VERSION
+            ):
+                raise WorkflowPersistenceIntegrityError(
+                    "Unsupported workflow persistence version."
+                )
+
+            stored_document_fingerprint = (
+                _required_text(
+                    document.get(
+                        "document_fingerprint"
+                    ),
+                    field_name=(
+                        "document_fingerprint"
+                    ),
+                )
+            )
+
+            document_without_fingerprint = dict(
+                document
+            )
+
+            document_without_fingerprint.pop(
+                "document_fingerprint",
+                None,
+            )
+
+            actual_document_fingerprint = (
+                _sha256_payload(
+                    document_without_fingerprint
+                )
+            )
+
+            if (
+                stored_document_fingerprint
+                != actual_document_fingerprint
+            ):
+                raise WorkflowPersistenceIntegrityError(
+                    "Persisted workflow document "
+                    "fingerprint does not match."
+                )
+
+            stored_workflow_id = _required_text(
+                document.get(
+                    "workflow_id"
+                ),
+                field_name="workflow_id",
+            )
+
+            if stored_workflow_id != normalized_id:
+                raise WorkflowPersistenceIntegrityError(
+                    "Persisted workflow identity mismatch."
+                )
+
+            workflow_payload = document.get(
+                "workflow"
+            )
+
+            if not isinstance(
+                workflow_payload,
+                Mapping,
+            ):
+                raise WorkflowPersistenceIntegrityError(
+                    "Persisted workflow payload "
+                    "must be a mapping."
+                )
+
+            try:
+                workflow = UniversalWorkflow.from_dict(
+                    workflow_payload
+                )
+            except (
+                UniversalWorkflowContractError,
+                TypeError,
+                ValueError,
+                KeyError,
+            ) as error:
+                raise WorkflowPersistenceIntegrityError(
+                    "Persisted workflow reconstruction failed."
+                ) from error
+
+            if workflow.workflow_id != normalized_id:
+                raise WorkflowPersistenceIntegrityError(
+                    "Reconstructed workflow identity mismatch."
+                )
+
+            content_fingerprint = (
+                workflow.content_fingerprint()
+            )
+
+            identity_fingerprint = (
+                workflow.identity_fingerprint()
+            )
+
+            if (
+                document.get(
+                    "workflow_content_fingerprint"
+                )
+                != content_fingerprint
+            ):
+                raise WorkflowPersistenceIntegrityError(
+                    "Workflow content fingerprint "
+                    "does not match."
+                )
+
+            if (
+                document.get(
+                    "workflow_identity_fingerprint"
+                )
+                != identity_fingerprint
+            ):
+                raise WorkflowPersistenceIntegrityError(
+                    "Workflow identity fingerprint "
+                    "does not match."
+                )
+
+            evidence = WorkflowPersistenceEvidence(
+                workflow_id=normalized_id,
+                path=str(target),
+                workflow_content_fingerprint=(
+                    content_fingerprint
+                ),
+                workflow_identity_fingerprint=(
+                    identity_fingerprint
+                ),
+                document_fingerprint=(
+                    stored_document_fingerprint
+                ),
+                persisted_at=_required_text(
+                    document.get(
+                        "persisted_at"
+                    ),
+                    field_name="persisted_at",
+                ),
+            )
+
+            return WorkflowPersistenceRecord(
+                workflow=workflow,
+                evidence=evidence,
+            )
+
+FUNCTION: load_workflow
+LINES: 619-625
+DECORATORS: []
+def load_workflow(
+        self,
+        workflow_id: Any,
+    ) -> UniversalWorkflow:
+        return self.load_workflow_record(
+            workflow_id
+        ).workflow
+
+FUNCTION: list_workflow_ids
+LINES: 627-679
+DECORATORS: []
+def list_workflow_ids(
+        self,
+    ) -> Tuple[str, ...]:
+        workflow_ids: list[str] = []
+
+        with self._lock:
+            for path in sorted(
+                self._root.glob(
+                    "workflow_*.json"
+                )
+            ):
+                try:
+                    document = json.loads(
+                        path.read_text(
+                            encoding="utf-8"
+                        )
+                    )
+                except (
+                    OSError,
+                    json.JSONDecodeError,
+                ) as error:
+                    raise WorkflowPersistenceIntegrityError(
+                        "Repository contains an unreadable "
+                        "workflow document."
+                    ) from error
+
+                if not isinstance(
+                    document,
+                    Mapping,
+                ):
+                    raise WorkflowPersistenceIntegrityError(
+                        "Repository contains a malformed "
+                        "workflow document."
+                    )
+
+                workflow_id = _required_text(
+                    document.get(
+                        "workflow_id"
+                    ),
+                    field_name="workflow_id",
+                )
+
+                self.load_workflow_record(
+                    workflow_id
+                )
+
+                workflow_ids.append(
+                    workflow_id
+                )
+
+        return tuple(
+            sorted(workflow_ids)
+        )
+
+FILE: frontend/public/assets/js/app.js
+SHA256: b58d55790aa4508a15bf2a674054e60aee28885b786cad04d0907672e94ac409
+
+LINES: 6525-6595
+  6525: })();
+  6526: 
+  6527: // Hydrate import count + imported URLs from backend on initial load
+  6528: (async function hydrateImportsOnLoad(){
+  6529:   try {
+  6530:     const ws = getCurrentWorkspaceId("");
+  6531: 
+  6532:     if (!ws) {
+  6533:       const el = document.getElementById("importCount");
+  6534:       if (el) el.textContent = "0";
+  6535:       console.log("[Imports] BACKEND loaded:", 0);
+  6536:       return;
+  6537:     }
+  6538: 
+  6539:     const after = await (window.__LC_reloadFromBackend
+  6540:       ? window.__LC_reloadFromBackend()
+  6541:       : window.reloadFromBackend());
+  6542: 
+  6543:     await updateUnifiedImportCount(ws);
+  6544: 
+  6545:     try {
+  6546:       const el = document.getElementById("importCount");
+  6547:     } catch {}
+  6548: 
+  6549:     console.log("[Imports] BACKEND loaded:", after || 0);
+  6550:   } catch (e) {
+  6551:     console.warn("[Imports] BACKEND hydrate failed:", e);
+  6552:     try {
+  6553:       const el = document.getElementById("importCount");
+  6554:       if (el) el.textContent = "0";
+  6555:     } catch {}
+  6556:   }
+  6557: })();
+  6558: 
+  6559: 
+  6560: function updateConnectionStatus(domain = "", status = "") {
+  6561:   // Display-only state. Never use this indicator as authorization.
+  6562:   const connectionDot = document.getElementById("connectionDot");
+  6563:   const connectionText = document.getElementById("connectionText");
+  6564: 
+  6565:   if (!connectionDot || !connectionText) return;
+  6566: 
+  6567:   const normalizedDomain = String(domain || "").trim();
+  6568:   const normalizedStatus = String(status || "").trim().toLowerCase();
+  6569: 
+  6570:   const effectiveStatus = !normalizedDomain
+  6571:     ? "disconnected"
+  6572:     : normalizedStatus === "connected"
+  6573:       ? "connected"
+  6574:       : normalizedStatus === "processing"
+  6575:         ? "processing"
+  6576:         : normalizedStatus === "disconnected"
+  6577:           ? "disconnected"
+  6578:           : "pending";
+  6579: 
+  6580:   connectionDot.classList.remove("connected", "disconnected", "processing");
+  6581:   connectionDot.classList.add(
+  6582:     effectiveStatus === "connected" ? "connected" :
+  6583:     effectiveStatus === "disconnected" ? "disconnected" :
+  6584:     "processing"
+  6585:   );
+  6586: 
+  6587:   connectionText.textContent =
+  6588:     effectiveStatus === "connected" ? "Connected" :
+  6589:     effectiveStatus === "processing" ? "Processing" :
+  6590:     effectiveStatus === "disconnected" ? "Disconnected" :
+  6591:     "Pending verification";
+  6592: 
+  6593: }
+  6594: 
+  6595: 
+
+LINES: 6639-6784
+  6639:   const domainModal = document.getElementById("domainModal");
+  6640:   const domainInput = document.getElementById("domainInput");
+  6641:   const btnConnectDomain = document.getElementById("btnConnectDomain");
+  6642:   const workspaceNameInput = document.getElementById("workspaceNameInput");
+  6643: 
+  6644:   // A3_2_10_2_1B_WORKSPACE_NAME_RESTORE
+  6645:   const activeWorkspaceNameLabel = document.querySelector(
+  6646:     ".actionbar-workspace-name"
+  6647:   );
+  6648: 
+  6649:   function displayActiveWorkspaceName(name) {
+  6650:     const cleanName = String(name || "").trim();
+  6651:     if (!activeWorkspaceNameLabel) return;
+  6652:     activeWorkspaceNameLabel.textContent = cleanName || "Workspaces";
+  6653:   }
+  6654: 
+  6655:   async function restoreActiveWorkspaceName(workspaceId) {
+  6656:     if (!workspaceId) {
+  6657:       displayActiveWorkspaceName("");
+  6658:       return;
+  6659:     }
+  6660: 
+  6661:     const key = "lc_workspace_name_" + workspaceId;
+  6662:     const cached = localStorage.getItem(key);
+  6663: 
+  6664:     if (cached) {
+  6665:       // Display immediately, then synchronize with the saved name.
+  6666:       displayActiveWorkspaceName(cached);
+  6667:     }
+  6668: 
+  6669:     // Existing Work Folder endpoint is used only to recover
+  6670:     // the display name for an older saved workspace.
+  6671:     try {
+  6672:       const base = String(window.LINKCRAFTOR_API_BASE || "");
+  6673:       const response = await fetch(
+  6674:         base + "/api/workspace/workspace-folder"
+  6675:       );
+  6676: 
+  6677:       if (!response.ok) return;
+  6678: 
+  6679:       const result = await response.json();
+  6680:       const items = Array.isArray(result.workspaces)
+  6681:         ? result.workspaces
+  6682:         : [];
+  6683: 
+  6684:       const match = items.find(
+  6685:         item => item.workspace_id === workspaceId
+  6686:       );
+  6687: 
+  6688:       if (!match || !match.workspace_name) return;
+  6689: 
+  6690:       // Prevent a late response from updating another workspace.
+  6691:       if (localStorage.getItem("lc_workspace_id") !== workspaceId) {
+  6692:         return;
+  6693:       }
+  6694: 
+  6695:       const name = String(match.workspace_name).trim();
+  6696:       if (!name) return;
+  6697: 
+  6698:       localStorage.setItem(key, name);
+  6699:       displayActiveWorkspaceName(name);
+  6700:     } catch (error) {
+  6701:       console.warn(
+  6702:         "[Workspace Name] Display restoration unavailable:",
+  6703:         error
+  6704:       );
+  6705:     }
+  6706:   }
+  6707: 
+  6708:   // F16_4_3_UNCERTAIN_SUBMISSION_GUARD
+  6709:   // This is a browser retry guard, NOT backend status authority.
+  6710:   const connectAttemptKey = "lc_connect_domain_unverified_attempt_v1";
+  6711:   let connectAttemptUncertain = Boolean(
+  6712:     localStorage.getItem(connectAttemptKey)
+  6713:   );
+  6714: 
+  6715:   function protectUncertainConnectAttempt() {
+  6716:     // A3.2_9_7_9_STALE_BROWSER_LOCK_CORRECTION
+  6717:     // A historical browser flag must not permanently disable Connect.
+  6718:     // The backend remains responsible for authoritative conflict checks.
+  6719:     // The button is disabled separately during an active request.
+  6720:     return false;
+  6721:   }
+  6722: 
+  6723:   // LC_WORKSPACE_RESTORE_ON_REFRESH_6_9
+  6724:   const savedWorkspaceId = localStorage.getItem("lc_workspace_id") || "";
+  6725:   const savedDomain = localStorage.getItem("lc_domain") || "";
+  6726:   const savedConnectionStatus = savedWorkspaceId
+  6727:     ? localStorage.getItem("lc_connection_status_" + savedWorkspaceId) || ""
+  6728:     : "";
+  6729: 
+  6730:   if (savedWorkspaceId) {
+  6731:     restoreActiveWorkspaceName(savedWorkspaceId);
+  6732:     window.LINKCRAFTOR_WORKSPACE_ID = savedWorkspaceId;
+  6733:     window.CURRENT_WORKSPACE_ID = savedWorkspaceId;
+  6734:     window.LC_WORKSPACE_ID = savedWorkspaceId;
+  6735: 
+  6736:     // F18_2_REFRESH_STATUS_FAIL_CLOSED
+  6737:     // Cached browser status is not backend authority.
+  6738:     // Preserve workspace identity, but require verification.
+  6739:     updateConnectionStatus(savedDomain, "pending");
+  6740: 
+  6741:     if (domainModal) {
+  6742:       domainModal.style.display = "none";
+  6743:     }
+  6744:   } else {
+  6745:     window.LINKCRAFTOR_WORKSPACE_ID = "";
+  6746:     window.CURRENT_WORKSPACE_ID = "";
+  6747:     window.LC_WORKSPACE_ID = "";
+  6748: 
+  6749:     updateConnectionStatus("");
+  6750: 
+  6751:     if (domainModal) {
+  6752:       domainModal.style.display = "flex";
+  6753:     }
+  6754:   }
+  6755: 
+  6756:   if (!btnConnectDomain) {
+  6757:     console.warn("Connect domain button not found");
+  6758:     return;
+  6759:   }
+  6760: 
+  6761:   // Close only the workspace-creation modal.
+  6762:   const btnCreateWorkspaceCancel = document.getElementById(
+  6763:     "btnCreateWorkspaceCancel"
+  6764:   );
+  6765: 
+  6766:   if (btnCreateWorkspaceCancel && domainModal) {
+  6767:     btnCreateWorkspaceCancel.addEventListener("click", () => {
+  6768:       domainModal.style.display = "none";
+  6769:     });
+  6770:   }
+  6771: 
+  6772:   protectUncertainConnectAttempt();
+  6773: 
+  6774:   btnConnectDomain.addEventListener("click", async () => {
+  6775:     // F01_DUPLICATE_SUBMISSION_GUARD
+  6776:     if (btnConnectDomain.disabled) return;
+  6777:     const customWorkspaceName = String(
+  6778:       workspaceNameInput?.value || ""
+  6779:     ).trim();
+  6780: 
+  6781:     const rawWebsiteUrl = String(domainInput?.value || "").trim();
+  6782: 
+  6783:     if (!rawWebsiteUrl) {
+  6784:       alert("Please enter your website URL");
+
+LINES: 6909-6988
+  6909:         const workspaceName = data.workspace_name || customWorkspaceName || identity.workspaceName;
+  6910:         const sessionId = localStorage.getItem("lc_active_session_id_" + workspaceId) || identity.sessionId;
+  6911:         const cleanDomain = data.domain || identity.cleanDomain;
+  6912: 
+  6913:         if (!workspaceId) {
+  6914:           alert("Could not connect domain: missing backend workspace ID");
+  6915:           return;
+  6916:         }
+  6917: 
+  6918:         // The canonical backend response confirms submission.
+  6919:         localStorage.removeItem(connectAttemptKey);
+  6920:         connectAttemptUncertain = false;
+  6921: 
+  6922:         localStorage.setItem("lc_workspace_id", workspaceId);
+  6923:         localStorage.setItem("lc_domain", cleanDomain);
+  6924:         localStorage.setItem(
+  6925:           "lc_workspace_name_" + workspaceId,
+  6926:           workspaceName
+  6927:         );
+  6928:         displayActiveWorkspaceName(workspaceName);
+  6929:         // LC_STORE_DOMAIN_WORKSPACE_MODE_1_3
+  6930:         localStorage.setItem("lc_workspace_mode", "domain");
+  6931:         localStorage.setItem("lc_active_session_id_" + workspaceId, sessionId);
+  6932: 
+  6933:         window.LINKCRAFTOR_WORKSPACE_ID = workspaceId;
+  6934:         window.CURRENT_WORKSPACE_ID = workspaceId;
+  6935:         window.LC_WORKSPACE_ID = workspaceId;
+  6936:         window.LC_ACTIVE_SESSION_ID = sessionId;
+  6937:         window.LC_ACTIVE_SESSION_TITLE = workspaceName;
+  6938:         window.LC_CONNECTED_DOMAIN = cleanDomain;
+  6939:         window.CURRENT_DOMAIN = cleanDomain;
+  6940: 
+  6941:         // Workspace profile is persisted atomically by
+  6942:         // /api/site/workspace/connect_domain.
+  6943: 
+  6944:         const connectionStatus = String(
+  6945:           data.connection_status || "pending"
+  6946:         ).trim().toLowerCase();
+  6947: 
+  6948:         localStorage.setItem(
+  6949:           "lc_connection_status_" + workspaceId,
+  6950:           connectionStatus
+  6951:         );
+  6952: 
+  6953:         updateConnectionStatus(cleanDomain, connectionStatus);
+  6954: 
+  6955:         if (domainModal) {
+  6956:           domainModal.style.display = "none";
+  6957:         }
+  6958: 
+  6959:         console.log("[Domain Connect] New workspace:", {
+  6960:           workspaceId,
+  6961:           workspaceName,
+  6962:           sessionId,
+  6963:           cleanDomain
+  6964:         });
+  6965:     } catch (err) {
+  6966:       console.error(err);
+  6967:       alert(
+  6968:         "We couldn\'t complete or confirm the workspace connection. " +
+  6969:         "Check your internet connection and verify the workspace " +
+  6970:         "status before trying again."
+  6971:       );
+  6972:     } finally {
+  6973:       if (!protectUncertainConnectAttempt()) {
+  6974:         btnConnectDomain.disabled = false;
+  6975:         btnConnectDomain.textContent = previousButtonText;
+  6976:       }
+  6977:     }
+  6978:   });
+  6979: });
+  6980: // ===============================
+  6981: 
+  6982: 
+  6983: 
+  6984: 
+  6985: // TMS Customer Support Tab Shell
+  6986: // ===============================
+  6987: function initSupportTabShell() {
+  6988:   const supportTab = document.getElementById("supportTab");
+
+LINES: 7510-7580
+  7510:         !result ||
+  7511:         result.workspace_id !== ws ||
+  7512:         !Number.isInteger(result.processed) ||
+  7513:         !Number.isInteger(result.failed) ||
+  7514:         !Number.isInteger(result.remaining)
+  7515:       ) {
+  7516:         throw new Error("Invalid rebuild processor response.");
+  7517:       }
+  7518: 
+  7519:       if (processData.ok !== true || result.ok !== true) {
+  7520:         console.warn("[REBUILD_PROCESS_INCOMPLETE]", {
+  7521:           workspace_id: ws,
+  7522:           processed: result.processed,
+  7523:           failed: result.failed,
+  7524:           remaining: result.remaining,
+  7525:           historical_pending: result.historical_pending || 0
+  7526:         });
+  7527:       } else if (result.remaining > 0) {
+  7528:         console.info("[REBUILD_PROCESS_PENDING]", {
+  7529:           workspace_id: ws,
+  7530:           remaining: result.remaining
+  7531:         });
+  7532:       }
+  7533: 
+  7534:     } catch (e) {
+  7535:       console.warn(
+  7536:         "[REBUILD_SWEEP]",
+  7537:         e?.message || e
+  7538:       );
+  7539:     }
+  7540: 
+  7541:   }
+  7542: 
+  7543:   runSweep();
+  7544: 
+  7545:   setInterval(
+  7546:     runSweep,
+  7547:     180000
+  7548:   );
+  7549: 
+  7550: })();
+  7551: 
+  7552: 
+  7553: 
+  7554: // =====================================================
+  7555: // Reload Governance
+  7556: // Automatic frontend reload orchestrator
+  7557: // =====================================================
+  7558: 
+  7559: (function initReloadGovernanceOrchestrator() {
+  7560: 
+  7561:   if (window.__LC_RELOAD_ORCHESTRATOR_STARTED) {
+  7562:     return;
+  7563:   }
+  7564: 
+  7565:   window.__LC_RELOAD_ORCHESTRATOR_STARTED = true;
+  7566: 
+  7567:   async function executeReloadActions(
+  7568:     source = "reload_governance",
+  7569:     layers = null,
+  7570:     expectedWorkspace = null
+  7571:   ) {
+  7572:     const ws = getCurrentWorkspaceId("");
+  7573: 
+  7574:     const result = {
+  7575:       ok: false,
+  7576:       source,
+  7577:       workspace_id: ws,
+  7578:       completed_actions: [],
+  7579:       failed_actions: [],
+  7580:       refresh_execution_certified: false
+
+LINES: 7860-7930
+  7860:       ) {
+  7861:         return;
+  7862:       }
+  7863: 
+  7864:       if (
+  7865:         result?.ok !== true ||
+  7866:         result.workspace_id !== ws ||
+  7867:         !Array.isArray(result.failed_actions) ||
+  7868:         result.failed_actions.length !== 0 ||
+  7869:         !Array.isArray(result.completed_actions) ||
+  7870:         result.completed_actions.length === 0
+  7871:       ) {
+  7872:         console.warn(
+  7873:           "[RELOAD_STATE_UNACKNOWLEDGED]",
+  7874:           result
+  7875:         );
+  7876:         return;
+  7877:       }
+  7878: 
+  7879:       // Acknowledge only after successful action dispatch.
+  7880:       acknowledgements[ws] = lastReloadAt;
+  7881: 
+  7882:     } catch (error) {
+  7883:       console.warn(
+  7884:         "[RELOAD_STATE_POLLER]",
+  7885:         error?.message || error
+  7886:       );
+  7887:     } finally {
+  7888:       reloadPollerInFlight = false;
+  7889:     }
+  7890:   }
+  7891: 
+  7892: 
+  7893:   checkReloadState();
+  7894: 
+  7895:   setInterval(
+  7896:     checkReloadState,
+  7897:     180000
+  7898:   );
+  7899: 
+  7900: })();
+  7901: 
+  7902: 
+  7903: 
+  7904: // =====================================================
+  7905: // Profile Logout / Hard Workspace Disconnect
+  7906: // =====================================================
+  7907: 
+  7908: (function initProfileLogoutHardDisconnect() {
+  7909:   document.addEventListener("DOMContentLoaded", () => {
+  7910:     const profileBtn = document.getElementById("profileMenuBtn");
+  7911:     const profileDropdown = document.getElementById("profileDropdown");
+  7912:     const logoutBtn = document.getElementById("btnProfileLogout");
+  7913: 
+  7914:     if (!profileBtn || !profileDropdown || !logoutBtn) {
+  7915:       return;
+  7916:     }
+  7917: 
+  7918:     profileBtn.addEventListener("click", (e) => {
+  7919:       e.preventDefault();
+  7920:       e.stopPropagation();
+  7921: 
+  7922:       profileDropdown.style.display =
+  7923:         profileDropdown.style.display === "none" || !profileDropdown.style.display
+  7924:           ? "block"
+  7925:           : "none";
+  7926:     });
+  7927: 
+  7928:     document.addEventListener("click", (e) => {
+  7929:       if (!profileDropdown.contains(e.target) && !profileBtn.contains(e.target)) {
+  7930:         profileDropdown.style.display = "none";
+
+LINES: 8078-8149
+  8078:       try { LAST_ENGINE_OUTPUT = null; } catch {}
+  8079:       try { window.__LC_LAST_RELOAD_STATE_PROCESSED = null; } catch {}
+  8080: 
+  8081:       try {
+  8082:         if (typeof setImportCount === "function") {
+  8083:           setImportCount(0);
+  8084:         } else {
+  8085:           const importCount = document.getElementById("importCount");
+  8086:           if (importCount) importCount.textContent = "0";
+  8087:         }
+  8088:       } catch {}
+  8089: 
+  8090:       try {
+  8091:         const panelIds = [
+  8092:           "detectedKeywords",
+  8093:           "linkSuggestions",
+  8094:           "unmatchedTopics",
+  8095:           "engineHighlightsPanel",
+  8096:           "draftTopicsPanel"
+  8097:         ];
+  8098: 
+  8099:         for (const id of panelIds) {
+  8100:           const el = document.getElementById(id);
+  8101:           if (el) el.innerHTML = "";
+  8102:         }
+  8103:       } catch {}
+  8104: 
+  8105:       try {
+  8106:         document.querySelectorAll("mark.kwd, mark[data-phrase]").forEach((mark) => {
+  8107:           const text = document.createTextNode(mark.textContent || "");
+  8108:           mark.replaceWith(text);
+  8109:         });
+  8110:       } catch {}
+  8111: 
+  8112:       try {
+  8113:         if (typeof updateConnectionStatus === "function") {
+  8114:           updateConnectionStatus("");
+  8115:         }
+  8116:       } catch {}
+  8117: 
+  8118:       // A3.2_9_7_4_CREATE_WORKSPACE_MODAL_RESET
+  8119:       const workspaceNameInput = document.getElementById(
+  8120:         "workspaceNameInput"
+  8121:       );
+  8122:       const connectButton = document.getElementById("btnConnectDomain");
+  8123: 
+  8124:       if (workspaceNameInput) {
+  8125:         workspaceNameInput.value = "";
+  8126:       }
+  8127: 
+  8128:       if (domainInput) {
+  8129:         domainInput.value = "";
+  8130:       }
+  8131: 
+  8132:       if (connectButton) {
+  8133:         const uncertain = Boolean(
+  8134:           localStorage.getItem(
+  8135:             "lc_connect_domain_unverified_attempt_v1"
+  8136:           )
+  8137:         );
+  8138: 
+  8139:         // Reopening the modal must not inherit a stale disabled state.
+  8140:         // Active request protection remains in the click handler.
+  8141:         connectButton.disabled = false;
+  8142:         connectButton.textContent = "Connect Domain";
+  8143:       }
+  8144: 
+  8145:       if (domainModal) {
+  8146:         domainModal.style.display = "flex";
+  8147:       }
+  8148: 
+  8149:       console.log("[Logout] Hard workspace disconnect complete. Domain reconnect required.");
+
+LINES: 8461-8575
+  8461:   if (status === "error") {
+  8462:     el.textContent = "Autosave failed";
+  8463:     el.style.display = "block";
+  8464:     console.warn("[LinkCraftor Autosave Status]", detail || "");
+  8465:   }
+  8466: }
+  8467: 
+  8468: async function lcRunTimedAutosave(){
+  8469:   try {
+  8470:     lcSetAutosaveStatus("saving");
+  8471:     const result = await window.lcAutosaveWorkspaceSession?.("timer_30_seconds");
+  8472: 
+  8473:     if (result && result.ok) {
+  8474:       lcSetAutosaveStatus("saved");
+  8475:     } else {
+  8476:       lcSetAutosaveStatus("error", result);
+  8477:     }
+  8478: 
+  8479:     return result;
+  8480:   } catch(e) {
+  8481:     lcSetAutosaveStatus("error", e);
+  8482:     return {
+  8483:       ok: false,
+  8484:       error: String(e && e.message ? e.message : e)
+  8485:     };
+  8486:   }
+  8487: }
+  8488: 
+  8489: function lcStartAutosaveTimer(){
+  8490:   if (window.LC_AUTOSAVE_TIMER_STARTED) {
+  8491:     return;
+  8492:   }
+  8493: 
+  8494:   window.LC_AUTOSAVE_TIMER_STARTED = true;
+  8495: 
+  8496:   window.LC_AUTOSAVE_TIMER = setInterval(function(){
+  8497:     lcRunTimedAutosave();
+  8498:   }, 30000);
+  8499: 
+  8500:   console.log("[LinkCraftor Autosave] 30-second timer started");
+  8501: }
+  8502: 
+  8503: window.lcSetAutosaveStatus = lcSetAutosaveStatus;
+  8504: window.lcRunTimedAutosave = lcRunTimedAutosave;
+  8505: window.lcStartAutosaveTimer = lcStartAutosaveTimer;
+  8506: 
+  8507: if (document.readyState === "loading") {
+  8508:   document.addEventListener("DOMContentLoaded", function(){
+  8509:     lcStartAutosaveTimer();
+  8510:   });
+  8511: } else {
+  8512:   lcStartAutosaveTimer();
+  8513: }
+  8514: 
+  8515: 
+  8516: 
+  8517: 
+  8518: 
+  8519: 
+  8520: 
+  8521: 
+  8522: 
+  8523: 
+  8524: 
+  8525: 
+  8526: 
+  8527: // ============================================================
+  8528: // Workspace Folder Restore
+  8529: // Opens a saved workspace file directly into the editor
+  8530: // ============================================================
+  8531: 
+  8532: window.LC_openWorkspaceFileInEditor = async function(workspaceId, sessionId){
+  8533:   if (!workspaceId || !sessionId) {
+  8534:     alert("This workspace has no saved session yet.");
+  8535:     return;
+  8536:   }
+  8537: 
+  8538:   try {
+  8539:     const res = await fetch(
+  8540:       `/api/workspace/saved-session?workspace_id=${encodeURIComponent(workspaceId)}&session_id=${encodeURIComponent(sessionId)}`
+  8541:     );
+  8542: 
+  8543:     const data = await res.json();
+  8544: 
+  8545:     if (!res.ok || !data.ok) {
+  8546:       throw new Error(data.detail || "Could not open workspace");
+  8547:     }
+  8548: 
+  8549:     const documentsBlock = data.documents || {};
+  8550:     const savedDocs = Array.isArray(documentsBlock.documents)
+  8551:       ? documentsBlock.documents
+  8552:       : [];
+  8553: 
+  8554:     if (!savedDocs.length) {
+  8555:       alert("Workspace opened, but no saved documents were found.");
+  8556:       return;
+  8557:     }
+  8558: 
+  8559:     window.LINKCRAFTOR_WORKSPACE_ID = workspaceId;
+  8560:     window.CURRENT_WORKSPACE_ID = workspaceId;
+  8561:     window.LC_WORKSPACE_ID = workspaceId;
+  8562:     window.LC_ACTIVE_SESSION_ID = sessionId;
+  8563: 
+  8564:     try { localStorage.setItem("lc_workspace_id", workspaceId); } catch {}
+  8565: 
+  8566:     docs.splice(0, docs.length, ...savedDocs.map(function(d, index){
+  8567:       return {
+  8568:         doc_id: d.document_id || d.doc_id || ("restored_doc_" + (index + 1)),
+  8569:         docId: d.document_id || d.docId || d.doc_id || ("restored_doc_" + (index + 1)),
+  8570:         title: d.title || d.filename || ("Restored Document " + (index + 1)),
+  8571:         filename: d.filename || d.title || ("restored-document-" + (index + 1)),
+  8572:         html: d.html || "",
+  8573:         text: d.text || "",
+  8574:         metadata: d.metadata || {}
+  8575:       };
+
+FILE: frontend/public/assets/js/app/api.js
+SHA256: 2762b5783c3aae1c41a2d74da0646216db0b1bf5135b835fdba6bf23af563eb2
+
+===========================================================================
+Implementation files modified: 0
+===========================================================================

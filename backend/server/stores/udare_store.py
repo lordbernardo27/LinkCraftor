@@ -1303,6 +1303,7 @@ def persist_udare_article_document_v1(
     operational_metadata: Dict[str, Any] | None = None,
     expected_document_sha256: str | None = None,
     allow_replace: bool = False,
+    reconstruction_evidence: Dict[str, Any] | None = None,
 ) -> Dict[str, Any]:
     required_values = {
         "workspace_id":
@@ -1596,6 +1597,55 @@ def persist_udare_article_document_v1(
         )
     ]
 
+
+    structured_evidence = None
+    if reconstruction_evidence is not None:
+        import hashlib as _evidence_hashlib
+        import json as _evidence_json
+
+        if not isinstance(reconstruction_evidence, dict):
+            raise UdareStoreSchemaError(
+                "Structured reconstruction evidence must be a dictionary."
+            )
+        if (
+            reconstruction_evidence.get("engine") != udare_engine
+            or not str(
+                reconstruction_evidence.get("article_body") or ""
+            ).strip()
+            or not isinstance(
+                reconstruction_evidence.get("content_blocks"), list
+            )
+            or not isinstance(
+                reconstruction_evidence.get("headings"), list
+            )
+        ):
+            raise UdareStoreSchemaError(
+                "Incomplete structured reconstruction evidence."
+            )
+        evidence_url = str(
+            reconstruction_evidence.get("url") or ""
+        ).strip()
+        if evidence_url and evidence_url != source_url:
+            raise UdareStoreSchemaError(
+                "Structured reconstruction source URL mismatch."
+            )
+
+        evidence_bytes = _evidence_json.dumps(
+            reconstruction_evidence,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+
+        structured_evidence = {
+            "payload": _evidence_json.loads(
+                evidence_bytes.decode("utf-8")
+            ),
+            "sha256": _evidence_hashlib.sha256(
+                evidence_bytes
+            ).hexdigest(),
+        }
     record = {
         "schema_version":
             RECORD_SCHEMA_VERSION,
@@ -1759,6 +1809,9 @@ def persist_udare_article_document_v1(
             extra_metadata,
     }
 
+    if structured_evidence is not None:
+        record["structured_reconstruction"] = structured_evidence
+
     # The HTML file is written exactly as supplied.
     # It is not parsed, normalized, reformatted or reconstructed here.
     _atomic_write_bytes_v1(
@@ -1903,6 +1956,126 @@ def load_udare_article_document_v1(
             "Stored article-document hash mismatch."
         )
 
+
+    structured_evidence = record.get("structured_reconstruction")
+    if structured_evidence is not None:
+        import hashlib as _evidence_hashlib
+        import json as _evidence_json
+
+        if not isinstance(structured_evidence, dict):
+            raise UdareStoreSchemaError(
+                "Invalid structured reconstruction record."
+            )
+
+        evidence_payload = structured_evidence.get("payload")
+        evidence_hash = structured_evidence.get("sha256")
+
+        if not isinstance(evidence_payload, dict):
+            raise UdareStoreSchemaError(
+                "Missing structured reconstruction payload."
+            )
+
+        canonical_bytes = _evidence_json.dumps(
+            evidence_payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+
+        actual_hash = _evidence_hashlib.sha256(
+            canonical_bytes
+        ).hexdigest()
+
+        if actual_hash != evidence_hash:
+            raise UdareStoreSchemaError(
+                "Structured reconstruction evidence hash mismatch."
+            )
+
+        if (
+            evidence_payload.get("engine") != record.get("udare_engine")
+            or (
+                evidence_payload.get("url")
+                and evidence_payload.get("url") != record.get("source_url")
+            )
+        ):
+            raise UdareStoreSchemaError(
+                "Structured reconstruction lineage mismatch."
+            )
+
+    # D-P1.2: Cross-field reconstruction consistency.
+    # Enforce only when structured evidence exists.
+    if structured_evidence is not None:
+        import hashlib as _cross_hashlib
+
+        payload = structured_evidence["payload"]
+        integrity_fields = record.get("content_integrity") or {}
+
+        if not isinstance(integrity_fields, dict):
+            raise UdareStoreSchemaError(
+                "Invalid content integrity record."
+            )
+
+        if (
+            payload.get("ok") is not True
+            or not isinstance(payload.get("article_body"), str)
+            or not payload["article_body"].strip()
+            or not isinstance(payload.get("content_blocks"), list)
+            or not isinstance(payload.get("headings"), list)
+        ):
+            raise UdareStoreSchemaError(
+                "Incomplete structured reconstruction fields."
+            )
+
+        if (
+            payload.get("engine") != record.get("udare_engine")
+            or (
+                payload.get("url")
+                and payload["url"] != record.get("source_url")
+            )
+            or (
+                payload.get("title")
+                and record.get("title")
+                and payload["title"] != record["title"]
+            )
+            or (
+                payload.get("h1")
+                and record.get("h1")
+                and payload["h1"] != record["h1"]
+            )
+        ):
+            raise UdareStoreSchemaError(
+                "Structured reconstruction metadata mismatch."
+            )
+
+        expected_body_hash = str(
+            integrity_fields.get("udare_article_body_sha256")
+            or ""
+        )
+
+        if expected_body_hash:
+            actual_body_hash = _cross_hashlib.sha256(
+                payload["article_body"].encode("utf-8")
+            ).hexdigest()
+
+            if actual_body_hash != expected_body_hash:
+                raise UdareStoreSchemaError(
+                    "Structured reconstruction article body hash mismatch."
+                )
+
+        expected_blocks = integrity_fields.get(
+            "content_block_count"
+        )
+
+        if expected_blocks is not None:
+            if (
+                isinstance(expected_blocks, bool)
+                or not isinstance(expected_blocks, int)
+                or len(payload["content_blocks"]) != expected_blocks
+            ):
+                raise UdareStoreSchemaError(
+                    "Structured reconstruction content-block count mismatch."
+                )
     return {
         "ok":
             True,
@@ -2256,6 +2429,26 @@ def verify_udare_store_v1(
             ):
                 raise UdareStoreSchemaError(
                     "record identity is incomplete"
+                )
+
+
+            # D-P1.1: Reuse the canonical hash-verifying reader.
+            # Legacy records without structured evidence remain readable.
+            # Corrupt structured evidence must fail store verification.
+            verified_article = load_udare_article_document_v1(
+                workspace_id=workspace_id,
+                document_id=document_id,
+            )
+
+            if (
+                not isinstance(verified_article, dict)
+                or verified_article.get("ok") is not True
+                or Path(
+                    verified_article.get("metadata_path") or ""
+                ).resolve() != metadata_path.resolve()
+            ):
+                raise UdareStoreSchemaError(
+                    "Canonical UDARE record read-back mismatch."
                 )
 
             document_ids.append(

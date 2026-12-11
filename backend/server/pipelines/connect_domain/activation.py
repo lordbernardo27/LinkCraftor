@@ -134,271 +134,280 @@ def activate_connected_domain_pipeline(
 
     _f20_data_root = _F20Path("backend/server/data").resolve()
 
-    try:
-        _f20_selected_id = _f20_select_workspace_id(
-            _f20_preflight.domain,
-            _f20_data_root,
-        )
-
-        if (
-            workspace_id is not None
-            and workspace_id != _f20_selected_id
-        ):
-            raise _F20IdentityConflict(
-                "Supplied workspace ID conflicts with canonical ownership"
-            )
-    except _F20IdentityConflict as exc:
-        raise ConnectedDomainActivationConflictError(
-            "Workspace identity selection conflict."
-        ) from exc
-
-    # Revalidate all stage payloads against the selected identity.
-    intent = coordinate_connect_domain_pipeline(
-        workspace_id=_f20_selected_id,
-        workspace_name=workspace_name,
-        domain=domain,
-        site_url=site_url,
-        url=url,
-        payload_by_stage=hydrated_payloads,
-        metadata={
-            **dict(metadata or {}),
-            "activation_authority": "activate_connected_domain_pipeline",
-            "hydration_authority": CONNECTED_DOMAIN_HYDRATOR_REF,
-        },
+    # PHASE11_CONNECT_DOMAIN_ACTIVATION_TRANSACTION_V1
+    from backend.server.pipelines.connect_domain.workspace_identity_lock import (
+        workspace_identity_lock as _activation_transaction_lock,
     )
-    # Reserve only after authoritative coordination validation.
-    # Recheck under the cross-process lock to reject allocation races.
-    try:
-        _f20_reserved_id = _f20_reserve_workspace_identity(
-            intent.domain,
-            _f20_data_root,
-            expected_workspace_id=_f20_selected_id,
-        )
-    except _F20IdentityConflict as exc:
-        raise ConnectedDomainActivationConflictError(
-            "Workspace identity reservation conflict."
-        ) from exc
-
-    if _f20_reserved_id != intent.workspace_id:
-        raise ConnectedDomainActivationConflictError(
-            "Reserved identity differs from coordination intent."
-        )
-
-    # A3.2: Validate the canonical workspace profile identity
-    # before creating or submitting runtime work.
-    from pathlib import Path as _WorkspacePath
-    import json as _workspace_json
-
-    _workspace_root = _WorkspacePath(
-        "backend/server/data/workspaces"
-    ).resolve()
-
-    _workspace_id = str(intent.workspace_id)
-
-    _workspace_dir = (
-        _workspace_root / _workspace_id
-    ).resolve()
-
-    if (
-        not _workspace_id
-        or _workspace_dir.parent != _workspace_root
+    with _activation_transaction_lock(
+        _f20_data_root / 'coordination' / 'connect_domain_activation',
+        timeout=60.0,
     ):
-        raise ConnectedDomainActivationError(
-            "Invalid canonical workspace directory identity."
-        )
 
-    _profile_path = (
-        _workspace_dir / "workspace_profile.json"
-    )
-
-    _existing_profile = None
-
-    if _profile_path.exists():
         try:
-            _existing_profile = _workspace_json.loads(
-                _profile_path.read_text(
-                    encoding="utf-8-sig"
-                )
+            _f20_selected_id = _f20_select_workspace_id(
+                _f20_preflight.domain,
+                _f20_data_root,
             )
-        except (OSError, ValueError) as exc:
-            raise ConnectedDomainActivationError(
-                "Existing workspace profile cannot be read."
+
+            if (
+                workspace_id is not None
+                and workspace_id != _f20_selected_id
+            ):
+                raise _F20IdentityConflict(
+                    "Supplied workspace ID conflicts with canonical ownership"
+                )
+        except _F20IdentityConflict as exc:
+            raise ConnectedDomainActivationConflictError(
+                "Workspace identity selection conflict."
             ) from exc
 
-        if not isinstance(_existing_profile, dict):
-            raise ConnectedDomainActivationError(
-                "Existing workspace profile is invalid."
-            )
-
-        if (
-            _existing_profile.get("workspace_id")
-            != intent.workspace_id
-            or str(
-                _existing_profile.get("domain") or ""
-            ).lower() != str(intent.domain).lower()
-            or _existing_profile.get("workspace_mode")
-            not in ("domain", "connect_domain")
-        ):
-            raise ConnectedDomainActivationConflictError(
-                "Existing workspace identity conflicts with "
-                "Connected Domain activation."
-            )
-
-    manifest = build_connected_domain_pipeline_manifest(
-        workflow_id=intent.workflow_id,
-    )
-    coordinator_contract = build_connected_domain_coordinator_contract()
-    now = _timestamp()
-    workflow = UniversalWorkflow(
-        workflow_id=intent.workflow_id,
-        workflow_type=coordinator_contract.workflow_type,
-        workflow_version=coordinator_contract.workflow_version,
-        workspace_id=intent.workspace_id,
-        coordinator_id=coordinator_contract.coordinator_id,
-        coordinator_version=coordinator_contract.coordinator_version,
-        correlation_id=intent.correlation_id,
-        parent_workflow_id=None,
-        root_workflow_id=intent.workflow_id,
-        status=UniversalWorkflowStatus.CREATED,
-        input_reference=None,
-        context=dict(intent.context),
-        metadata={
-            **dict(intent.metadata),
-            "activation_version": CONNECTED_DOMAIN_ACTIVATION_VERSION,
-            "manifest_identity_fingerprint": manifest.identity_fingerprint(),
-            "manifest_content_fingerprint": manifest.content_fingerprint(),
-        },
-        current_stage=CONNECTED_DOMAIN_STAGE_IDS[0],
-        pending_stages=CONNECTED_DOMAIN_STAGE_IDS,
-        idempotency_key="connected_domain:" + intent.workflow_id,
-        created_at=now,
-        updated_at=now,
-    )
-    try:
-        existing = repository.load_workflow_record(intent.workflow_id)
-    except WorkflowPersistenceNotFoundError:
-        persistence = repository.save_workflow(workflow)
-        persisted_workflow = workflow
-        workflow_created = True
-    else:
-        persisted_workflow = existing.workflow
-        if (
-            persisted_workflow.workspace_id != intent.workspace_id
-            or persisted_workflow.correlation_id != intent.correlation_id
-            or persisted_workflow.workflow_type != coordinator_contract.workflow_type
-        ):
-            raise ConnectedDomainActivationConflictError(
-                "Existing workflow identity conflicts with Connect Domain request."
-            )
-        persistence = existing.evidence
-        workflow_created = False
-
-    try:
-        connection = connect_connected_domain_to_universal_coordination(
-            runtime_gateway=runtime_gateway,
-            execution_plan=manifest.execution_plan,
-            stage_references=manifest.stage_references,
-            workspace_id=intent.workspace_id,
-            workspace_name=intent.workspace_name,
-            domain=intent.domain,
-            site_url=intent.site_url,
-            workflow_id=intent.workflow_id,
-            correlation_id=intent.correlation_id,
+        # Revalidate all stage payloads against the selected identity.
+        intent = coordinate_connect_domain_pipeline(
+            workspace_id=_f20_selected_id,
+            workspace_name=workspace_name,
+            domain=domain,
+            site_url=site_url,
+            url=url,
             payload_by_stage=hydrated_payloads,
-            metadata=dict(intent.metadata),
-            execution_semantics="dependency_ordered",
+            metadata={
+                **dict(metadata or {}),
+                "activation_authority": "activate_connected_domain_pipeline",
+                "hydration_authority": CONNECTED_DOMAIN_HYDRATOR_REF,
+            },
         )
-        submission = connection.runtime_submission
-    except Exception as exc:
-        raise ConnectedDomainPartialActivationError(
-            phase="runtime_submission",
-            submission_confirmed=None,
-        ) from exc
+        # Reserve only after authoritative coordination validation.
+        # Recheck under the cross-process lock to reject allocation races.
+        try:
+            _f20_reserved_id = _f20_reserve_workspace_identity(
+                intent.domain,
+                _f20_data_root,
+                expected_workspace_id=_f20_selected_id,
+            )
+        except _F20IdentityConflict as exc:
+            raise ConnectedDomainActivationConflictError(
+                "Workspace identity reservation conflict."
+            ) from exc
 
-    # Persist the workspace identity only after the canonical
-    # runtime submission has returned successfully.
-    # Never overwrite an existing customer workspace profile.
-    try:
-        if _existing_profile is None:
-            if _profile_path.exists():
+        if _f20_reserved_id != intent.workspace_id:
+            raise ConnectedDomainActivationConflictError(
+                "Reserved identity differs from coordination intent."
+            )
+
+        # A3.2: Validate the canonical workspace profile identity
+        # before creating or submitting runtime work.
+        from pathlib import Path as _WorkspacePath
+        import json as _workspace_json
+
+        _workspace_root = _WorkspacePath(
+            "backend/server/data/workspaces"
+        ).resolve()
+
+        _workspace_id = str(intent.workspace_id)
+
+        _workspace_dir = (
+            _workspace_root / _workspace_id
+        ).resolve()
+
+        if (
+            not _workspace_id
+            or _workspace_dir.parent != _workspace_root
+        ):
+            raise ConnectedDomainActivationError(
+                "Invalid canonical workspace directory identity."
+            )
+
+        _profile_path = (
+            _workspace_dir / "workspace_profile.json"
+        )
+
+        _existing_profile = None
+
+        if _profile_path.exists():
+            try:
+                _existing_profile = _workspace_json.loads(
+                    _profile_path.read_text(
+                        encoding="utf-8-sig"
+                    )
+                )
+            except (OSError, ValueError) as exc:
                 raise ConnectedDomainActivationError(
-                    "Workspace profile appeared during activation; "
-                    "refusing to overwrite it."
+                    "Existing workspace profile cannot be read."
+                ) from exc
+
+            if not isinstance(_existing_profile, dict):
+                raise ConnectedDomainActivationError(
+                    "Existing workspace profile is invalid."
                 )
 
-            from backend.server.pipelines.connect_domain.coordinator import (
-                _persist_workspace_profile,
-            )
+            if (
+                _existing_profile.get("workspace_id")
+                != intent.workspace_id
+                or str(
+                    _existing_profile.get("domain") or ""
+                ).lower() != str(intent.domain).lower()
+                or _existing_profile.get("workspace_mode")
+                not in ("domain", "connect_domain")
+            ):
+                raise ConnectedDomainActivationConflictError(
+                    "Existing workspace identity conflicts with "
+                    "Connected Domain activation."
+                )
 
-            _persist_workspace_profile(
+        manifest = build_connected_domain_pipeline_manifest(
+            workflow_id=intent.workflow_id,
+        )
+        coordinator_contract = build_connected_domain_coordinator_contract()
+        now = _timestamp()
+        workflow = UniversalWorkflow(
+            workflow_id=intent.workflow_id,
+            workflow_type=coordinator_contract.workflow_type,
+            workflow_version=coordinator_contract.workflow_version,
+            workspace_id=intent.workspace_id,
+            coordinator_id=coordinator_contract.coordinator_id,
+            coordinator_version=coordinator_contract.coordinator_version,
+            correlation_id=intent.correlation_id,
+            parent_workflow_id=None,
+            root_workflow_id=intent.workflow_id,
+            status=UniversalWorkflowStatus.CREATED,
+            input_reference=None,
+            context=dict(intent.context),
+            metadata={
+                **dict(intent.metadata),
+                "activation_version": CONNECTED_DOMAIN_ACTIVATION_VERSION,
+                "manifest_identity_fingerprint": manifest.identity_fingerprint(),
+                "manifest_content_fingerprint": manifest.content_fingerprint(),
+            },
+            current_stage=CONNECTED_DOMAIN_STAGE_IDS[0],
+            pending_stages=CONNECTED_DOMAIN_STAGE_IDS,
+            idempotency_key="connected_domain:" + intent.workflow_id,
+            created_at=now,
+            updated_at=now,
+        )
+        try:
+            existing = repository.load_workflow_record(intent.workflow_id)
+        except WorkflowPersistenceNotFoundError:
+            persistence = repository.save_workflow(workflow)
+            persisted_workflow = workflow
+            workflow_created = True
+        else:
+            persisted_workflow = existing.workflow
+            if (
+                persisted_workflow.workspace_id != intent.workspace_id
+                or persisted_workflow.correlation_id != intent.correlation_id
+                or persisted_workflow.workflow_type != coordinator_contract.workflow_type
+            ):
+                raise ConnectedDomainActivationConflictError(
+                    "Existing workflow identity conflicts with Connect Domain request."
+                )
+            persistence = existing.evidence
+            workflow_created = False
+
+        try:
+            connection = connect_connected_domain_to_universal_coordination(
+                runtime_gateway=runtime_gateway,
+                execution_plan=manifest.execution_plan,
+                stage_references=manifest.stage_references,
                 workspace_id=intent.workspace_id,
                 workspace_name=intent.workspace_name,
-                workspace_mode="domain",
                 domain=intent.domain,
                 site_url=intent.site_url,
+                workflow_id=intent.workflow_id,
+                correlation_id=intent.correlation_id,
+                payload_by_stage=hydrated_payloads,
+                metadata=dict(intent.metadata),
+                execution_semantics="dependency_ordered",
             )
-    except Exception as exc:
-        raise ConnectedDomainPartialActivationError(
-            phase="workspace_profile_persistence",
-            submission_confirmed=True,
-        ) from exc
+            submission = connection.runtime_submission
+        except Exception as exc:
+            raise ConnectedDomainPartialActivationError(
+                phase="runtime_submission",
+                submission_confirmed=None,
+            ) from exc
 
-    # Successful submission means processing, not completed.
-    job_ids = tuple(getattr(submission, "job_ids", ()) or ())
+        # Persist the workspace identity only after the canonical
+        # runtime submission has returned successfully.
+        # Never overwrite an existing customer workspace profile.
+        try:
+            if _existing_profile is None:
+                if _profile_path.exists():
+                    raise ConnectedDomainActivationError(
+                        "Workspace profile appeared during activation; "
+                        "refusing to overwrite it."
+                    )
 
-    try:
-        four_pipeline_activation = (
-            _coordinate_four_pipeline_activation_v1(
-                intent=intent,
-                canonical_submission=submission,
+                from backend.server.pipelines.connect_domain.coordinator import (
+                    _persist_workspace_profile,
+                )
+
+                _persist_workspace_profile(
+                    workspace_id=intent.workspace_id,
+                    workspace_name=intent.workspace_name,
+                    workspace_mode="domain",
+                    domain=intent.domain,
+                    site_url=intent.site_url,
+                )
+        except Exception as exc:
+            raise ConnectedDomainPartialActivationError(
+                phase="workspace_profile_persistence",
+                submission_confirmed=True,
+            ) from exc
+
+        # Successful submission means processing, not completed.
+        job_ids = tuple(getattr(submission, "job_ids", ()) or ())
+
+        try:
+            four_pipeline_activation = (
+                _coordinate_four_pipeline_activation_v1(
+                    intent=intent,
+                    canonical_submission=submission,
+                )
             )
-        )
-    except Exception:
-        # The canonical submission and workspace profile
-        # already exist. Do not resubmit or report that
-        # the connection operation never occurred.
-        four_pipeline_activation = {
-            "contract_version": "four_pipeline_activation_v1",
+        except Exception:
+            # The canonical submission and workspace profile
+            # already exist. Do not resubmit or report that
+            # the connection operation never occurred.
+            four_pipeline_activation = {
+                "contract_version": "four_pipeline_activation_v1",
+                "workspace_id": intent.workspace_id,
+                "domain": intent.domain,
+                "workflow_id": intent.workflow_id,
+                "pipeline_count": 4,
+                "confirmed_pipeline_count": None,
+                "activation_status": "activation_unconfirmed",
+                "all_pipelines_activated": False,
+                "automatic_processing_complete": False,
+                "input_dependent_pipelines_ready": False,
+                "pipelines": {},
+                "error_code":
+                    "FOUR_PIPELINE_ACTIVATION_REQUIRES_RECONCILIATION",
+            }
+
+        return {
+            "four_pipeline_activation": four_pipeline_activation,
+            "ok": True,
+            "connected": False,
+            "connection_status": "processing",
+            "execution_mode": "asynchronous",
             "workspace_id": intent.workspace_id,
+            "workspace_name": intent.workspace_name,
+            "workspace_mode": "connect_domain",
             "domain": intent.domain,
+            "site_url": intent.site_url,
             "workflow_id": intent.workflow_id,
-            "pipeline_count": 4,
-            "confirmed_pipeline_count": None,
-            "activation_status": "activation_unconfirmed",
-            "all_pipelines_activated": False,
-            "automatic_processing_complete": False,
-            "input_dependent_pipelines_ready": False,
-            "pipelines": {},
-            "error_code":
-                "FOUR_PIPELINE_ACTIVATION_REQUIRES_RECONCILIATION",
+            "correlation_id": intent.correlation_id,
+            "workflow_created": workflow_created,
+            "workflow_status": persisted_workflow.status.value,
+            "job_ids": list(job_ids),
+            "stage_ids": list(CONNECTED_DOMAIN_STAGE_IDS),
+            "pipeline": {
+                "pipeline_id": "connect_domain",
+                "manifest_finalized": True,
+                "runtime_submission_connected": True,
+                "hydration_connected": True,
+            },
+            "persistence": _plain(persistence),
+            "runtime_submission": _plain(submission),
         }
-
-    return {
-        "four_pipeline_activation": four_pipeline_activation,
-        "ok": True,
-        "connected": False,
-        "connection_status": "processing",
-        "execution_mode": "asynchronous",
-        "workspace_id": intent.workspace_id,
-        "workspace_name": intent.workspace_name,
-        "workspace_mode": "connect_domain",
-        "domain": intent.domain,
-        "site_url": intent.site_url,
-        "workflow_id": intent.workflow_id,
-        "correlation_id": intent.correlation_id,
-        "workflow_created": workflow_created,
-        "workflow_status": persisted_workflow.status.value,
-        "job_ids": list(job_ids),
-        "stage_ids": list(CONNECTED_DOMAIN_STAGE_IDS),
-        "pipeline": {
-            "pipeline_id": "connect_domain",
-            "manifest_finalized": True,
-            "runtime_submission_connected": True,
-            "hydration_connected": True,
-        },
-        "persistence": _plain(persistence),
-        "runtime_submission": _plain(submission),
-    }
 
 def _coordinate_four_pipeline_activation_v1(
     *,

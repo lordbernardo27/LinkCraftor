@@ -342,7 +342,7 @@ def _structured_duplicate_analysis_v1_1(
     if not eligible:
         fallback_ratio = (
             _duplicate_block_ratio_v1(
-                raw_article_text
+                [block.strip() for block in re.split(r'\n\s*\n', raw_article_text) if block.strip()]
             )
         )
 

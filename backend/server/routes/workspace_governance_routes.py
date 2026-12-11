@@ -70,11 +70,35 @@ def get_workspace_governance_stale_route(
 @router.post("/repair/{workspace_id}")
 def post_workspace_governance_repair_route(
     workspace_id: str,
+    operation_id: str | None = None,
 ):
-    repair_item = queue_rebuild_repair(
-        workspace_id=workspace_id,
-        reason="Repair requested via Workspace Governance API.",
-    )
+    from fastapi import HTTPException
+
+    try:
+        repair_item = queue_rebuild_repair(
+            workspace_id=workspace_id,
+            reason="Repair requested via Workspace Governance API.",
+            operation_id=operation_id,
+        )
+
+    except ValueError as exc:
+        if str(exc) == "WORKSPACE_REPAIR_OPERATION_ID_INVALID":
+            raise HTTPException(
+                status_code=400,
+                detail=str(exc),
+            ) from exc
+        raise
+
+    except RuntimeError as exc:
+        if str(exc) in {
+            "WORKSPACE_REPAIR_OPERATION_ID_CONFLICT",
+            "WORKSPACE_REPAIR_DUPLICATE_OPERATION_ID",
+        }:
+            raise HTTPException(
+                status_code=409,
+                detail=str(exc),
+            ) from exc
+        raise
 
     return {
         "success": True,

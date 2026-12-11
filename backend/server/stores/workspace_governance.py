@@ -73,6 +73,54 @@ class GovernanceSummary:
     checked_at: str
 
 
+
+from contextvars import ContextVar as _GovernanceContextVar
+
+_WORKSPACE_SOURCE_ASSESSMENT_SCOPE = _GovernanceContextVar(
+    "_WORKSPACE_SOURCE_ASSESSMENT_SCOPE",
+    default=None,
+)
+
+
+
+def _assess_workspace_sources_for_operation_v1(workspace_id):
+    from copy import deepcopy
+    from backend.server.stores.source_lifecycle_control import (
+        assess_workspace_source_governance_v1,
+    )
+
+    scope = _WORKSPACE_SOURCE_ASSESSMENT_SCOPE.get()
+
+    if (
+        scope is None
+        or scope["workspace_id"] != workspace_id
+    ):
+        assessment = assess_workspace_source_governance_v1(
+            workspace_id=workspace_id,
+        )
+
+        if assessment.get("workspace_id") != workspace_id:
+            raise ValueError(
+                "WORKSPACE_SOURCE_ASSESSMENT_OWNERSHIP_MISMATCH"
+            )
+
+        return assessment
+
+    if scope["assessment"] is None:
+        assessment = assess_workspace_source_governance_v1(
+            workspace_id=workspace_id,
+        )
+
+        if assessment.get("workspace_id") != workspace_id:
+            raise ValueError(
+                "WORKSPACE_SOURCE_ASSESSMENT_OWNERSHIP_MISMATCH"
+            )
+
+        scope["assessment"] = deepcopy(assessment)
+
+    return deepcopy(scope["assessment"])
+
+
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -471,6 +519,596 @@ def load_workspace_state(workspace_id: str) -> Dict[str, Any]:
     return data
 
 
+
+# CF4.6: local Workspace Governance persistence coordination.
+# The lifecycle transaction lock remains independent.
+
+import threading as _governance_threading
+from contextlib import contextmanager as _governance_contextmanager
+from functools import wraps as _governance_wraps
+
+_GOVERNANCE_PERSISTENCE_LOCKS = {}
+_GOVERNANCE_PERSISTENCE_LOCKS_GUARD = _governance_threading.Lock()
+_GOVERNANCE_PERSISTENCE_LOCK_STATE = _governance_threading.local()
+
+
+
+def _governance_journal_path_v1(workspace_id):
+    workspace_id = _require_governance_workspace_id(
+        workspace_id
+    )
+
+    state_path = workspace_state_path(workspace_id)
+
+    path = _require_governance_safe_path(
+        state_path.with_name(
+            f"{workspace_id}_persistence_journal.json"
+        )
+    )
+
+    if path.resolve().parent != state_path.resolve().parent:
+        raise ValueError("WORKSPACE_STORAGE_UNSAFE_PATH")
+
+    return path
+
+
+def _governance_payload_digest_v1(payload):
+    import hashlib
+
+    serialized = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+
+    return hashlib.sha256(serialized).hexdigest()
+
+
+def _governance_require_transaction_v1(workspace_id):
+    workspace_id = _require_governance_workspace_id(
+        workspace_id
+    )
+
+    state_path = workspace_state_path(workspace_id)
+
+    lock_path = _require_governance_safe_path(
+        state_path.with_name(
+            f"{workspace_id}_governance.lock"
+        )
+    )
+
+    key = os.path.normcase(str(lock_path.resolve()))
+
+    active = getattr(
+        _GOVERNANCE_PERSISTENCE_LOCK_STATE,
+        "active",
+        set(),
+    )
+
+    if key not in active:
+        raise RuntimeError(
+            "WORKSPACE_PERSISTENCE_TRANSACTION_REQUIRED"
+        )
+
+
+def _validate_governance_journal_v1(workspace_id, journal):
+    if not isinstance(journal, dict):
+        raise ValueError("WORKSPACE_JOURNAL_INVALID")
+
+    if journal.get("schema_version") != (
+        "workspace_persistence_journal_v1"
+    ):
+        raise ValueError("WORKSPACE_JOURNAL_INVALID")
+
+    if journal.get("workspace_id") != workspace_id:
+        raise ValueError(
+            "WORKSPACE_JOURNAL_OWNERSHIP_MISMATCH"
+        )
+
+    transaction_id = journal.get("transaction_id")
+
+    if (
+        type(transaction_id) is not str
+        or len(transaction_id) != 32
+        or any(c not in "0123456789abcdef" for c in transaction_id)
+    ):
+        raise ValueError("WORKSPACE_JOURNAL_INVALID")
+
+    if journal.get("operation") not in {
+        "repair_enqueue",
+        "repair_queue_processing",
+    }:
+        raise ValueError("WORKSPACE_JOURNAL_INVALID")
+
+    for name in ("state", "queue"):
+
+        item = journal.get(name)
+
+        if not isinstance(item, dict):
+            raise ValueError("WORKSPACE_JOURNAL_INVALID")
+
+        if set(item) != {
+            "before_exists",
+            "before_digest",
+            "after",
+            "after_digest",
+        }:
+            raise ValueError("WORKSPACE_JOURNAL_INVALID")
+
+        if type(item["before_exists"]) is not bool:
+            raise ValueError("WORKSPACE_JOURNAL_INVALID")
+
+        before_digest = item["before_digest"]
+
+        if item["before_exists"]:
+
+            if (
+                type(before_digest) is not str
+                or len(before_digest) != 64
+                or any(
+                    c not in "0123456789abcdef"
+                    for c in before_digest
+                )
+            ):
+                raise ValueError(
+                    "WORKSPACE_JOURNAL_INVALID"
+                )
+
+        elif before_digest is not None:
+
+            raise ValueError("WORKSPACE_JOURNAL_INVALID")
+
+        if (
+            _governance_payload_digest_v1(item["after"])
+            != item["after_digest"]
+        ):
+            raise ValueError(
+                "WORKSPACE_JOURNAL_DIGEST_MISMATCH"
+            )
+
+    state = journal["state"]["after"]
+    queue = journal["queue"]["after"]
+
+    if not isinstance(state, dict):
+        raise ValueError("WORKSPACE_JOURNAL_INVALID")
+
+    _require_governance_record_owner(workspace_id, state)
+    _require_governance_queue_owner(workspace_id, queue)
+
+    status = state.get("current_status")
+    score = state.get("health_score")
+
+    if status == "UNINITIALIZED":
+
+        if (
+            score is not None
+            or state.get("last_checked_at") is not None
+        ):
+            raise ValueError("WORKSPACE_JOURNAL_INVALID")
+
+    elif (
+        status not in GOVERNANCE_SEVERITY_ORDER
+        or type(score) is not int
+        or not 0 <= score <= 100
+    ):
+
+        raise ValueError("WORKSPACE_JOURNAL_INVALID")
+
+    repair_ids = [
+        item.get("repair_id")
+        for item in queue
+    ]
+
+    if any(
+        type(item) is not str or not item
+        for item in repair_ids
+    ):
+        raise ValueError("WORKSPACE_JOURNAL_INVALID")
+
+    if len(set(repair_ids)) != len(repair_ids):
+        raise ValueError(
+            "WORKSPACE_JOURNAL_DUPLICATE_REPAIR_ID"
+        )
+
+    return journal
+
+
+def _recover_governance_journal_v1(workspace_id):
+    _governance_require_transaction_v1(workspace_id)
+
+    path = _governance_journal_path_v1(workspace_id)
+
+    try:
+        journal = json.loads(
+            path.read_text(encoding="utf-8")
+        )
+    except FileNotFoundError:
+        return False
+    except (ValueError, UnicodeError) as exc:
+        raise ValueError(
+            "WORKSPACE_JOURNAL_INVALID"
+        ) from exc
+
+    journal = _validate_governance_journal_v1(
+        workspace_id,
+        journal,
+    )
+
+    targets = {
+        "queue": workspace_repair_queue_path(workspace_id),
+        "state": workspace_state_path(workspace_id),
+    }
+
+    pending = []
+
+    # Validate both canonical artifacts before changing either.
+    # Refuse unexpected evidence instead of overwriting it.
+
+    for name, destination in targets.items():
+
+        entry = journal[name]
+
+        if destination.exists():
+
+            current = json.loads(
+                destination.read_text(encoding="utf-8")
+            )
+
+            digest = _governance_payload_digest_v1(current)
+
+            if digest == entry["after_digest"]:
+                continue
+
+            if (
+                not entry["before_exists"]
+                or digest != entry["before_digest"]
+            ):
+                raise RuntimeError(
+                    "WORKSPACE_JOURNAL_RECOVERY_CONFLICT: "
+                    + name
+                )
+
+        elif entry["before_exists"]:
+
+            raise RuntimeError(
+                "WORKSPACE_JOURNAL_RECOVERY_CONFLICT: "
+                + name
+            )
+
+        pending.append(
+            (destination, entry["after"])
+        )
+
+    for destination, payload in pending:
+
+        _write_governance_json_atomically_v1(
+            destination,
+            payload,
+        )
+
+    # Both publications must be verified before journal removal.
+
+    for name, destination in targets.items():
+
+        actual = json.loads(
+            destination.read_text(encoding="utf-8")
+        )
+
+        if (
+            _governance_payload_digest_v1(actual)
+            != journal[name]["after_digest"]
+        ):
+            raise RuntimeError(
+                "WORKSPACE_JOURNAL_PUBLICATION_UNVERIFIED"
+            )
+
+    from backend.server.stores.source_lifecycle_control import (
+        _retire_transaction_journal_v1,
+        _sync_directory_metadata_v1,
+    )
+
+    for name, destination in targets.items():
+        destination = _require_governance_safe_path(destination)
+
+        if os.name == "nt":
+            _write_governance_json_atomically_v1(
+                destination,
+                journal[name]["after"],
+            )
+        else:
+            with open(destination, "rb") as committed:
+                os.fsync(committed.fileno())
+
+    _sync_directory_metadata_v1(path.parent)
+
+    _retire_transaction_journal_v1(
+        _require_governance_safe_path(path)
+    )
+
+    return True
+
+
+def _commit_governance_state_queue_v1(
+    workspace_id,
+    state,
+    queue,
+    operation,
+):
+    import uuid
+
+    _governance_require_transaction_v1(workspace_id)
+
+    journal_path = _governance_journal_path_v1(
+        workspace_id
+    )
+
+    if journal_path.exists():
+        raise RuntimeError(
+            "WORKSPACE_JOURNAL_RECOVERY_REQUIRED"
+        )
+
+    # Preserve the existing ownership and canonical loader checks.
+
+    previous_state = load_workspace_state(workspace_id)
+    previous_queue = load_workspace_repair_queue(workspace_id)
+
+    _require_governance_record_owner(workspace_id, state)
+    _require_governance_queue_owner(workspace_id, queue)
+
+    clean_state = dict(state)
+    clean_state["updated_at"] = utc_now_iso()
+
+    def entry(path, before, after):
+
+        exists = path.exists()
+
+        return {
+            "before_exists": exists,
+
+            "before_digest": (
+                _governance_payload_digest_v1(before)
+                if exists else None
+            ),
+
+            "after": after,
+
+            "after_digest":
+                _governance_payload_digest_v1(after),
+        }
+
+    journal = {
+        "schema_version":
+            "workspace_persistence_journal_v1",
+
+        "workspace_id": workspace_id,
+
+        "transaction_id": uuid.uuid4().hex,
+
+        "operation": operation,
+
+        "state": entry(
+            workspace_state_path(workspace_id),
+            previous_state,
+            clean_state,
+        ),
+
+        "queue": entry(
+            workspace_repair_queue_path(workspace_id),
+            previous_queue,
+            queue,
+        ),
+    }
+
+    _validate_governance_journal_v1(
+        workspace_id,
+        journal,
+    )
+
+    _write_governance_json_atomically_v1(
+        journal_path,
+        journal,
+    )
+
+    _recover_governance_journal_v1(workspace_id)
+
+
+@_governance_contextmanager
+def workspace_governance_transaction_v1(workspace_id):
+    """Serialize cooperating local governance transactions."""
+
+    workspace_id = _require_governance_workspace_id(
+        workspace_id
+    )
+
+    state_path = workspace_state_path(workspace_id)
+
+    lock_path = _require_governance_safe_path(
+        state_path.with_name(
+            f"{workspace_id}_governance.lock"
+        )
+    )
+
+    if (
+        lock_path.resolve().parent
+        != state_path.resolve().parent
+    ):
+        raise ValueError(
+            "WORKSPACE_STORAGE_UNSAFE_PATH"
+        )
+
+    key = os.path.normcase(str(lock_path.resolve()))
+
+    with _GOVERNANCE_PERSISTENCE_LOCKS_GUARD:
+        thread_lock = _GOVERNANCE_PERSISTENCE_LOCKS.get(key)
+
+        if thread_lock is None:
+            thread_lock = _governance_threading.RLock()
+            _GOVERNANCE_PERSISTENCE_LOCKS[key] = thread_lock
+
+    with thread_lock:
+
+        active = getattr(
+            _GOVERNANCE_PERSISTENCE_LOCK_STATE,
+            "active",
+            None,
+        )
+
+        if active is None:
+            active = set()
+
+            _GOVERNANCE_PERSISTENCE_LOCK_STATE.active = active
+
+        if key in active:
+            yield
+            return
+
+        _require_governance_safe_path(lock_path)
+
+        with open(lock_path, "a+b") as handle:
+
+            _require_governance_safe_path(lock_path)
+
+            if not os.path.samestat(
+                os.fstat(handle.fileno()),
+                lock_path.stat(),
+            ):
+                raise ValueError(
+                    "WORKSPACE_STORAGE_UNSAFE_PATH"
+                )
+
+            if os.name == "nt":
+                import msvcrt
+
+                handle.seek(0)
+
+                import errno as _lock_errno
+                import time as _lock_time
+
+                deadline = _lock_time.monotonic() + 120.0
+
+                while True:
+                    handle.seek(0)
+
+                    try:
+                        msvcrt.locking(
+                            handle.fileno(),
+                            msvcrt.LK_NBLCK,
+                            1,
+                        )
+                        break
+
+                    except OSError as exc:
+                        contention = (
+                            exc.errno in {
+                                _lock_errno.EACCES,
+                                _lock_errno.EAGAIN,
+                                _lock_errno.EDEADLK,
+                            }
+                            or getattr(
+                                exc, "winerror", None
+                            ) == 33
+                        )
+
+                        if not contention:
+                            raise
+
+                        remaining = (
+                            deadline - _lock_time.monotonic()
+                        )
+
+                        if remaining <= 0:
+                            raise TimeoutError(
+                                "WORKSPACE_PERSISTENCE_LOCK_TIMEOUT"
+                            ) from exc
+
+                        _lock_time.sleep(
+                            min(0.05, remaining)
+                        )
+
+            else:
+                import fcntl
+
+                fcntl.flock(
+                    handle.fileno(),
+                    fcntl.LOCK_EX,
+                )
+
+            try:
+
+                _require_governance_safe_path(lock_path)
+
+                if not os.path.samestat(
+                    os.fstat(handle.fileno()),
+                    lock_path.stat(),
+                ):
+                    raise ValueError(
+                        "WORKSPACE_STORAGE_UNSAFE_PATH"
+                    )
+
+                if os.fstat(handle.fileno()).st_size == 0:
+                    handle.write(b"\0")
+                    handle.flush()
+
+                active.add(key)
+
+                try:
+                    _recover_governance_journal_v1(
+                        workspace_id
+                    )
+                    yield
+                finally:
+                    active.remove(key)
+
+            finally:
+
+                if os.name == "nt":
+
+                    handle.seek(0)
+
+                    msvcrt.locking(
+                        handle.fileno(),
+                        msvcrt.LK_UNLCK,
+                        1,
+                    )
+
+                else:
+                    fcntl.flock(
+                        handle.fileno(),
+                        fcntl.LOCK_UN,
+                    )
+
+
+def _governance_transactional_v1(function):
+    """Retain public signatures while coordinating mutations."""
+
+    @_governance_wraps(function)
+    def coordinated(workspace_id, *args, **kwargs):
+
+        with workspace_governance_transaction_v1(
+            workspace_id
+        ):
+            return function(
+                workspace_id,
+                *args,
+                **kwargs,
+            )
+
+    return coordinated
+
+
+def _write_governance_json_atomically_v1(path, payload):
+    from backend.server.stores.source_lifecycle_control import (
+        _write_json,
+    )
+
+    path = _require_governance_safe_path(path)
+
+    return _write_json(path, payload)
+
+
+@_governance_transactional_v1
 def save_workspace_state(workspace_id: str, state: Dict[str, Any]) -> Dict[str, Any]:
     path = workspace_state_path(workspace_id)
 
@@ -485,14 +1123,15 @@ def save_workspace_state(workspace_id: str, state: Dict[str, Any]) -> Dict[str, 
     clean_state = dict(state)
     clean_state["updated_at"] = utc_now_iso()
 
-    path.write_text(
-        json.dumps(clean_state, indent=2, ensure_ascii=False),
-        encoding="utf-8",
+    _write_governance_json_atomically_v1(
+        path,
+        clean_state,
     )
 
     return clean_state
 
 
+@_governance_transactional_v1
 def update_workspace_state(
     workspace_id: str,
     summary: Dict[str, Any],
@@ -567,9 +1206,15 @@ def build_workspace_state_snapshot(workspace_id: str) -> Dict[str, Any]:
     _require_governance_safe_path(active_phrase_set_path)
 
     snapshot = {'workspace_id': workspace_id, 'snapshot_at': utc_now_iso(), 'upload_structure': file_info(upload_struct_path), 'active_phrase_set': file_info(active_phrase_set_path), 'target_pools': {'directory_exists': target_pool_dir.exists(), 'file_count': len(target_pool_files), 'files': target_pool_files}}
+    snapshot["source_governance"] = (
+        _assess_workspace_sources_for_operation_v1(
+            workspace_id
+        )
+    )
     return snapshot
 
 
+@_governance_transactional_v1
 def update_workspace_snapshot(workspace_id: str) -> Dict[str, Any]:
     state = load_workspace_state(workspace_id)
     snapshot = build_workspace_state_snapshot(workspace_id)
@@ -615,6 +1260,10 @@ def build_health_issues(snapshot: Dict[str, Any]) -> List[GovernanceIssue]:
         issues.append(GovernanceIssue(code='target_pool_directory_missing', status=WARNING, message='Target pool directory is missing.'))
     elif int(target_pools.get('file_count') or 0) <= 0:
         issues.append(GovernanceIssue(code='target_pool_files_missing', status=WARNING, message='No target pool files were found for this workspace.'))
+    source_governance = snapshot.get("source_governance")
+    if isinstance(source_governance, dict) and source_governance.get("invalid_version_source_count"):
+        issues.append(GovernanceIssue(code="source_version_integrity_invalid", status=REPAIR_REQUIRED,
+                                      message="Authoritative source version integrity findings require reconciliation."))
     generation_issue = _upload_phrase_generation_issue_v1(snapshot)
     if generation_issue is not None:
         issues.append(generation_issue)
@@ -655,9 +1304,11 @@ def evaluate_workspace_health(workspace_id: str) -> Dict[str, Any]:
         "recommended_action": recommended_action_for_status(final_status),
         "checked_at": utc_now_iso(),
         "snapshot": snapshot,
+        "source_governance": snapshot["source_governance"],
     }
 
 
+@_governance_transactional_v1
 def update_workspace_health(workspace_id: str) -> Dict[str, Any]:
     health = evaluate_workspace_health(workspace_id)
 
@@ -675,6 +1326,7 @@ def update_workspace_health(workspace_id: str) -> Dict[str, Any]:
     return save_workspace_state(workspace_id, state)
 
 
+@_governance_transactional_v1
 def mark_workspace_validation(
     workspace_id: str,
     passed: bool,
@@ -1036,6 +1688,7 @@ def detect_decision_cache_drift(
     return issues
 
 
+@_governance_transactional_v1
 def generate_workspace_drift_report(workspace_id: str) -> Dict[str, Any]:
     issues: List[GovernanceIssue] = []
 
@@ -1214,6 +1867,7 @@ def decorate_stale_issues(issues: List[GovernanceIssue]) -> List[Dict[str, Any]]
     return decorated
 
 
+@_governance_transactional_v1
 def generate_workspace_stale_report(
     workspace_id: str,
 ) -> Dict[str, Any]:
@@ -1700,6 +2354,7 @@ def load_workspace_repair_queue(workspace_id: str) -> List[Dict[str, Any]]:
     return queue
 
 
+@_governance_transactional_v1
 def save_workspace_repair_queue(
     workspace_id: str,
     queue: List[Dict[str, Any]],
@@ -1714,18 +2369,39 @@ def save_workspace_repair_queue(
     # Preserve existing foreign or corrupted queue evidence.
     load_workspace_repair_queue(workspace_id)
 
-    path.write_text(
-        json.dumps(queue, indent=2, ensure_ascii=False),
-        encoding="utf-8",
+    _write_governance_json_atomically_v1(
+        path,
+        queue,
     )
 
     return queue
 
 
+
+def _validate_workspace_repair_operation_id_v1(operation_id):
+    import re
+
+    if (
+        type(operation_id) is not str
+        or re.fullmatch(
+            r"[A-Za-z0-9_.:-]{1,128}",
+            operation_id,
+        ) is None
+    ):
+        raise ValueError(
+            "WORKSPACE_REPAIR_OPERATION_ID_INVALID"
+        )
+
+    return operation_id
+
+
+@_governance_transactional_v1
 def queue_workspace_repair(
     workspace_id: str,
     repair_type: str,
     reason: str,
+    *,
+    operation_id=None,
 ) -> Dict[str, Any]:
     workspace_id = _require_governance_workspace_id(
         workspace_id
@@ -1735,6 +2411,38 @@ def queue_workspace_repair(
 
     now = utc_now_iso()
     queue = load_workspace_repair_queue(workspace_id)
+
+
+    if operation_id is not None:
+
+        operation_id = _validate_workspace_repair_operation_id_v1(
+            operation_id
+        )
+
+        matching = [
+            item for item in queue
+            if item.get("operation_id") == operation_id
+        ]
+
+        if len(matching) > 1:
+            raise RuntimeError(
+                "WORKSPACE_REPAIR_DUPLICATE_OPERATION_ID"
+            )
+
+        if matching:
+
+            existing = matching[0]
+
+            if (
+                existing.get("workspace_id") != workspace_id
+                or existing.get("repair_type") != repair_type
+                or existing.get("reason") != str(reason or "")
+            ):
+                raise RuntimeError(
+                    "WORKSPACE_REPAIR_OPERATION_ID_CONFLICT"
+                )
+
+            return dict(existing)
 
     repair_item = {
         "repair_id": f"repair_{len(queue) + 1}_{int(datetime.now(timezone.utc).timestamp())}",
@@ -1746,15 +2454,22 @@ def queue_workspace_repair(
         "updated_at": now,
     }
 
+    if operation_id is not None:
+        repair_item["operation_id"] = operation_id
+
     queue.append(repair_item)
-    save_workspace_repair_queue(workspace_id, queue)
 
     state = load_workspace_state(workspace_id)
     state["last_repair_queued_at"] = now
     state["last_repair_type"] = repair_type
     state["last_repair_reason"] = reason
     state["updated_at"] = now
-    save_workspace_state(workspace_id, state)
+    _commit_governance_state_queue_v1(
+        workspace_id,
+        state,
+        queue,
+        "repair_enqueue",
+    )
 
     return repair_item
 
@@ -1762,58 +2477,74 @@ def queue_workspace_repair(
 def queue_rebuild_repair(
     workspace_id: str,
     reason: str = "Workspace governance requested rebuild repair.",
+    *,
+    operation_id=None,
 ) -> Dict[str, Any]:
     return queue_workspace_repair(
         workspace_id=workspace_id,
         repair_type="rebuild_repair",
         reason=reason,
+        operation_id=operation_id,
     )
 
 
 def queue_reload_repair(
     workspace_id: str,
     reason: str = "Workspace governance requested reload repair.",
+    *,
+    operation_id=None,
 ) -> Dict[str, Any]:
     return queue_workspace_repair(
         workspace_id=workspace_id,
         repair_type="reload_repair",
         reason=reason,
+        operation_id=operation_id,
     )
 
 
 def queue_membership_repair(
     workspace_id: str,
     reason: str = "Workspace governance requested active membership repair.",
+    *,
+    operation_id=None,
 ) -> Dict[str, Any]:
     return queue_workspace_repair(
         workspace_id=workspace_id,
         repair_type="membership_repair",
         reason=reason,
+        operation_id=operation_id,
     )
 
 
 def queue_pool_repair(
     workspace_id: str,
     reason: str = "Workspace governance requested pool repair.",
+    *,
+    operation_id=None,
 ) -> Dict[str, Any]:
     return queue_workspace_repair(
         workspace_id=workspace_id,
         repair_type="pool_repair",
         reason=reason,
+        operation_id=operation_id,
     )
 
 
 def queue_runtime_refresh(
     workspace_id: str,
     reason: str = "Workspace governance requested runtime refresh.",
+    *,
+    operation_id=None,
 ) -> Dict[str, Any]:
     return queue_workspace_repair(
         workspace_id=workspace_id,
         repair_type="runtime_refresh",
         reason=reason,
+        operation_id=operation_id,
     )
 
 
+@_governance_transactional_v1
 def generate_workspace_auto_repair_report(
     workspace_id: str,
 ) -> Dict[str, Any]:
@@ -1855,59 +2586,77 @@ def generate_workspace_auto_repair_report(
     return report
 
 
+@_governance_transactional_v1
 def run_workspace_open_governance_check(
     workspace_id: str,
 ) -> Dict[str, Any]:
-    workspace_id = _require_governance_workspace_id(workspace_id)
+    workspace_id = _require_governance_workspace_id(
+        workspace_id
+    )
 
-    health_report = update_workspace_health(workspace_id)
+    assessment_token = (
+        _WORKSPACE_SOURCE_ASSESSMENT_SCOPE.set({
+            "workspace_id": workspace_id,
+            "assessment": None,
+        })
+    )
 
-    evaluated_health_score = health_report.get("health_score")
+    try:
+        workspace_id = _require_governance_workspace_id(workspace_id)
 
-    if (
-        type(evaluated_health_score) is not int
-        or not 0 <= evaluated_health_score <= 100
-    ):
-        raise ValueError("INVALID_WORKSPACE_HEALTH_SCORE")
-    drift_report = generate_workspace_drift_report(workspace_id)
-    stale_report = generate_workspace_stale_report(workspace_id)
+        health_report = update_workspace_health(workspace_id)
 
-    statuses = [
-        health_report.get("current_status") or health_report.get("status"),
-        drift_report.get("status"),
-        stale_report.get("status"),
-    ]
+        evaluated_health_score = health_report.get("health_score")
 
-    final_status = choose_most_severe_status([
-        status for status in statuses
-        if status
-    ])
+        if (
+            type(evaluated_health_score) is not int
+            or not 0 <= evaluated_health_score <= 100
+        ):
+            raise ValueError("INVALID_WORKSPACE_HEALTH_SCORE")
+        drift_report = generate_workspace_drift_report(workspace_id)
+        stale_report = generate_workspace_stale_report(workspace_id)
 
-    report = {
-        "workspace_id": workspace_id,
-        "event": "workspace_open",
-        "status": final_status,
-        "health_score": evaluated_health_score,
-        "health": health_report,
-        "drift": drift_report,
-        "stale": stale_report,
-        "checked_at": utc_now_iso(),
-    }
+        statuses = [
+            health_report.get("current_status") or health_report.get("status"),
+            drift_report.get("status"),
+            stale_report.get("status"),
+        ]
 
-    state = load_workspace_state(workspace_id)
-    state["last_workspace_open_check"] = report
-    state["last_workspace_open_checked_at"] = report.get("checked_at")
-    state["current_status"] = final_status
-    # Preserve the actual evaluated numerical health score.
-    # The combined severity status is a separate assessment.
-    state["health_score"] = evaluated_health_score
-    state["updated_at"] = utc_now_iso()
+        final_status = choose_most_severe_status([
+            status for status in statuses
+            if status
+        ])
 
-    save_workspace_state(workspace_id, state)
+        report = {
+            "workspace_id": workspace_id,
+            "event": "workspace_open",
+            "status": final_status,
+            "health_score": evaluated_health_score,
+            "health": health_report,
+            "drift": drift_report,
+            "stale": stale_report,
+            "checked_at": utc_now_iso(),
+        }
 
-    return report
+        state = load_workspace_state(workspace_id)
+        state["last_workspace_open_check"] = report
+        state["last_workspace_open_checked_at"] = report.get("checked_at")
+        state["current_status"] = final_status
+        # Preserve the actual evaluated numerical health score.
+        # The combined severity status is a separate assessment.
+        state["health_score"] = evaluated_health_score
+        state["updated_at"] = utc_now_iso()
+
+        save_workspace_state(workspace_id, state)
+
+        return report
+    finally:
+        _WORKSPACE_SOURCE_ASSESSMENT_SCOPE.reset(
+            assessment_token
+        )
 
 
+@_governance_transactional_v1
 def run_upload_complete_governance_check(
     workspace_id: str,
 ) -> Dict[str, Any]:
@@ -1925,6 +2674,7 @@ def run_upload_complete_governance_check(
     return report
 
 
+@_governance_transactional_v1
 def run_session_clear_governance_check(
     workspace_id: str,
 ) -> Dict[str, Any]:
@@ -1942,6 +2692,7 @@ def run_session_clear_governance_check(
     return report
 
 
+@_governance_transactional_v1
 def run_rebuild_complete_governance_check(
     workspace_id: str,
 ) -> Dict[str, Any]:
@@ -1959,6 +2710,7 @@ def run_rebuild_complete_governance_check(
     return report
 
 
+@_governance_transactional_v1
 def run_reload_complete_governance_check(
     workspace_id: str,
 ) -> Dict[str, Any]:
@@ -1976,6 +2728,7 @@ def run_reload_complete_governance_check(
     return report
 
 
+@_governance_transactional_v1
 def run_governance_sweep(
     workspace_id: str,
 ) -> Dict[str, Any]:
@@ -1998,6 +2751,7 @@ def run_governance_sweep(
     return report
 
 
+@_governance_transactional_v1
 def process_workspace_repair_queue(workspace_id: str) -> Dict[str, Any]:
     """
     AUTO REPAIR EXECUTION ENGINE
@@ -2094,11 +2848,15 @@ def process_workspace_repair_queue(workspace_id: str) -> Dict[str, Any]:
                 item['retry_reason'] = str(e)
                 item['next_retry_allowed'] = True
             skipped.append(item)
-    save_workspace_repair_queue(workspace_id, queue)
     state['last_repair_execution_run'] = utc_now_iso()
     state['last_repair_processed_count'] = len(processed)
     state['last_repair_skipped_count'] = len(skipped)
-    save_workspace_state(workspace_id, state)
+    _commit_governance_state_queue_v1(
+        workspace_id,
+        state,
+        queue,
+        "repair_queue_processing",
+    )
     return {'workspace_id': workspace_id, 'processed': processed, 'skipped': skipped, 'processed_count': len(processed), 'checked_at': utc_now_iso()}
 
 
@@ -2117,6 +2875,7 @@ def _can_run_sweep(workspace_id: str) -> bool:
     return (now - last) >= 180  # 3-minute cooldown
 
 
+@_governance_transactional_v1
 def run_autonomous_workspace_governance_engine(
     workspace_id: str,
     max_cycles: int = 1,
@@ -2321,6 +3080,7 @@ def mark_repair_escalated(
 
 
 
+@_governance_transactional_v1
 def generate_owner_admin_repair_alert_summary(workspace_id: str) -> Dict[str, Any]:
     """
     OWNER / ADMIN REPAIR ALERT SUMMARY
@@ -2421,6 +3181,7 @@ def compact_repair_item_for_owner_console(item: Dict[str, Any] | None) -> Dict[s
     }
 
 
+@_governance_transactional_v1
 def generate_owner_admin_repair_alert_display_payload(workspace_id: str) -> Dict[str, Any]:
     """
     Compact Owner Console-ready repair alert payload.
@@ -2504,3 +3265,31 @@ def generate_owner_admin_repair_alert_display_payload(workspace_id: str) -> Dict
     save_workspace_state(workspace_id, state)
 
     return payload
+
+
+# Coordinated canonical read boundaries.
+# Recovery uses raw validated canonical paths and
+# does not recursively invoke these public readers.
+
+load_workspace_state = _governance_transactional_v1(
+    load_workspace_state
+)
+
+load_workspace_repair_queue = _governance_transactional_v1(
+    load_workspace_repair_queue
+)
+
+
+@_governance_transactional_v1
+def read_workspace_governance_evidence_v1(workspace_id):
+    """Read state and repair queue under one transaction."""
+    workspace_id = _require_governance_workspace_id(
+        workspace_id
+    )
+
+    return {
+        "workspace_id": workspace_id,
+        "state": load_workspace_state(workspace_id),
+        "queue": load_workspace_repair_queue(workspace_id),
+    }
+
