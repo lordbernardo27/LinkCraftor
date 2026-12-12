@@ -133,6 +133,13 @@ class UniversalRuntimeWorkerService:
                 return
             await self._task
 
+        # B-G2: repair missing completion events only after
+        # enabled/scope/authorization/shutdown checks pass.
+        from backend.server.orchestration.job_store import (
+            reconcile_completed_job_events_v1,
+        )
+        reconcile_completed_job_events_v1()
+
         self._stop_event.clear()
         self.last_error = None
         self._task = asyncio.create_task(

@@ -198,6 +198,7 @@ def read_semantic_ready_article_v1(
         expected_content_hash=content_hash,
         expected_body_length=expected_body_length,
         expected_body_word_count=expected_body_word_count,
+        return_verified_snapshot=True,
     )
 
     if body_verification.get("verification_status") != "VERIFIED":
@@ -205,11 +206,31 @@ def read_semantic_ready_article_v1(
             "Canonical body did not return VERIFIED status."
         )
 
-    canonical_body = read_body(
-        project_root=project_root,
-        workspace_id=workspace_id,
-        body_ref=body_ref,
+    # Consume the same immutable text that passed verification.
+    # Do not retrieve the physical article a second time.
+    body_verification = dict(body_verification)
+    canonical_body = body_verification.pop(
+        "verified_body_snapshot", None
     )
+
+    if (
+        not isinstance(canonical_body, str)
+        or body_verification.get("body_returned") is not True
+    ):
+        raise SemanticBodyVerificationError(
+            "Canonical verified body snapshot is unavailable."
+        )
+
+    # Bind the consumed text to the canonical fingerprint.
+    from hashlib import sha256
+
+    if sha256(canonical_body.encode("utf-8")).hexdigest() != content_hash:
+        raise SemanticBodyVerificationError(
+            "Canonical verified body snapshot fingerprint mismatch."
+        )
+
+    # Preserve the historical metadata-only evidence contract.
+    body_verification["body_returned"] = False
 
     if not canonical_body.strip():
         raise SemanticBodyVerificationError(

@@ -364,7 +364,91 @@ class RuntimeHandlerRegistration:
         }
 
 
+# LC_REGISTRY_STALE_WRITE_PROTECTION_V1
+from contextlib import contextmanager as _lc_registry_contextmanager
+
+_LC_PERSISTED_REGISTRY_BYTES = None
+
+
+@_lc_registry_contextmanager
+def _lc_registry_mutation_lock(persist):
+    """Serialize cooperating local registry writers."""
+
+    if not persist:
+        yield
+        return
+
+    lock_path = REGISTRY_PATH.with_name(
+        REGISTRY_PATH.name + ".lock"
+    )
+
+    lock_path.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    with open(lock_path, "a+b") as handle:
+        handle.seek(0, 2)
+
+        if handle.tell() == 0:
+            handle.write(b"0")
+            handle.flush()
+
+        handle.seek(0)
+
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(
+                handle.fileno(),
+                msvcrt.LK_LOCK,
+                1,
+            )
+
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                msvcrt.locking(
+                    handle.fileno(),
+                    msvcrt.LK_UNLCK,
+                    1,
+                )
+        else:
+            import fcntl
+
+            fcntl.flock(
+                handle.fileno(),
+                fcntl.LOCK_EX,
+            )
+
+            try:
+                yield
+            finally:
+                fcntl.flock(
+                    handle.fileno(),
+                    fcntl.LOCK_UN,
+                )
+
+
+def _lc_current_registry_bytes():
+    try:
+        return REGISTRY_PATH.read_bytes()
+    except FileNotFoundError:
+        return None
+
 def _persist_registry_snapshot() -> None:
+    global _LC_PERSISTED_REGISTRY_BYTES
+
+    if (
+        _lc_current_registry_bytes()
+        != _LC_PERSISTED_REGISTRY_BYTES
+    ):
+        raise RuntimeError(
+            "Runtime registry changed externally; "
+            "reload before retrying the mutation."
+        )
+
     persistent_records = [
         registration.to_public_dict()
         for registration in sorted(
@@ -385,16 +469,15 @@ def _persist_registry_snapshot() -> None:
         "registrations": persistent_records,
     }
 
-    _atomic_write_text(
-        REGISTRY_PATH,
-        json.dumps(
-            document,
-            indent=2,
-            ensure_ascii=False,
-            sort_keys=True,
-        )
-        + "\n",
-    )
+    serialized = json.dumps(
+        document,
+        indent=2,
+        ensure_ascii=False,
+        sort_keys=True,
+    ) + "\n"
+
+    _atomic_write_text(REGISTRY_PATH, serialized)
+    _LC_PERSISTED_REGISTRY_BYTES = serialized.encode("utf-8")
 
 
 def register_runtime_handler(
@@ -515,7 +598,10 @@ def register_runtime_handler(
         ),
     )
 
-    with _REGISTRY_LOCK:
+    with _REGISTRY_LOCK, _lc_registry_mutation_lock(persist):
+        # Load persisted records before registry mutation.
+        ensure_persisted_runtime_registrations_loaded()
+
         existing = _RUNTIME_HANDLER_REGISTRY.get(
             canonical_job_type
         )
@@ -630,7 +716,10 @@ def unregister_runtime_handler(
         field_name="job_type",
     )
 
-    with _REGISTRY_LOCK:
+    with _REGISTRY_LOCK, _lc_registry_mutation_lock(persist):
+        # Load persisted records before registry mutation.
+        ensure_persisted_runtime_registrations_loaded()
+
         registration = (
             _RUNTIME_HANDLER_REGISTRY.pop(
                 canonical_job_type,
@@ -806,6 +895,7 @@ def load_persisted_runtime_registrations(
     """
 
     global _PERSISTED_REGISTRY_LOADED
+    global _LC_PERSISTED_REGISTRY_BYTES
 
     with _REGISTRY_LOCK:
         if (
@@ -822,6 +912,14 @@ def load_persisted_runtime_registrations(
             }
 
         if not REGISTRY_PATH.is_file():
+            if any(
+                item.persistent
+                for item in _RUNTIME_HANDLER_REGISTRY.values()
+            ):
+                raise RuntimeError(
+                    "Persisted registry unexpectedly absent."
+                )
+            _LC_PERSISTED_REGISTRY_BYTES = None
             _PERSISTED_REGISTRY_LOADED = True
 
             return {
@@ -831,10 +929,9 @@ def load_persisted_runtime_registrations(
                 "registration_count": 0,
             }
 
+        loaded_snapshot_bytes = REGISTRY_PATH.read_bytes()
         document = json.loads(
-            REGISTRY_PATH.read_text(
-                encoding="utf-8-sig",
-            )
+            loaded_snapshot_bytes.decode("utf-8-sig")
         )
 
         if not isinstance(document, dict):
@@ -930,6 +1027,7 @@ def load_persisted_runtime_registrations(
             staged_registry
         )
 
+        _LC_PERSISTED_REGISTRY_BYTES = loaded_snapshot_bytes
         _PERSISTED_REGISTRY_LOADED = True
 
         return {
@@ -1334,6 +1432,21 @@ def execute_registered_runtime_job_v1(
 
     try:
         result = dispatch_registered_runtime_handler(job)
+
+        # LC_REGISTERED_BATCH_RESULT_FAILURE_GUARD_V1
+        # Preserve typed stage results and separate
+        # runtime contracts; inspect the confirmed
+        # composite Linking Target result contract.
+        if job_type == "linking_target_pipeline_batch":
+            handler_result = result.get("handler_result")
+            if (
+                isinstance(handler_result, Mapping)
+                and handler_result.get("ok") is False
+            ):
+                message = handler_result.get("error")
+                if not isinstance(message, str) or not message.strip():
+                    message = "Linking Target Pipeline reported failure."
+                raise RuntimeError(message.strip())
     except Exception as exc:
         # If recording fails, propagate that failure. Never claim
         # a failed job was successfully persisted.

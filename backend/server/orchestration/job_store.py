@@ -355,6 +355,35 @@ def update_job_status(
         JOB_STATUS_CANCELLED,
     ):
         if new_status == old_status:
+            # LC_COMPLETION_EVENT_RECOVERY_V1
+            if new_status == JOB_STATUS_COMPLETED:
+                saved_metadata = (
+                    job.metadata if isinstance(job.metadata, dict)
+                    else {}
+                )
+                receipt = saved_metadata.get(
+                    '_lc_completion_event_recovery_v1'
+                )
+                if isinstance(receipt, dict):
+                    prior_status = receipt.get('old_status')
+                    event_metadata = receipt.get('event_metadata')
+                    if (
+                        prior_status in VALID_JOB_STATUSES
+                        and prior_status != JOB_STATUS_COMPLETED
+                        and isinstance(event_metadata, dict)
+                    ):
+                        existing = list_job_events(job_id)
+                        if not any(
+                            isinstance(e, dict)
+                            and e.get('old_status') == prior_status
+                            and e.get('new_status') == JOB_STATUS_COMPLETED
+                            for e in existing
+                        ):
+                            append_job_event(
+                                job_id, prior_status,
+                                JOB_STATUS_COMPLETED,
+                                event_metadata,
+                            )
             return job
         raise ValueError(
             f"Terminal job cannot transition: "
@@ -366,6 +395,9 @@ def update_job_status(
     if job.job_type == "udare_reconstruction" and new_status == "running":
         raise PermissionError("UDARE_DIRECT_STORE_RUNNING_DENIED")
 
+    # LC_SINGLE_SAVE_COMPLETION_V1
+    if new_status == JOB_STATUS_COMPLETED:
+        job.progress_percent = 100.0
     job.status = new_status
     job.updated_at = utc_now()
 
@@ -402,6 +434,16 @@ def update_job_status(
                 job.progress_percent,
                 99.0,
             )
+
+    if new_status == JOB_STATUS_COMPLETED:
+        # Persist the evidence required for interrupted-event repair.
+        job.metadata = {
+            **(job.metadata if isinstance(job.metadata, dict) else {}),
+            '_lc_completion_event_recovery_v1': {
+                'old_status': old_status,
+                'event_metadata': dict(normalized_metadata),
+            },
+        }
 
     jobs[job_id] = job
 
@@ -646,5 +688,85 @@ def list_job_events(job_id: str) -> List[Dict[str, Any]]:
     return events.get(job_id, [])
 
 
+@_job_store_transaction
+def reconcile_completed_job_events_v1() -> Dict[str, Any]:
+    """Repair missing completion events without altering job state.
 
+    Only jobs containing the canonical B-G2 recovery receipt
+    are eligible. Existing completion events are never rewritten.
+    The canonical job store remains authoritative.
+    """
+    # LC_B_G2_STARTUP_EVENT_RECONCILIATION_V1
+    jobs = load_jobs()
+    if not isinstance(jobs, Mapping):
+        raise ValueError("Canonical job store is not a mapping")
 
+    summary = {
+        "completed_jobs_checked": 0,
+        "completion_events_restored": 0,
+        "existing_completion_events": 0,
+        "unmarked_completed_jobs": 0,
+    }
+
+    for job_id in sorted(jobs):
+        job = jobs[job_id]
+
+        if getattr(job, "status", None) != JOB_STATUS_COMPLETED:
+            continue
+
+        summary["completed_jobs_checked"] += 1
+
+        metadata = getattr(job, "metadata", {})
+        metadata = metadata if isinstance(metadata, dict) else {}
+
+        receipt = metadata.get(
+            "_lc_completion_event_recovery_v1"
+        )
+
+        if not isinstance(receipt, dict):
+            summary["unmarked_completed_jobs"] += 1
+            continue
+
+        old_status = receipt.get("old_status")
+        event_metadata = receipt.get("event_metadata")
+
+        if (
+            old_status not in VALID_JOB_STATUSES
+            or old_status == JOB_STATUS_COMPLETED
+            or not isinstance(event_metadata, dict)
+        ):
+            raise ValueError(
+                "Invalid completion-event recovery receipt: "
+                + str(job_id)
+            )
+
+        existing = list_job_events(job_id)
+
+        if not isinstance(existing, list):
+            raise ValueError(
+                "Invalid completion-event history: "
+                + str(job_id)
+            )
+
+        found = any(
+            isinstance(item, dict)
+            and item.get("job_id") == job_id
+            and item.get("old_status") == old_status
+            and item.get("new_status") == JOB_STATUS_COMPLETED
+            for item in existing
+        )
+
+        if found:
+            summary["existing_completion_events"] += 1
+            continue
+
+        append_job_event(
+            job_id=job_id,
+            old_status=old_status,
+            new_status=JOB_STATUS_COMPLETED,
+            metadata=dict(event_metadata),
+        )
+
+        summary["completion_events_restored"] += 1
+
+    return summary

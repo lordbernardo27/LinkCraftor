@@ -1019,6 +1019,7 @@ try {
       console.warn("[IL Modal] failed to rebuild linked phrases list", e3);
     }
 
+    ctx.onLinkCommitted?.();
     closeIL();
   });
 

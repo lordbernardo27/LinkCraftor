@@ -165,13 +165,25 @@ export function initRejectionsUI(opts = {}){
 // ---------- Linked Phrases List (per-phrase Undo) ----------
 
 // Scan the editor for all underlined phrases
+function lcTrackedLinkedNodesV2(root, phrase){
+  const nodes = Array.from(root.querySelectorAll('span.lc-underlined[data-phrase], a.lc-underlined[data-lc="1"]'));
+  return nodes.filter(el => {
+    if (phrase === undefined) return true;
+    return lcTrackedLinkedPhraseV2(el) === phrase;
+  });
+}
+function lcTrackedLinkedPhraseV2(el){
+  const value = el.getAttribute("data-phrase");
+  if (!value) return (el.textContent || "").trim();
+  try { return decodeURIComponent(value); } catch { return value; }
+}
 function collectLinkedFromDom(root){
   const out = new Map(); // phrase -> { phrase, count }
   if (!root) return out;
 
-  const nodes = root.querySelectorAll("span.lc-underlined[data-phrase]");
+  const nodes = lcTrackedLinkedNodesV2(root);
   nodes.forEach(el => {
-    const phrase = decodeURIComponent(el.getAttribute("data-phrase") || "");
+    const phrase = lcTrackedLinkedPhraseV2(el);
     if (!phrase) return;
     if (!out.has(phrase)) {
       out.set(phrase, { phrase, count: 1 });
@@ -186,8 +198,7 @@ function jumpToLinkedPhrase(phrase){
   const root = document.getElementById("doc-content");
   if (!root || !phrase) return;
 
-  const encoded = encodeURIComponent(phrase);
-  const target = root.querySelector(`span.lc-underlined[data-phrase="${encoded}"]`);
+  const target = lcTrackedLinkedNodesV2(root, phrase)[0];
   if (!target) return;
 
   target.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -201,8 +212,7 @@ function naiveUndoPhraseInDom(phrase){
   const root = document.getElementById("doc-content");
   if (!root || !phrase) return;
 
-  const encoded = encodeURIComponent(phrase);
-  const nodes = Array.from(root.querySelectorAll(`span.lc-underlined[data-phrase="${encoded}"]`));
+  const nodes = lcTrackedLinkedNodesV2(root, phrase);
   nodes.forEach(span => {
     const text = span.textContent || "";
     const tn = document.createTextNode(text);

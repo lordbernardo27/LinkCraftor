@@ -463,6 +463,114 @@ from backend.server.runtime.runtime_registration_admission import (
 )
 
 
+# LC_CANONICAL_CAPABILITY_BINDING_V1
+def _lc_required_worker_capabilities(registration):
+    metadata = registration.get("metadata", {})
+
+    if not isinstance(metadata, Mapping):
+        raise UniversalRuntimeWorkerContractError(
+            "Runtime Registration metadata must be a mapping."
+        )
+
+    # Canonical declarations are authoritative.
+    # Preserve any existing legacy metadata restrictions too.
+    canonical = registration.get("required_worker_capabilities", ())
+    legacy = metadata.get("required_worker_capabilities", ())
+
+    if legacy is None:
+        legacy = ()
+
+    requirements = []
+
+    for collection in (canonical, legacy):
+        if not isinstance(
+            collection,
+            (list, tuple, set, frozenset),
+        ):
+            raise UniversalRuntimeWorkerContractError(
+                "Required worker capabilities must be a collection."
+            )
+
+        for capability in collection:
+            if (
+                not isinstance(capability, str)
+                or not capability.strip()
+            ):
+                raise UniversalRuntimeWorkerContractError(
+                    "Invalid required worker capability."
+                )
+
+            if capability not in requirements:
+                requirements.append(capability)
+
+    return tuple(requirements)
+
+
+def _lc_worker_continue_website_knowledge_v1(
+    *, job_id, workspace_id
+):
+    """Continue only after the Site Sources predecessor has completed."""
+    try:
+        from backend.server.pipelines.connect_domain.website_knowledge_pipeline.runtime_registration import (
+            continue_website_knowledge_from_completed_job_v1,
+        )
+
+        continuation = (
+            continue_website_knowledge_from_completed_job_v1(
+                site_sources_job_id=job_id,
+            )
+        )
+
+        if (
+            not isinstance(continuation, Mapping)
+            or continuation.get("ok") is not True
+        ):
+            raise RuntimeError(
+                "WEBSITE_KNOWLEDGE_CONTINUATION_UNCONFIRMED"
+            )
+
+        return dict(continuation)
+
+    except Exception as exc:
+        failure = {
+            "ok": False,
+            "site_sources_job_id": job_id,
+            "workspace_id": workspace_id,
+            "execution_status":
+                "WEBSITE_KNOWLEDGE_CONTINUATION_FAILED",
+            "error_type": type(exc).__name__,
+            "error": str(exc),
+            "runtime_submitted": None,
+            "submission_state_confirmed": False,
+            "processing_started": False,
+            "acquisition_complete": False,
+            "downstream_release": False,
+            "recovery_required": True,
+        }
+
+        try:
+            from backend.server.orchestration.job_store import (
+                append_job_event,
+            )
+
+            append_job_event(
+                job_id=job_id,
+                old_status="completed",
+                new_status="completed",
+                metadata={
+                    "event": "website_knowledge_continuation_failed",
+                    "website_knowledge_continuation": dict(failure),
+                },
+            )
+            failure["failure_event_recorded"] = True
+
+        except Exception as event_exc:
+            failure["failure_event_recorded"] = False
+            failure["failure_event_error"] = str(event_exc)
+
+        return failure
+
+
 def run_one_universal_runtime_job_v1(
     *,
     worker_id: str = "universal_runtime_worker_v1",
@@ -565,6 +673,20 @@ def run_one_universal_runtime_job_v1(
             "dequeue_job returned a job that is not RUNNING."
         )
 
+    # LC_WORKER_LIFECYCLE_SAFETY_V1
+    from backend.server.runtime.canonical_worker_claim_verification_v1 import (
+        require_canonical_worker_claim_v1,
+        CanonicalWorkerClaimDenied,
+    )
+
+    # Do not enter failure finalization without verified ownership.
+    require_canonical_worker_claim_v1(
+        claimed_job=claimed_job,
+        worker_id=canonical_worker_id,
+    )
+
+    dispatch_performed = False
+
     try:
         runtime_job = (
             orchestration_job_to_runtime_mapping_v1(
@@ -644,26 +766,9 @@ def run_one_universal_runtime_job_v1(
                 "Runtime registration admission was not granted."
             )
 
-        registration_metadata = registration.get("metadata", {})
-
-        if not isinstance(registration_metadata, Mapping):
-            raise UniversalRuntimeWorkerContractError(
-                "Runtime Registration metadata must be a mapping."
-            )
-
-        required_worker_capabilities = registration_metadata.get(
-            "required_worker_capabilities",
-            (),
+        required_worker_capabilities = (
+            _lc_required_worker_capabilities(registration)
         )
-
-        if required_worker_capabilities is None:
-            required_worker_capabilities = ()
-
-        if isinstance(required_worker_capabilities, str):
-            raise UniversalRuntimeWorkerContractError(
-                "required_worker_capabilities must be a collection, "
-                "not a string."
-            )
 
         worker_capability_snapshot = UniversalWorkerCapabilitySnapshot(
             worker_id=canonical_worker_id,
@@ -684,10 +789,6 @@ def run_one_universal_runtime_job_v1(
             )
 
         # B4C_CANONICAL_WORKER_CLAIM_GUARD
-        from backend.server.runtime.canonical_worker_claim_verification_v1 import (
-            require_canonical_worker_claim_v1,
-            CanonicalWorkerClaimDenied,
-        )
         require_canonical_worker_claim_v1(
             claimed_job=claimed_job,
             worker_id=canonical_worker_id,
@@ -712,6 +813,7 @@ def run_one_universal_runtime_job_v1(
                 "UDARE_CANONICAL_RESERVATION_UNPROVISIONED"
             )
 
+        dispatch_performed = True
         dispatch_result = dispatcher(
             runtime_job
         )
@@ -728,49 +830,111 @@ def run_one_universal_runtime_job_v1(
                     dispatch_result,
             }
 
-        lease_release_metadata = (
-            release_universal_runtime_job_lease(
-                job_id=job_id,
-                metadata=claimed_job.metadata,
+        # LC_WORKER_EXPLICIT_BATCH_FAILURE_V1
+        if claimed_job.job_type == "linking_target_pipeline_batch":
+            handler_result = dispatch_result.get("handler_result")
+
+            if (
+                isinstance(handler_result, Mapping)
+                and handler_result.get("ok") is False
+            ):
+                message = handler_result.get("error")
+
+                if not isinstance(message, str) or not message.strip():
+                    message = "Linking Target Pipeline reported failure."
+
+                raise RuntimeError(message.strip())
+
+        # LC_WORKER_COMPLETION_ERROR_ISOLATION_V1
+        try:
+            require_canonical_worker_claim_v1(
+                claimed_job=claimed_job,
+                worker_id=canonical_worker_id,
             )
-        )
+            # LC_WORKER_CANONICAL_EVIDENCE_V1
+            completion_evidence = {}
+            persisted_dispatch_result = dispatch_result
 
-        completed_job = mark_job_completed(
-            job_id,
-            metadata={
-                **dict(lease_release_metadata),
-                "worker_id":
-                    canonical_worker_id,
+            if claimed_job.job_type == "site_sources_stage":
+                from backend.server.runtime.canonical_job_lifecycle_bridge_v1 import (
+                    _lc_build_registered_completion_metadata_v1,
+                    _normalize_site_sources_completion_result_v1,
+                )
 
-                "runtime_worker_version":
-                    UNIVERSAL_RUNTIME_WORKER_VERSION,
+                completion_evidence = (
+                    _lc_build_registered_completion_metadata_v1(
+                        runtime_job,
+                        site_sources_result=dispatch_result,
+                    )
+                )
 
-                "runtime_dispatch_completed":
-                    True,
+                normalized_result = (
+                    _normalize_site_sources_completion_result_v1(
+                        dispatch_result
+                    )
+                )
 
-                "worker_capability_admitted":
-                    True,
+                if (
+                    isinstance(normalized_result, Mapping)
+                    and "handler_result" in dispatch_result
+                ):
+                    persisted_dispatch_result = {
+                        **dict(dispatch_result),
+                        "handler_result": dict(normalized_result),
+                    }
 
-                "worker_capabilities":
-                    list(worker_capability_snapshot.capabilities),
+            lease_release_metadata = (
+                release_universal_runtime_job_lease(
+                    job_id=job_id,
+                    metadata=claimed_job.metadata,
+                )
+            )
 
-                "required_worker_capabilities":
-                    list(capability_match.required_capabilities),
+            completed_job = mark_job_completed(
+                job_id,
+                metadata={
+                    **dict(lease_release_metadata),
+                    **completion_evidence,
+                    "worker_id":
+                        canonical_worker_id,
 
-                "runtime_dispatch_result":
-                    deepcopy(
-                        dict(
-                            dispatch_result
-                        )
-                    ),
+                    "runtime_worker_version":
+                        UNIVERSAL_RUNTIME_WORKER_VERSION,
 
-                "canonical_job_id_preserved":
-                    True,
+                    "runtime_dispatch_completed":
+                        True,
 
-                "old_universal_knowledge_jsonl_used":
-                    False,
-            },
-        )
+                    "worker_capability_admitted":
+                        True,
+
+                    "worker_capabilities":
+                        list(worker_capability_snapshot.capabilities),
+
+                    "required_worker_capabilities":
+                        list(capability_match.required_capabilities),
+
+                    "runtime_dispatch_result":
+                        deepcopy(
+                            dict(
+                                persisted_dispatch_result
+                            )
+                        ),
+
+                    "canonical_job_id_preserved":
+                        True,
+
+                    "old_universal_knowledge_jsonl_used":
+                        False,
+                },
+            )
+
+        except CanonicalWorkerClaimDenied:
+            raise
+        except Exception as finalization_exc:
+            raise UniversalRuntimeWorkerFinalizationError(
+                "Execution succeeded but completion "
+                "finalization failed."
+            ) from finalization_exc
 
         if (
             completed_job.job_id
@@ -788,7 +952,21 @@ def run_one_universal_runtime_job_v1(
                 "Completion did not persist COMPLETED status."
             )
 
+
+        # LC_WORKER_WEBSITE_KNOWLEDGE_HANDOFF_V1
+        website_knowledge_continuation = None
+
+        if claimed_job.job_type == "site_sources_stage":
+            website_knowledge_continuation = (
+                _lc_worker_continue_website_knowledge_v1(
+                    job_id=job_id,
+                    workspace_id=str(claimed_job.workspace_id),
+                )
+            )
+
         return {
+            **({"website_knowledge_continuation": website_knowledge_continuation}
+               if claimed_job.job_type == "site_sources_stage" else {}),
             "schema_version":
                 UNIVERSAL_RUNTIME_WORKER_RESULT_SCHEMA_VERSION,
 
@@ -814,7 +992,7 @@ def run_one_universal_runtime_job_v1(
                 JOB_STATUS_RUNNING,
 
             "dispatch_performed":
-                True,
+                dispatch_performed,
 
             "worker_capability_admitted":
                 True,
@@ -851,6 +1029,11 @@ def run_one_universal_runtime_job_v1(
         raise
 
     except Exception as exc:
+
+        require_canonical_worker_claim_v1(
+            claimed_job=claimed_job,
+            worker_id=canonical_worker_id,
+        )
 
         error_message = (
             f"{type(exc).__name__}: {exc}"
@@ -982,7 +1165,7 @@ def run_one_universal_runtime_job_v1(
                     JOB_STATUS_RUNNING,
 
                 "dispatch_performed":
-                    True,
+                    dispatch_performed,
 
                 "dispatch_succeeded":
                     False,
@@ -1136,7 +1319,7 @@ def run_one_universal_runtime_job_v1(
                 JOB_STATUS_RUNNING,
 
             "dispatch_performed":
-                True,
+                dispatch_performed,
 
             "dispatch_succeeded":
                 False,

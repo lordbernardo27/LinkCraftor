@@ -483,6 +483,7 @@ def verify_stored_body(
     expected_body_length: int | None = None,
     expected_body_byte_length: int | None = None,
     expected_body_word_count: int | None = None,
+    return_verified_snapshot: bool = False,
 ) -> dict[str, Any]:
     """Verify one stored body against optional UUCD/certificate values."""
 
@@ -626,7 +627,7 @@ def verify_stored_body(
         project_root
     )
 
-    return {
+    result = {
         "verification_schema_version":
             "stored_body_verification_v1",
 
@@ -671,6 +672,12 @@ def verify_stored_body(
         "body_modified":
             False,
     }
+
+    if return_verified_snapshot is True:
+        result["verified_body_snapshot"] = stored_body
+        result["body_returned"] = True
+
+    return result
 
 
 def get_body_metadata(

@@ -314,10 +314,204 @@ def _manifest_from_report(
     )
 
 
+def _verified_native_v3_report(
+    workspace_id: str,
+    *,
+    article_validation_run_id: str | None = None,
+    article_validation_certificate_id: str | None = None,
+) -> tuple[dict[str, Any], Path]:
+    """Verify native V3 run evidence; fail closed on missing/ambiguous runs.
+
+    Never infer certification from pass_count alone. The V3 certificate,
+    deterministic certificate ID, core artifact digests and evidence manifest
+    must match the immutable contents of the same run directory.
+    """
+    runs_root = (
+        _article_validation_evidence_root(workspace_id) / "runs"
+    ).resolve()
+    if not runs_root.is_dir():
+        raise CertifiedWucInputError(
+            "No native V3 Article Validation certification runs exist."
+        )
+
+    candidates = sorted(
+        p for p in runs_root.iterdir()
+        if p.is_dir() and (p / "article_validation_certificate.json").is_file()
+    )
+    # Explicit upstream certification identity.
+    explicit_run = article_validation_run_id
+    explicit_certificate = article_validation_certificate_id
+
+    if (explicit_run is None) != (explicit_certificate is None):
+        raise CertifiedWucInputError(
+            "Article Validation run and certificate must be supplied together."
+        )
+
+    if explicit_run is not None:
+        if (
+            not isinstance(explicit_run, str)
+            or not explicit_run
+            or explicit_run.strip() != explicit_run
+            or not isinstance(explicit_certificate, str)
+            or not explicit_certificate
+            or explicit_certificate.strip() != explicit_certificate
+        ):
+            raise CertifiedWucInputError(
+                "Invalid explicit Article Validation certification identity."
+            )
+
+        matches = [
+            path for path in candidates
+            if path.name == explicit_run
+        ]
+
+        if len(matches) != 1:
+            raise CertifiedWucInputError(
+                "Explicit Article Validation run was not uniquely found "
+                "within the requested workspace."
+            )
+
+        run_dir = matches[0].resolve()
+
+        if run_dir.name != explicit_run:
+            raise CertifiedWucInputError(
+                "Explicit Article Validation run location mismatch."
+            )
+
+    else:
+        # Preserve fail-closed behaviour for ambiguous historical runs.
+        if len(candidates) != 1:
+            raise CertifiedWucInputError(
+                "Expected exactly one native certified Article Validation run; "
+                f"found {len(candidates)}. Explicit run selection is required."
+            )
+
+        run_dir = candidates[0].resolve()
+    if run_dir.parent != runs_root or not run_dir.name:
+        raise CertifiedWucInputError("Invalid Article Validation run location.")
+
+    expected_files = {
+        "pass_manifest": "article_validation_pass_manifest.jsonl",
+        "failure_manifest": "article_validation_failure_manifest.jsonl",
+        "execution_ledger": "article_validation_execution_ledger.json",
+        "report": "article_validation_report.json",
+        "certificate": "article_validation_certificate.json",
+    }
+    paths = {name: run_dir / filename for name, filename in expected_files.items()}
+    evidence_path = run_dir / "article_validation_evidence_manifest.json"
+    if any(not path.is_file() for path in paths.values()) or not evidence_path.is_file():
+        raise CertifiedWucInputError("Native V3 certification evidence is incomplete.")
+
+    report = _load_json(paths["report"])
+    certificate = _load_json(paths["certificate"])
+    evidence = _load_json(evidence_path)
+    expected_run = run_dir.name
+    for label, item in (("report", report), ("certificate", certificate), ("evidence", evidence)):
+        if item.get("workspace_id") != workspace_id or item.get("run_id") != expected_run:
+            raise CertifiedWucInputError(f"V3 {label} workspace/run identity mismatch.")
+
+    if report.get("artifact_type") != "article_validation_report":
+        raise CertifiedWucInputError("Invalid V3 Article Validation report type.")
+    if certificate.get("artifact_type") != "article_validation_certificate":
+        raise CertifiedWucInputError("Invalid V3 Article Validation certificate type.")
+    if evidence.get("artifact_type") != "article_validation_evidence_manifest":
+        raise CertifiedWucInputError("Invalid V3 Article Validation evidence type.")
+    if certificate.get("certification_status") != "CERTIFIED" or certificate.get("certification_outcome") != "COMPLETE":
+        raise CertifiedWucInputError("V3 certification is not complete.")
+    if certificate.get("qualification") != "ALL_CERTIFIED_ACTIVE_INPUTS_ACCOUNTED":
+        raise CertifiedWucInputError("V3 certified input coverage is not qualified.")
+    if evidence.get("verification_only") is not False or report.get("verification_only") is not False:
+        raise CertifiedWucInputError("Verification-only V3 evidence cannot authorize WUC.")
+
+    try:
+        pass_count = int(report["pass_count"])
+        fail_count = int(report["fail_count"])
+        processed_count = int(report["processed_count"])
+        certified_active_count = int(certificate["certified_active_input_count"])
+    except (ValueError, TypeError, KeyError) as exc:
+        raise CertifiedWucInputError("V3 certified population counts are invalid.") from exc
+
+    if pass_count <= 0 or fail_count != 0 or processed_count != pass_count:
+        raise CertifiedWucInputError("V3 population is not a complete PASS population.")
+    if certified_active_count != processed_count:
+        raise CertifiedWucInputError("V3 certified input coverage does not match population.")
+    for key, expected in (("pass_count", pass_count), ("fail_count", 0),
+                          ("processed_count", processed_count), ("eligible_for_wuc_count", pass_count)):
+        if certificate.get(key) != expected:
+            raise CertifiedWucInputError(f"V3 certificate population mismatch: {key}.")
+    if report.get("eligible_for_wuc_count") != pass_count:
+        raise CertifiedWucInputError("V3 report WUC eligibility count mismatch.")
+    if not certificate.get("integrity_certificate_id"):
+        raise CertifiedWucInputError("V3 upstream integrity certificate identity is missing.")
+
+    # V3 runner computes the core digest from these *exact* four files.
+    core_names = ("pass_manifest", "failure_manifest", "execution_ledger", "report")
+    core_hashes = {name: _sha256_file(paths[name]) for name in core_names}
+    core_digest = hashlib.sha256(
+        json.dumps(core_hashes, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    if certificate.get("core_evidence_sha256") != core_digest:
+        raise CertifiedWucInputError("V3 certificate core evidence digest mismatch.")
+    expected_id = "article_validation_certificate_" + hashlib.sha256(
+        (workspace_id + "|" + expected_run + "|" + core_digest).encode("utf-8")
+    ).hexdigest()[:24]
+    if certificate.get("certificate_id") != expected_id:
+        raise CertifiedWucInputError("V3 certificate identifier mismatch.")
+
+    if (
+        article_validation_certificate_id is not None
+        and article_validation_certificate_id != expected_id
+    ):
+        raise CertifiedWucInputError(
+            "Explicit Article Validation certificate identity mismatch."
+        )
+
+    artifacts = evidence.get("artifacts")
+    if not isinstance(artifacts, Mapping) or set(artifacts) != set(paths):
+        raise CertifiedWucInputError("V3 evidence manifest artifacts are incomplete.")
+    for name, expected_path in paths.items():
+        artifact = artifacts.get(name)
+        if not isinstance(artifact, Mapping):
+            raise CertifiedWucInputError(f"Invalid V3 evidence entry: {name}.")
+        reference = _resolve_reference(artifact.get("path"))
+        if reference != expected_path.resolve():
+            raise CertifiedWucInputError(f"V3 evidence path mismatch: {name}.")
+        if artifact.get("sha256") != _sha256_file(expected_path):
+            raise CertifiedWucInputError(f"V3 evidence file hash mismatch: {name}.")
+    root_digest = hashlib.sha256(
+        json.dumps(artifacts, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    if evidence.get("evidence_root_sha256") != root_digest:
+        raise CertifiedWucInputError("V3 evidence manifest root digest mismatch.")
+
+    pass_records = _load_jsonl(paths["pass_manifest"])
+    failure_records = _load_jsonl(paths["failure_manifest"])
+    if len(pass_records) != pass_count or failure_records:
+        raise CertifiedWucInputError("V3 PASS/FAIL manifests do not match the certificate.")
+    if any(row.get("article_validation_status") != "PASS" or
+           row.get("workspace_id") != workspace_id or
+           row.get("eligible_for_wuc") is not True
+           for row in pass_records):
+        raise CertifiedWucInputError("V3 manifest includes non-eligible or foreign articles.")
+
+    # Feed the existing WUC source and hash verifier with verified V3 evidence.
+    return {
+        "verification_status": "PASS",
+        "workspace_id": workspace_id,
+        "run_id": expected_run,
+        "certificate_id": expected_id,
+        "pass_count": pass_count,
+        "fail_count": 0,
+        "artifact_paths": {"pass_manifest": str(paths["pass_manifest"])},
+    }, paths["report"]
+
+
 def load_article_validation_pass_contract_v1(
     workspace_id: str,
     *,
     expected_pass_count: int | None = None,
+    article_validation_run_id: str | None = None,
+    article_validation_certificate_id: str | None = None,
 ) -> dict[str, Any]:
     normalized_workspace_id = (
         _safe_workspace_id(
@@ -325,20 +519,12 @@ def load_article_validation_pass_contract_v1(
         )
     )
 
-    report_path = _authoritative_report_path(
-        normalized_workspace_id
-    )
-
-    if not report_path.is_file():
-        raise CertifiedWucInputError(
-            "Authoritative Article Validation report is missing: "
-            + str(
-                report_path
-            )
-        )
-
-    report = _load_json(
-        report_path
+    # Native V3 artifacts are authoritative. Do not accept a standalone
+    # population verification JSON with an unverified PASS claim.
+    report, report_path = _verified_native_v3_report(
+        normalized_workspace_id,
+        article_validation_run_id=article_validation_run_id,
+        article_validation_certificate_id=article_validation_certificate_id,
     )
 
     verification_status = str(
@@ -427,6 +613,9 @@ def load_article_validation_pass_contract_v1(
         records,
         start=1,
     ):
+        if record.get("workspace_id") != normalized_workspace_id or record.get("article_validation_status") != "PASS":
+            raise CertifiedWucInputError("PASS record workspace/status mismatch.")
+
         source_record_id = str(
             record.get(
                 "source_record_id"
@@ -536,14 +725,16 @@ def load_article_validation_pass_contract_v1(
         metadata_path = None
         expected_metadata_hash = ""
 
-        if record.get(
-            "metadata_path"
-        ):
-            metadata_path = _resolve_reference(
-                record.get(
-                    "metadata_path"
-                )
-            )
+        metadata_reference = record.get("metadata_path") or record.get("metadata_reference")
+        if not metadata_reference:
+            raise CertifiedWucInputError("V3 PASS record lacks UDARE metadata reference.")
+        if metadata_reference:
+            metadata_path = _resolve_reference(metadata_reference)
+
+            try:
+                metadata_path.relative_to((DATA_ROOT / "udare_store" / normalized_workspace_id).resolve())
+            except ValueError:
+                raise CertifiedWucInputError("UDARE metadata path is outside the workspace.")
 
             if not metadata_path.is_file():
                 raise CertifiedWucInputError(
@@ -558,13 +749,10 @@ def load_article_validation_pass_contract_v1(
                 or ""
             ).strip().lower()
 
-            if (
-                expected_metadata_hash
-                and _sha256_file(
-                    metadata_path
-                )
-                != expected_metadata_hash
-            ):
+            if not expected_metadata_hash:
+                raise CertifiedWucInputError("UDARE metadata hash is missing.")
+
+            if _sha256_file(metadata_path) != expected_metadata_hash:
                 raise CertifiedWucInputError(
                     "UDARE metadata hash mismatch: "
                     + source_record_id

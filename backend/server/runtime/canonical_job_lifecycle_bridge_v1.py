@@ -79,7 +79,7 @@ def begin_registered_job_v1(
 
 
 
-def complete_registered_job_v1(
+def _lc_build_registered_completion_metadata_v1(
     job: Mapping[str, Any],
     *,
     site_sources_result: Any = None,
@@ -171,9 +171,19 @@ def complete_registered_job_v1(
             "website_knowledge_inventory_evidence"
         ] = receipt
 
+    return metadata
+
+
+def complete_registered_job_v1(
+    job: Mapping[str, Any],
+    *,
+    site_sources_result: Any = None,
+) -> Any:
+    metadata = _lc_build_registered_completion_metadata_v1(
+        job, site_sources_result=site_sources_result
+    )
     return orchestration.mark_job_completed(
-        job_id=job_id,
-        metadata=metadata,
+        job_id=job['job_id'], metadata=metadata,
     )
 
 

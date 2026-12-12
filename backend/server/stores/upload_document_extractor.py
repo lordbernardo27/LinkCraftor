@@ -429,7 +429,25 @@ def extract_html_upload_v1(path: str | Path) -> UploadExtractionResult:
         raw_html = p.read_text(encoding="utf-8", errors="ignore")
         title = _extract_html_title_v1(raw_html, p.stem)
         headings = _extract_html_headings_v1(raw_html)
-        normalized_text = _strip_html_tags_v1(raw_html)
+        # LC_HTML_BODY_METADATA_ISOLATION_V1
+        body_match = re.search(
+            r"(?is)<body\b[^>]*>(.*?)</body\s*>",
+            raw_html,
+        )
+        if body_match:
+            body_html = body_match.group(1)
+        else:
+            body_html = re.sub(
+                r"(?is)<head\b[^>]*>.*?</head\s*>",
+                "",
+                raw_html,
+            )
+            body_html = re.sub(
+                r"(?is)<title\b[^>]*>.*?</title\s*>",
+                "",
+                body_html,
+            )
+        normalized_text = _strip_html_tags_v1(body_html)
 
         if not normalized_text:
             result = build_empty_upload_result(p, status="empty_text", confidence=0.0)

@@ -1,0 +1,4035 @@
+
+===========================================================================
+12.1.1 - EXISTING DOCUMENT PERSISTENCE
+===========================================================================
+
+FILE: frontend/public/assets/js/app.js
+SHA256: ce5a3a8741e8254fdd34c322dc5ee0cacb5260c02c006bbe76a117578e17cb58
+Relevant references: 17
+...
+01627: 
+01628: // === Auto-Link main button: run engine on CURRENT document ===
+01629: btnAutoLinkMain?.addEventListener("click", async () => {
+01630:   console.log("[AutoLink] Bulk Auto-Link button clicked");
+01631:   highlightsArmed = true;
+01632: 
+01633:   if (!docs || !docs.length) {
+01634:     showToast(errorBox, "Upload at least one document first.", 2000);
+01635:     return;
+01636:   }
+01637: 
+01638:   try {
+01639:     await runRB2PipelineAndHighlight({ append: true });
+01640:   } catch (e) {
+01641:     console.error("[AutoLink] failed:", e);
+01642:     showToast(errorBox, "Auto-Link failed: " + (e?.message || e), 2500);
+01643:   }
+01644: });
+01645: 
+01646: /* ==========================================================================
+01647:    STORAGE KEYS
+01648:    ========================================================================== */
+01649: const STORAGE_KEY         = "linkcraftor_state_v2";
+01650: const HILITE_KEY          = "linkcraftor_highlight_enabled_v1";
+01651: const IL_LINKED_SET_KEY   = "linkcraftor_il_linked_set_v2";
+01652: const IL_REJECTED_SET_KEY = "linkcraftor_rejected_set_v1";
+01653: 
+01654: const IMPORTED_URLS_KEY   = "linkcraftor_imported_urls_v1";
+01655: const PUBLISHED_TOPICS_KEY= "linkcraftor_published_topics_v1";
+01656: const DRAFT_TOPICS_KEY    = "linkcraftor_draft_topics_v1";
+01657: 
+01658: const TITLE_INDEX_KEY     = "linkcraftor_title_index_v2";
+01659: 
+01660: 
+01661: // ==========================================================================
+01662: // Session format helpers (upload/download lock to one format) Ã¢â‚¬â€ COLLISION-SAFE
+01663: // ==========================================================================
+01664: (function(){
+01665:   const W = (typeof window !== "undefined") ? window : globalThis;
+01666: 
+01667:   // Namespace (never collides)
+01668:   W.__LC__ = W.__LC__ || {};
+01669:   if (typeof W.__LC__.SESSION_FORMAT === "undefined") {
+01670:     W.__LC__.SESSION_FORMAT = "";
+01671:   }
+...
+01756:   if (typeof W.getSessionFormat !== "function") {
+01757:     W.getSessionFormat = __getSessionFormatNS;
+01758:   }
+01759:   if (typeof W.setSessionFormat !== "function") {
+01760:     W.setSessionFormat = __setSessionFormatNS;
+01761:   }
+01762:   if (typeof W.ensureDownloadMenuForSession !== "function") {
+01763:     W.ensureDownloadMenuForSession = __ensureDownloadMenuForSessionNS;
+01764:   }
+01765: })();
+01766: 
+01767: 
+01768: async function loadAndRenderDocByIndex(idx){
+01769:   if (idx < 0 || idx >= (docs || []).length) return;
+01770:   const d = docs[idx] || {};
+01771:   const docId = String(d.doc_id || "");
+01772:   if (!docId) { renderDoc(idx); return; }
+01773: 
+01774:   try{
+01775:     const API_BASE = (window.LINKCRAFTOR_API_BASE || "http://127.0.0.1:8001").replace(/\/+$/, "");
+01776:     
+01777:     const ws = getCurrentWorkspaceId("default");
+01778:      const res = await fetch(`${API_BASE}/api/files/preview?workspace_id=${encodeURIComponent(ws)}&doc_id=${encodeURIComponent(docId)}`);
+01779: 
+01780:     const data = await res.json().catch(()=>({}));
+01781:     if (!res.ok) throw new Error(data?.detail || data?.error || `HTTP ${res.status}`);
+01782: 
+01783:     // merge preview into the placeholder doc
+01784:     docs[idx] = Object.assign({}, docs[idx], data, data.doc || {});
+01785:     renderDoc(idx);
+01786: 
+01787:     // keep dropdown in sync
+01788:     try { if (allDocs) allDocs.value = docId; } catch {}
+01789:   } catch(e){
+01790:     console.error("[preview] failed:", e);
+01791:     showToast?.(errorBox, "Preview failed: " + (e?.message || e), 2200);
+01792:     renderDoc(idx); // fallback
+01793:   }
+01794: }
+01795: 
+01796: 
+01797: 
+01798: /* ==========================================================================
+01799:    HELPERS
+01800:    ========================================================================== */
+...
+02566: 
+02567: 
+02568: /* ==========================================================================
+02569:    EXTERNAL AUTO-LINK ENRICHMENT (backend + 24 providers + logging)
+02570:    ========================================================================== */
+02571: 
+02572: const EXTERNAL_API_BASE = ""; 
+02573: // If your backend is same origin, leave "" and use "/api/..."
+02574: // If it's on another port/host, you can change to e.g. "http://localhost:8002"
+02575: 
+02576: /**
+02577:  * Small helper: resolve a phrase via backend /api/external/runtime/resolve (GET).
+02578:  * Backend returns an ARRAY of candidates (or []).
+02579:  * Returns { url, providerId, providerLabel, title } or null.
+02580:  */
+02581: 
+02582: 
+02583: 
+02584: /* ==========================================================================
+02585:    EDITOR + DOC NAV (unchanged)
+02586:    ========================================================================== */
+02587: 
+02588: editor?.addEventListener("input", () => {
+02589:   if (currentIndex >= 0 && docs[currentIndex]) {
+02590:     docs[currentIndex].text = viewerEl?.textContent || "";
+02591:     docs[currentIndex].html = viewerEl?.innerHTML || "";
+02592:     saveState();
+02593:     updateDetectedDebounced();
+02594:   }
+02595: });
+02596: 
+02597: allDocs?.addEventListener("change", async () => {
+02598:   const docId = allDocs.value;
+02599:   if (!docId) return;
+02600: 
+02601:   const idx = docs.findIndex(d => String(d.doc_id || "") === String(docId));
+02602:   if (idx < 0) return;
+02603: 
+02604:   try{
+02605:     const API_BASE = (window.LINKCRAFTOR_API_BASE || "http://127.0.0.1:8001").replace(/\/+$/, "");
+02606:     
+02607:    const ws = getCurrentWorkspaceId("default");
+02608: const res = await fetch(`${API_BASE}/api/files/preview?workspace_id=${encodeURIComponent(ws)}&doc_id=${encodeURIComponent(docId)}`);
+02609: 
+02610:     const data = await res.json().catch(()=>({}));
+02611:     if (!res.ok) throw new Error(data?.detail || data?.error || `HTTP ${res.status}`);
+02612: 
+02613:     // Update the placeholder doc with real preview content
+02614:     docs[idx] = Object.assign({}, docs[idx], data, data.doc || {});
+02615: 
+02616:     // Render using the new preview contract
+02617:     renderDoc(idx);
+02618:   } catch(e){
+02619:     console.error("[preview] failed:", e);
+02620:     showToast?.(errorBox, "Preview failed: " + (e?.message || e), 2200);
+02621:   }
+02622: });
+02623: 
+02624: 
+02625: const btnClearSession = $("btnClearSession");
+02626: btnClearSession?.addEventListener("click", async () => {
+02627:   const API_BASE = (window.LINKCRAFTOR_API_BASE || "http://127.0.0.1:8001").replace(/\/+$/, "");
+02628:   const ws = getCurrentWorkspaceId("");
+02629: 
+02630:      // Clear backend uploaded document session.
+...
+03288: }
+03289: 
+03290: 
+03291: // ================================
+03292: // loadAndRenderDocByIndex (declare-once; collision-safe)
+03293: // ================================
+03294: (function(){
+03295:   const W = (typeof window !== "undefined") ? window : globalThis;
+03296: 
+03297:   // If already defined, do nothing (prevents "already been declared")
+03298:   if (typeof W.loadAndRenderDocByIndex === "function") return;
+03299: 
+03300:   W.loadAndRenderDocByIndex = async function(idx){
+03301:     if (idx < 0 || idx >= (docs || []).length) return;
+03302:     const d = docs[idx] || {};
+03303:     const docId = String(d.doc_id || "");
+03304:     if (!docId) { renderDoc(idx); return; }
+03305: 
+03306:     try{
+03307:       const API_BASE = (window.LINKCRAFTOR_API_BASE || "http://127.0.0.1:8001").replace(/\/+$/, "");
+03308:        
+03309:       const ws = getCurrentWorkspaceId("default");
+03310:       const res = await fetch(`${API_BASE}/api/files/preview?workspace_id=${encodeURIComponent(ws)}&doc_id=${encodeURIComponent(docId)}`);
+03311: 
+03312:       const data = await res.json().catch(()=>({}));
+03313:       if (!res.ok) throw new Error(data?.detail || data?.error || `HTTP ${res.status}`);
+03314: 
+03315:       docs[idx] = Object.assign({}, docs[idx], data, data.doc || {});
+03316:       renderDoc(idx);
+03317: 
+03318:       try { if (allDocs) allDocs.value = docId; } catch {}
+03319:     } catch(e){
+03320:       console.error("[preview] failed:", e);
+03321:       showToast?.(errorBox, "Preview failed: " + (e?.message || e), 2200);
+03322:       renderDoc(idx);
+03323:     }
+03324:   };
+03325: })();
+03326: 
+03327: 
+03328: 
+03329: /* ============================
+03330:    HELIX helpers (authority/cluster)
+03331:    ============================ */
+03332: function urlDepthHeuristic(url){
+...
+05083:     return `\n<ul>${items}</ul>`;
+05084:   });
+05085:   const lines = text.split(/\n{2,}/).map(chunk => {
+05086:     if (/^\s*<(h\d|ul|ol|li|pre|blockquote|table|thead|tbody|tr|td|th|img|p|code|hr)\b/i.test(chunk.trim())) return chunk;
+05087:     return `<p>${chunk.replace(/\n/g, "<br>")}</p>`;
+05088:   });
+05089:   return lines.join("\n");
+05090: }
+05091: function renderFromMarkdown(md) {
+05092:   const html = mdToHtmlLite(md);
+05093:   renderFromHTML(html, "");
+05094: }
+05095: function renderFromText(txt) {
+05096:   const safe = escapeHtml(String(txt || ""));
+05097:   viewerEl.innerHTML = `<div class="doc-root"><pre style="white-space:pre-wrap;line-height:1.6">${safe}</pre></div>`;
+05098: }
+05099: 
+05100: 
+05101: 
+05102: /* ==========================================================================
+05103:    RENDERING + SESSION
+05104:    ========================================================================== */
+05105: function renderDoc(i){
+05106:   if (i<0 || i>=docs.length) return;
+05107:   currentIndex = i;
+05108:   const d = docs[i];
+05109:   const activeDocId = d?.doc_id || d?.docId || "";
+05110:   window.LC_ACTIVE_DOC_ID = activeDocId;
+05111:   const code = getOrAssignCode(d);
+05112: 
+05113:   const ext = canonicalSessionFormat(
+05114:     (d.ext || "").toLowerCase()
+05115:   );
+05116:   const safeText = typeof d.text === "string" ? d.text : String(d.text || "");
+05117:   const safeHtml = typeof d.html === "string" ? d.html : "";
+05118: 
+05119:   if (viewerEl){
+05120:     const ext = canonicalSessionFormat(
+05121:       (
+05122:         d.ext ||
+05123:         ((d.filename || "").match(/\.[^.]+$/)?.[0] || "")
+05124:       ).toLowerCase()
+05125:     );
+05126: 
+05127:     if ((ext === ".html" || ext === ".htm") && safeHtml && safeHtml.trim()){
+...
+05222:         }
+05223:       );
+05224:     } catch (err) {
+05225:       console.error("Remove-doc failed:", err);
+05226:     }
+05227:   }
+05228: );
+05229: 
+05230:   safeSetText(docCountMeta, `Doc ${i+1} of ${docs.length}`, "docCountMeta");
+05231:   if (allDocs) allDocs.value = d.filename || "";
+05232: 
+05233:   updateDocNavButtons();
+05234:   underlineLinkedPhrases();
+05235:   highlightBucketKeywords();
+05236:   updateHighlightBadge();
+05237:   rebuildEngineHighlightsPanel();
+05238:   saveState();
+05239: }
+05240: function updateDocNavButtons(){ const b1 = $("btnPrevDoc"), b2=$("btnNextDoc"); if (!b1||!b2) return; b1.disabled = currentIndex<=0; b2.disabled = currentIndex>=docs.length-1 || docs.length===0; }
+05241: 
+05242: function lcInstallDocsSnapshotBridge(){
+05243:   try {
+05244:     window.LC_getDocsSnapshot = function(){
+05245:       try {
+05246:         return Array.isArray(docs) ? docs : [];
+05247:       } catch(e) {
+05248:         return [];
+05249:       }
+05250:     };
+05251: 
+05252:     window.LC_getCurrentDocIndex = function(){
+05253:       try {
+05254:         return typeof currentIndex === "number" ? currentIndex : 0;
+05255:       } catch(e) {
+05256:         return 0;
+05257:       }
+05258:     };
+05259:   } catch(e) {}
+05260: }
+05261: 
+05262: lcInstallDocsSnapshotBridge();
+05263: 
+05264: function saveState(){ try { localStorage.setItem(STORAGE_KEY, JSON.stringify({ docs, currentIndex })); } catch {} }
+05265: function loadState(){
+05266:   try{
+05267:     const raw=localStorage.getItem(STORAGE_KEY); if(!raw) return false;
+05268:     const state=JSON.parse(raw);
+05269:     if(!state||!Array.isArray(state.docs)||state.docs.length===0) return false;
+05270:     docs.splice(0, docs.length, ...state.docs);
+05271:     docs.forEach(d=>d&&getOrAssignCode(d));
+05272:     refreshDropdown();
+05273:     const idx=Math.min(typeof state.currentIndex==="number"?state.currentIndex:0, docs.length-1);
+05274:     renderDoc(idx);
+05275:     return true;
+05276:   }catch{ return false; }
+05277: }
+05278: function clearState(){
+05279:   try { localStorage.removeItem(STORAGE_KEY); } catch {}
+05280: 
+05281:   // A cleared editor session must not retain its previous document-format lock.
+05282:   try { SESSION_FORMAT = ""; } catch {}
+05283:   try { currentAccept = DEFAULT_DOCUMENT_ACCEPT; } catch {}
+05284:   try { window.__LC_SESSION_FORMAT__ = ""; } catch {}
+05285:   try {
+05286:     window.__LC__ = window.__LC__ || {};
+05287:     window.__LC__.SESSION_FORMAT = "";
+05288:   } catch {}
+05289:   try { localStorage.removeItem("lc_session_format"); } catch {}
+05290:   try {
+05291:     if (fileInput) {
+05292:       fileInput.value = "";
+05293:       fileInput.setAttribute("accept", DEFAULT_DOCUMENT_ACCEPT);
+05294:     }
+05295:   } catch {}
+05296:   try { refreshUploadMenuForSessionFormat(); } catch {}
+05297: }
+05298: function refreshDropdown(){
+05299:   for(let i=0;i<docs.length;i++){
+05300:   const code=docs[i]?(docs[i].docCode||getOrAssignCode(docs[i])):"";
+05301:   const opt=document.createElement("option");
+...
+08242:     if (window.LC_ACTIVE_SESSION_ID) return window.LC_ACTIVE_SESSION_ID;
+08243: 
+08244:     const ws = lcGetAutosaveWorkspaceId();
+08245:     const key = "lc_active_session_id_" + ws;
+08246:     let existing = localStorage.getItem(key);
+08247: 
+08248:     if (!existing) {
+08249:       existing = "autosave_" + new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14);
+08250:       localStorage.setItem(key, existing);
+08251:     }
+08252: 
+08253:     window.LC_ACTIVE_SESSION_ID = existing;
+08254:     return existing;
+08255:   } catch(e) {
+08256:     return "autosave_fallback_session";
+08257:   }
+08258: }
+08259: 
+08260: function lcGetEditorSnapshot(){
+08261:   const editor =
+08262:     document.querySelector("#editor") ||
+08263:     document.querySelector(".ql-editor") ||
+08264:     document.querySelector("[contenteditable='true']");
+08265: 
+08266:   const html = editor ? editor.innerHTML : "";
+08267:   const text = editor ? editor.innerText : "";
+08268: 
+08269:   return {
+08270:     document_id: window.LC_ACTIVE_DOCUMENT_ID || window.ACTIVE_DOCUMENT_ID || "active_document",
+08271:     title: window.LC_ACTIVE_DOCUMENT_TITLE || document.title || "Untitled Document",
+08272:     filename: window.LC_ACTIVE_DOCUMENT_FILENAME || "",
+08273:     html: html,
+08274:     text: text,
+08275:     metadata: {
+08276:       source: "frontend_autosave",
+08277:       captured_at: new Date().toISOString()
+08278:     }
+08279:   };
+08280: }
+08281: 
+08282: 
+08283: 
+08284: 
+08285: function lcFixMojibakeText(value){
+08286:   let text = String(value || "");
+08287: 
+08288:   const replacements = [
+08289:     ["\u00e2\u20ac\u201d", "\u2014"],
+08290:     ["\u00e2\u20ac\u201c", "\u2013"],
+08291:     ["\u00e2\u20ac\u02dc", "\u2018"],
+08292:     ["\u00e2\u20ac\u2122", "\u2019"],
+08293:     ["\u00e2\u20ac\u0153", "\u201c"],
+08294:     ["\u00e2\u20ac\u009d", "\u201d"],
+08295:     ["\u00e2\u20ac\u00a6", "\u2026"],
+08296:     ["\u00c2\u00a0", " "],
+08297:     ["\u00c2", ""]
+08298:   ];
+08299: 
+08300:   for (const pair of replacements) {
+08301:     text = text.split(pair[0]).join(pair[1]);
+08302:   }
+08303: 
+08304:   return text;
+08305: }
+08306: 
+08307: function lcGetAutosaveDocumentsSnapshot(){
+08308:   try {
+08309:     const docsSource = (typeof window.LC_getDocsSnapshot === "function") ? window.LC_getDocsSnapshot() : [];
+08310:     if (Array.isArray(docsSource) && docsSource.length) {
+08311:       return docsSource.map(function(d, index){
+08312:         const rawText = lcFixMojibakeText(d.text || "").trim();
+08313:         const rawHtml = lcFixMojibakeText(d.html || "").trim();
+08314: 
+08315:         const isPlaceholder =
+08316:           rawText === "Upload a document to begin editing?" ||
+08317:           rawText === "Upload a document to begin editing?" ||
+08318:           rawHtml.includes("Upload a document to begin editing");
+08319: 
+08320:         if (isPlaceholder) return null;
+08321: 
+08322:         const id = d.doc_id || d.docId || d.document_id || ("doc_" + (index + 1));
+08323:         return {
+08324:           document_id: id,
+08325:           doc_id: id,
+08326:           docId: id,
+08327:           title: lcFixMojibakeText(d.title || d.filename || ("Document " + (index + 1))),
+08328:           filename: lcFixMojibakeText(d.filename || ""),
+08329:           ext: d.ext || ((d.filename || "").match(/\.[^.]+$/)?.[0] || ""),
+08330:           html: rawHtml,
+08331:           text: rawText,
+...
+08389: 
+08390:     return {
+08391:       ok: true,
+08392:       skipped: true,
+08393:       reason: "workspace_id_unavailable",
+08394:     };
+08395:   }
+08396: 
+08397:   if (window.LC_AUTOSAVE_STATE.saving) {
+08398:     return {
+08399:       ok: false,
+08400:       skipped: true,
+08401:       reason: "autosave_already_running"
+08402:     };
+08403:   }
+08404: 
+08405:   window.LC_AUTOSAVE_STATE.saving = true;
+08406:   window.LC_AUTOSAVE_STATE.lastError = null;
+08407: 
+08408:   try {
+08409:     const ws = lcGetAutosaveWorkspaceId();
+08410:     const sessionId = lcGetAutosaveSessionId();
+08411:     const autosaveDocuments = lcGetAutosaveDocumentsSnapshot();
+08412:     const doc = autosaveDocuments[0] || lcGetEditorSnapshot();
+08413: 
+08414:     const payload = {
+08415:       workspace_id: ws,
+08416:       session_id: sessionId,
+08417:       domain: window.LC_CONNECTED_DOMAIN || window.CURRENT_DOMAIN || "",
+08418:       title: window.LC_ACTIVE_SESSION_TITLE || "Autosaved Workspace Session",
+08419:       active_document_id: doc.document_id,
+08420:       documents: autosaveDocuments,
+08421:       imported_urls: lcAutosaveArray(window.IMPORTED_URLS || window.LC_IMPORTED_URLS),
+08422:       draft_topics: lcAutosaveArray(window.DRAFT_TOPICS || window.LC_DRAFT_TOPICS),
+08423:       engine_state: {
+08424:         reason: reason || "manual_autosave",
+08425:         last_engine_run: window.LC_LAST_ENGINE_RUN || null,
+08426:         accepted_links: lcAutosaveArray(window.LC_ACCEPTED_LINKS),
+08427:         rejected_links: lcAutosaveArray(window.LC_REJECTED_LINKS),
+08428:         manual_links: lcAutosaveArray(window.LC_MANUAL_LINKS)
+08429:       },
+08430:       decisions: lcAutosaveArray(window.LC_LINK_DECISIONS)
+08431:     };
+08432: 
+08433:     const res = await fetch("/api/workspace/autosave", {
+08434:       method: "POST",
+08435:       headers: {
+08436:         "Content-Type": "application/json"
+08437:       },
+08438:       body: JSON.stringify(payload)
+08439:     });
+08440: 
+08441:     const data = await res.json();
+08442: 
+
+FILE: backend/server/routes/files.py
+SHA256: ded543bfe049714de5b801250331135db583a4aadc00802c4b14ec6327dabd20
+Relevant references: 36
+...
+00034: 
+00035: 
+00036: router = APIRouter(prefix="/api/files", tags=["files"])
+00037: legacy_router = APIRouter(prefix="/api", tags=["legacy"])
+00038: 
+00039: ALLOWED_EXT = {".docx", ".txt", ".md", ".markdown", ".html", ".htm"}
+00040: 
+00041: BASE_DIR = Path(__file__).resolve().parents[1]  # backend/server
+00042: DATA_DIR = BASE_DIR / "data"
+00043: DOCS_DIR = DATA_DIR / "docs"
+00044: 
+00045: TEXT_LIMIT = 200_000
+00046: 
+00047: # Workspace-level files that must never be deleted by clear_session's
+00048: # uploaded-file sweep. Uploaded documents are stored as "{doc_id}__{name}".
+00049: _WS_PROTECTED_FILES = {"index.json", "work_index.json"}
+00050: 
+00051: 
+00052: def _utc_now_iso() -> str:
+00053:     """Timezone-aware UTC timestamp, formatted with a trailing 'Z'.
+00054: 
+00055:     Replaces deprecated datetime.utcnow() (removed-path in Python 3.12+).
+00056:     """
+00057:     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+00058: 
+00059: 
+00060: def _utc_from_timestamp_iso(ts: float) -> str:
+00061:     return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+00062: 
+00063: 
+00064: # -------------------------
+...
+00577: 
+00578: def _guess_ext(filename: str) -> str:
+00579:     safe_name = _safe_upload_filename(filename)
+00580:     return (Path(safe_name).suffix or "").lower()
+00581: 
+00582: 
+00583: def _strip_tags(s: str) -> str:
+00584:     s = re.sub(r"<[^>]+>", " ", s or "")
+00585:     s = re.sub(r"\s+", " ", s).strip()
+00586:     return s
+00587: 
+00588: 
+00589: # -------------------------
+00590: # Work Folder index (backend ledger)
+00591: # -------------------------
+00592: def _work_index_path(workspace_id: str) -> Path:
+00593:     return _ws_dir(workspace_id) / "work_index.json"
+00594: 
+00595: 
+00596: def _safe_read_work_index(path: Path) -> List[Dict[str, Any]]:
+00597:     if not path.exists():
+00598:         return []
+00599:     try:
+00600:         data = json.loads(path.read_text(encoding="utf-8"))
+00601:         return [x for x in data if isinstance(x, dict)] if isinstance(data, list) else []
+00602:     except Exception:
+00603:         return []
+00604: 
+00605: 
+00606: def _safe_write_work_index(path: Path, items: List[Dict[str, Any]]) -> None:
+00607:     path.parent.mkdir(parents=True, exist_ok=True)
+00608:     tmp = path.with_suffix(".tmp")
+00609:     tmp.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+00610:     os.replace(tmp, path)
+00611: 
+00612: 
+00613: def _work_append(workspace_id: str, entry: Dict[str, Any]) -> None:
+00614:     p = _work_index_path(workspace_id)
+00615:     items = _safe_read_work_index(p)
+00616:     items.append(entry)
+00617:     _safe_write_work_index(p, items)
+00618: 
+00619: 
+00620: # -------------------------
+00621: # Save snapshots
+00622: # -------------------------
+00623: def _snapshot_dir(workspace_id: str) -> Path:
+00624:     p = _ws_dir(workspace_id) / "snapshots"
+00625:     p.mkdir(parents=True, exist_ok=True)
+00626:     return p
+00627: 
+00628: 
+00629: def _safe_write_text(path: Path, content: str) -> None:
+00630:     path.parent.mkdir(parents=True, exist_ok=True)
+00631:     tmp = path.with_suffix(path.suffix + ".tmp")
+00632:     tmp.write_text(content or "", encoding="utf-8")
+00633:     os.replace(tmp, path)
+00634: 
+00635: 
+00636: # -------------------------
+00637: # Preview helpers
+00638: # -------------------------
+00639: def _html_escape(s: str) -> str:
+00640:     return html.escape(s or "", quote=False)
+00641: 
+00642: 
+00643: def _decode_text_bytes(raw: bytes) -> str:
+00644:     try:
+00645:         s = raw.decode("utf-8")
+00646:     except Exception:
+00647:         try:
+...
+00765: 
+00766:     if digest.digest() != hashlib.sha256(raw).digest():
+00767:         raise RuntimeError("Persisted original content mismatch.")
+00768: 
+00769: 
+00770: def _store_and_index(
+00771:     workspace_id: str,
+00772:     file: UploadFile,
+00773:     raw: bytes,
+00774:     *,
+00775:     preview_html: str,
+00776:     preview_text: str,
+00777:     reserved_identity=None,
+00778: ) -> Dict[str, Any]:
+00779: 
+00780:     from backend.server.pipelines.upload_document.uploaded_document_to_uduc_pipeline.upload_intake import (
+00781:         _record_committed_upload_receipt
+00782:     )
+00783: 
+00784:     safe_name = _safe_upload_filename(file.filename)
+00785:     ext = _guess_ext(safe_name)
+00786: 
+00787:     ws_dir = _require_upload_workspace_storage_v1(
+00788:         workspace_id, allow_missing=True
+00789:     )
+00790: 
+00791:     if reserved_identity is None:
+00792:         doc_id = uuid.uuid4().hex
+00793:         stored_name = f"{doc_id}__{safe_name}"
+00794: 
+00795:     else:
+00796:         from backend.server.pipelines.upload_document.preallocated_upload_identity import (
+00797:             PreallocatedUploadIdentity,
+00798:             validate_preallocated_upload_identity,
+00799:         )
+00800: 
+00801:         if not isinstance(
+00802:             reserved_identity, PreallocatedUploadIdentity
+00803:         ):
+00804:             raise ValueError("Reserved upload identity has an invalid type.")
+00805: 
+00806:         validated = validate_preallocated_upload_identity(
+00807:             document_id=reserved_identity.document_id,
+00808:             stored_name=reserved_identity.stored_name,
+00809:             safe_filename=safe_name,
+00810:         )
+00811: 
+...
+00972:         rec["h1_source"] = h1_source
+00973:         rec["h1_error"] = h1_error
+00974:         rec["h1_updated_at"] = _utc_now_iso()
+00975: 
+00976:         _safe_write_index(idxp, items)
+00977: 
+00978:         return rec
+00979: 
+00980: def _rollback_committed_upload(
+00981:     workspace_id: str,
+00982:     doc_id: str,
+00983:     *,
+00984:     expected_stored_name: str,
+00985: ) -> None:
+00986: 
+00987:     from backend.server.pipelines.upload_document.uploaded_document_to_uduc_pipeline.upload_intake import (
+00988:         _require_upload_rollback_authorization_v1
+00989:     )
+00990: 
+00991:     _validate_upload_index_records_v1([{
+00992:         "doc_id": doc_id,
+00993:         "stored_name": expected_stored_name,
+00994:     }])
+00995: 
+00996:     _require_upload_rollback_authorization_v1(
+00997:         workspace_id, doc_id, expected_stored_name
+00998:     )
+00999: 
+01000:     ws_dir = _require_upload_workspace_storage_v1(
+01001:         workspace_id, allow_missing=True
+01002:     )
+...
+01174:     add_imported_urls: List[str] | None = None,
+01175:     add_live_domain_urls: List[str] | None = None,
+01176:     add_upload_ids: List[str] | None = None,
+01177: ) -> Dict[str, Any]:
+01178:     """Block obsolete membership-array mutation."""
+01179:     raise RuntimeError(
+01180:         "Membership-array Active Target Set merging is forbidden. "
+01181:         "Rebuild the canonical set from source target pools."
+01182:     )
+01183: 
+01184: 
+01185: # -------------------------
+01186: # API
+01187: # -------------------------
+01188: 
+01189: @router.post("/upload")
+01190: async def upload_file(
+01191:     workspace_id: str = Query(..., min_length=1),
+01192:     file: UploadFile = File(...),
+01193: ):
+01194:     """
+01195:     Canonical Upload Document API entry point.
+01196: 
+01197:     The HTTP route performs no Pipeline 2 implementation directly.
+01198:     It delegates the upload-intake workflow to the canonical
+01199:     Ingestion and Unified Content Pipeline.
+01200:     """
+01201: 
+01202:     from backend.server.pipelines.upload_document import (
+01203:         run_upload_document,
+01204:     )
+01205:     from backend.server.pipelines.upload_document.uploaded_document_to_uduc_pipeline import (
+01206:         UploadIntakeDependencies,
+01207:     )
+01208: 
+01209:     dependencies = UploadIntakeDependencies(
+01210:         guess_extension=_guess_ext,
+01211:         normalize_workspace_id=_ws,
+01212:         extract_preview=_extract_preview_from_bytes,
+01213:         store_and_index=_store_and_index,
+01214:         rollback_committed_upload=_rollback_committed_upload,
+01215:         workspace_directory=_ws_dir,
+01216:         allowed_extensions=ALLOWED_EXT,
+01217:     )
+01218: 
+01219:     try:
+01220:         # Protected admission remains disabled until integration
+01221:         # regression and an explicit production activation decision.
+01222:         import os
+01223: 
+01224:         protected_enabled = (
+01225:             os.environ.get("LINKCRAFTOR_PROTECTED_UPLOAD_V1")
+01226:             == "enabled-after-certification"
+01227:         )
+01228: 
+01229:         if protected_enabled:
+01230:             from pathlib import Path
+01231: 
+01232:             from backend.server.pipelines.upload_document.pre_storage_content_preparation import (
+01233:                 MAX_PREPARATION_BYTES,
+01234:                 prepare_upload_content_before_commit,
+01235:             )
+01236:             from backend.server.pipelines.upload_document.prepared_upload_reservation import (
+01237:                 reserve_prepared_upload_transaction,
+01238:             )
+01239: 
+01240:             project_root = Path(__file__).resolve().parents[3]
+01241: 
+01242:             if not (
+01243:                 project_root / "backend/server/main.py"
+01244:             ).is_file():
+01245:                 raise RuntimeError(
+01246:                     "Protected upload project root is invalid."
+01247:                 )
+01248: 
+01249:             # Bound the read to the verified preparation size.
+01250:             # The coordinator must receive the original file
+01251:             # starting at byte zero.
+...
+01253:             await file.seek(0)
+01254: 
+01255:             prepared = prepare_upload_content_before_commit(
+01256:                 filename=file.filename,
+01257:                 raw=raw,
+01258:             )
+01259: 
+01260:             normalized_workspace_id = _ws(workspace_id)
+01261: 
+01262:             with reserve_prepared_upload_transaction(
+01263:                 project_root=project_root,
+01264:                 workspace_id=normalized_workspace_id,
+01265:                 normalized_text=prepared.normalized_text,
+01266:                 safe_filename=file.filename,
+01267:             ) as protected_execution:
+01268:                 internal_result = await run_upload_document(
+01269:                     workspace_id=normalized_workspace_id,
+01270:                     file=file,
+01271:                     dependencies=dependencies,
+01272:                     protected_execution=protected_execution,
+01273:                 )
+01274:         else:
+01275:             # Preserve the current HTTP behavior until certification.
+01276:             internal_result = await run_upload_document(
+01277:                 workspace_id=workspace_id,
+01278:                 file=file,
+01279:                 dependencies=dependencies,
+01280:             )
+01281: 
+01282:         if not isinstance(internal_result, dict):
+01283:             raise RuntimeError(
+01284:                 "Upload Document coordinator returned an invalid response."
+01285:             )
+01286: 
+01287:     except HTTPException:
+01288:         # Preserve intentional client-facing FastAPI errors unchanged.
+01289:         raise
+01290: 
+01291:     except Exception:
+01292:         # Keep detailed diagnostics server-side only.
+01293:         print("[UPLOAD_DOCUMENT_INTERNAL_ERROR]")
+01294:         traceback.print_exc()
+01295: 
+01296:         raise HTTPException(
+01297:             status_code=500,
+01298:             detail="Upload processing failed.",
+01299:         ) from None
+01300: 
+01301:     # ------------------------------------------------------------
+01302:     # Canonical PUBLIC upload response boundary.
+01303:     #
+01304:     # The coordinator may retain rich internal pipeline diagnostics,
+01305:     # extraction records, filesystem source paths, UDUC details, etc.
+01306:     # None of those internal structures are returned directly to the
+01307:     # browser.
+01308:     # ------------------------------------------------------------
+...
+01351:             or ""
+01352:         ),
+01353:         "ext": str(
+01354:             internal_result.get("ext")
+01355:             or public_doc.get("ext")
+01356:             or ""
+01357:         ),
+01358:         "text": internal_result.get("text") or "",
+01359:         "html": internal_result.get("html") or "",
+01360:         "is_html": bool(
+01361:             internal_result.get("is_html", False)
+01362:         ),
+01363:         "truncated": bool(
+01364:             internal_result.get("truncated", False)
+01365:         ),
+01366:         "pipeline": "upload_document",
+01367:         "document_id": document_id,
+01368:         "status": str(
+01369:             internal_result.get("status") or ""
+01370:         ),
+01371:         "execution_started": bool(
+01372:             internal_result.get(
+01373:                 "execution_started",
+01374:                 True,
+01375:             )
+01376:         ),
+01377:         "execution_completed": bool(
+01378:             internal_result.get(
+01379:                 "execution_completed",
+01380:                 True,
+01381:             )
+01382:         ),
+01383:         "job_id": None,
+01384:         "processing_status": "not_applicable",
+01385:     }
+01386: 
+01387:     # Coordinator-level failure details may contain internal implementation
+01388:     # information. Expose only a stable, generic public failure message.
+01389:     if public_response["ok"] is not True:
+01390:         public_response["detail"] = (
+01391:             "Upload processing did not complete successfully."
+01392:         )
+01393: 
+01394:     return public_response
+01395: 
+01396: 
+01397: @router.post('/clear_session')
+01398: def clear_file_session(
+01399:     workspace_id: str = Query('ws_betterhealthcheck_com')
+01400: ):
+01401:     import hashlib
+01402:     import uuid
+01403:     from datetime import datetime, timezone
+01404: 
+01405:     from backend.server.stores.rebuild_governance import (
+01406:         rebuild_queue_transaction_lock,
+01407:         load_session_clear_intent_v1,
+01408:         save_session_clear_intent_v1,
+01409:         submit_session_clear_rebuild_locked_v1,
+01410:     )
+01411: 
+01412:     from backend.server.stores.active_phrase_set_store import (
+01413:         active_phrase_membership_transaction_v1,
+...
+01418:     ws_norm = _ws(workspace_id)
+01419: 
+01420:     removed_files = []
+01421:     errors = []
+01422: 
+01423:     cleared = {
+01424:         'upload_struct': False,
+01425:         'upload_phrase_index': False,
+01426:         'upload_phrase_pool': False,
+01427:         'document_index': False,
+01428:         'active_document_ids': False,
+01429:         'canonical_active_target_set_rebuilt': False,
+01430:     }
+01431: 
+01432:     preserved = [
+01433:         'work_index',
+01434:         'snapshots',
+01435:         'draft_intelligence',
+01436:         'imported_urls',
+01437:         'live_domain_intelligence',
+01438:         'original_uploaded_files',
+01439:         'authoritative_document_index',
+01440:         'canonical_uploaded_documents',
+01441:         'source_lifecycle_governance',
+01442:         'historical_upload_phrase_index',
+01443:         'historical_upload_phrase_pool',
+01444:         'historical_upload_generation',
+01445:     ]
+01446: 
+01447:     artifact = (
+01448:         BASE_DIR / 'data' / f'upload_struct_{ws_norm}.json'
+...
+01726:     except Exception as exc:
+01727: 
+01728:         print(
+01729:             '[SESSION_CLEAR_COORDINATION_ERROR]',
+01730:             repr(exc)
+01731:         )
+01732: 
+01733:         errors.append({
+01734:             'operation': 'session_clear',
+01735:             'code': 'SESSION_CLEAR_COORDINATION_FAILED',
+01736:         })
+01737: 
+01738:     return response()
+01739: 
+01740: 
+01741: @router.get("/list")
+01742: def list_files(workspace_id: str = Query("ws_betterhealthcheck_com")):
+01743:     ws_norm = _ws(workspace_id)
+01744:     items = _safe_read_index(_index_path(ws_norm))
+01745:     items.sort(key=lambda x: x.get("uploaded_at", ""), reverse=True)
+01746: 
+01747:     out = []
+01748:     for it in items:
+01749:         if not isinstance(it, dict):
+01750:             continue
+01751:         out.append(
+01752:             {
+01753:                 "doc_id": it.get("doc_id"),
+01754:                 "filename": it.get("filename"),
+01755:                 "stored_name": it.get("stored_name"),
+01756:                 "uploaded_at": it.get("uploaded_at"),
+01757:                 "h1": it.get("h1") or "",
+01758:                 "h1_source": it.get("h1_source") or "",
+01759:                 "h1_error": it.get("h1_error") or "",
+01760:             }
+01761:         )
+01762: 
+01763:     return {"ok": True, "workspace_id": ws_norm, "items": out}
+01764: 
+01765: 
+01766: @router.get("/h1s")
+01767: def list_h1s(workspace_id: str = Query("ws_betterhealthcheck_com")):
+01768:     ws_norm = _ws(workspace_id)
+01769:     items = _safe_read_index(_index_path(ws_norm))
+01770: 
+01771:     h1s: List[str] = []
+01772:     seen: set[str] = set()
+01773: 
+01774:     for it in items:
+01775:         if not isinstance(it, dict):
+01776:             continue
+01777:         h = str(it.get("h1") or "").strip()
+01778:         if not h:
+01779:             continue
+01780:         if h in seen:
+01781:             continue
+...
+01802:         return {
+01803:             "ok": True,
+01804:             "workspace_id": ws,
+01805:             "workspaceId": ws,
+01806:             "exists": canonical_active_target_set_path(ws).exists(),
+01807:             "active_target_set": data,
+01808:         }
+01809: 
+01810:     except Exception as e:
+01811:         return {
+01812:             "ok": False,
+01813:             "error": str(e),
+01814:         }
+01815: 
+01816: 
+01817: @router.post("/active_target_set/save")
+01818: async def save_active_target_set_api(
+01819:     payload: Dict[str, Any] = Body(...),
+01820: ):
+01821:     workspace_id = _ws(
+01822:         str(
+01823:             payload.get("workspace_id")
+01824:             or "ws_betterhealthcheck_com"
+01825:         )
+01826:     )
+01827: 
+01828:     raise HTTPException(
+01829:         status_code=409,
+01830:         detail={
+01831:             "error": (
+01832:                 "membership_only_active_target_set_write_forbidden"
+01833:             ),
+01834:             "workspace_id": workspace_id,
+01835:             "message": (
+01836:                 "The canonical Active Target Set cannot be "
+01837:                 "saved from membership arrays. Rebuild it "
+01838:                 "from the source target pools."
+01839:             ),
+01840:         },
+01841:     )
+01842: 
+01843: 
+01844: @router.post("/reindex_h1s")
+01845: def reindex_h1s(workspace_id: str=Query("ws_betterhealthcheck_com")):
+01846: 
+01847:     ws_norm = _ws(workspace_id)
+01848:     idx_path = _index_path(ws_norm)
+01849: 
+01850:     errors = []
+01851:     updated = 0
+01852:     with_h1 = 0
+01853: 
+01854:     with _index_lock(idx_path):
+01855: 
+01856:         entries = _strict_read_index_for_update(idx_path)
+01857: 
+01858:         resolved = []
+01859: 
+...
+02118:     except (OSError, RuntimeError):
+02119:         raise HTTPException(
+02120:             status_code=409,
+02121:             detail="original_file_resolution_failed",
+02122:         ) from None
+02123: 
+02124:     if resolved_candidate.parent != resolved_workspace:
+02125:         raise HTTPException(
+02126:             status_code=403,
+02127:             detail="original_file_workspace_boundary_violation",
+02128:         )
+02129: 
+02130:     return resolved_candidate
+02131: 
+02132: 
+02133: @router.get("/docx_style_debug")
+02134: def docx_style_debug(
+02135:     workspace_id: str = Query("ws_betterhealthcheck_com"),
+02136:     doc_id: str = Query(...),
+02137:     limit: int = Query(40, ge=1, le=200),
+02138: ):
+02139:     ws_norm = _ws(workspace_id)
+02140: 
+02141:     items = _safe_read_index(_index_path(ws_norm))
+02142:     hit = next((x for x in items if x.get("doc_id") == doc_id), None)
+02143:     if not hit:
+02144:         raise HTTPException(status_code=404, detail="doc_id not found")
+02145: 
+02146:     ext = str(hit.get("ext") or "").lower()
+02147:     if ext != ".docx":
+02148:         raise HTTPException(status_code=400, detail="docx_only")
+...
+02171:         try:
+02172:             style_name = (para.style.name or "").strip()
+02173:         except Exception:
+02174:             style_name = ""
+02175:         out.append({"i": i, "style": style_name, "text": txt[:200]})
+02176: 
+02177:     return {
+02178:         "ok": True,
+02179:         "workspace_id": ws_norm,
+02180:         "doc_id": doc_id,
+02181:         "filename": hit.get("filename"),
+02182:         "items": out,
+02183:     }
+02184: 
+02185: 
+02186: @router.post("/save")
+02187: async def save_doc(
+02188:     workspace_id: str = Query("ws_betterhealthcheck_com"),
+02189:     doc_id: str = Query(...),
+02190:     payload: Dict[str, Any] = Body(default_factory=dict),
+02191: ):
+02192:     ws_norm = _ws(workspace_id)
+02193: 
+02194:     doc_id = (doc_id or "").strip()
+02195:     if not doc_id:
+02196:         raise HTTPException(status_code=400, detail="doc_id is required")
+02197: 
+02198:     items = _safe_read_index(_index_path(ws_norm))
+02199:     hit = next((x for x in items if x.get("doc_id") == doc_id), None)
+02200:     if not hit:
+02201:         raise HTTPException(status_code=404, detail="doc_id not found")
+02202: 
+02203:     html_in = str((payload or {}).get("html") or "").strip()
+02204:     text_in = str((payload or {}).get("text") or "")
+02205: 
+02206:     if not html_in:
+02207:         raise HTTPException(status_code=400, detail="html is required")
+02208: 
+02209:     ts_compact = _utc_now_iso().replace(":", "").replace("-", "")
+02210:     snap_name = f"{doc_id}__{ts_compact}.html"
+02211:     snap_path = _snapshot_dir(ws_norm) / snap_name
+02212:     _safe_write_text(snap_path, html_in)
+02213: 
+02214:     ext = str(hit.get("ext") or "").lower()
+02215:     updated_rec = _update_index_h1(ws_norm, doc_id, ext=ext, html_in=html_in, text_in=text_in)
+02216: 
+02217:     return {
+02218:         "ok": True,
+02219:         "workspace_id": ws_norm,
+02220:         "doc_id": doc_id,
+02221:         "snapshot": snap_name,
+02222:         "h1": (updated_rec.get("h1") if isinstance(updated_rec, dict) else ""),
+02223:         "h1_source": (updated_rec.get("h1_source") if isinstance(updated_rec, dict) else ""),
+02224:         "h1_error": (updated_rec.get("h1_error") if isinstance(updated_rec, dict) else ""),
+02225:     }
+02226: 
+02227: 
+02228: @router.get("/get")
+02229: def get_file(workspace_id: str = Query("ws_betterhealthcheck_com"), doc_id: str = Query(...)):
+02230:     ws_norm = _ws(workspace_id)
+02231: 
+02232:     doc_id = (doc_id or "").strip()
+02233:     if not doc_id:
+02234:         raise HTTPException(status_code=400, detail="doc_id is required")
+02235: 
+02236:     items = _safe_read_index(_index_path(ws_norm))
+02237:     hit = next((x for x in items if x.get("doc_id") == doc_id), None)
+02238:     if not hit:
+02239:         raise HTTPException(status_code=404, detail="doc_id not found")
+02240: 
+02241:     path = _resolve_indexed_original_file_v1(
+02242:         workspace_id=ws_norm,
+02243:         document_id=doc_id,
+02244:         record=hit,
+02245:         index_records=items,
+02246:     )
+02247: 
+02248:     return FileResponse(
+02249:         str(path),
+02250:         filename=hit.get("filename") or "document",
+02251:         media_type=hit.get("content_type") or "application/octet-stream",
+02252:     )
+02253: 
+02254: 
+02255: @router.get("/preview")
+02256: def preview_file(workspace_id: str = Query("ws_betterhealthcheck_com"), doc_id: str = Query(...)):
+02257:     ws_norm = _ws(workspace_id)
+02258: 
+02259:     doc_id = (doc_id or "").strip()
+02260:     if not doc_id:
+02261:         raise HTTPException(status_code=400, detail="doc_id is required")
+02262: 
+02263:     items = _safe_read_index(_index_path(ws_norm))
+02264:     hit = next((x for x in items if x.get("doc_id") == doc_id), None)
+02265:     if not hit:
+02266:         raise HTTPException(status_code=404, detail="doc_id not found")
+02267: 
+02268:     path = _resolve_indexed_original_file_v1(
+02269:         workspace_id=ws_norm,
+02270:         document_id=doc_id,
+
+FILE: frontend/public/index.html
+SHA256: e4fcd4e62cd514d4f4a39def38882835d6038fd141f459e15eb4023735359270
+Relevant references: 17
+...
+02590:   border-color:#c7d2fe;
+02591:   background:#eef2ff;
+02592: }
+02593: 
+02594: /*
+02595:  * Preview mode:
+02596:  * toolbar hidden and editor body displayed without editing affordances.
+02597:  */
+02598: .editor-shell.lc-editor-preview-mode #toolbar{
+02599:   display:none !important;
+02600: }
+02601: 
+02602: .editor-shell.lc-editor-preview-mode [contenteditable="false"]{
+02603:   cursor:default;
+02604:   outline:none !important;
+02605: }
+02606: 
+02607: /*
+02608:  * Width toggle:
+02609:  * permits the editor shell to occupy the full available content width.
+02610:  */
+02611: .editor-shell.lc-editor-wide-mode{
+02612:   width:100% !important;
+02613:   max-width:none !important;
+02614: }
+02615: 
+02616: .editor-shell.lc-editor-wide-mode .doc-content,
+02617: .editor-shell.lc-editor-wide-mode [contenteditable="true"],
+02618: .editor-shell.lc-editor-wide-mode [contenteditable="false"]{
+02619:   max-width:none !important;
+02620: }
+02621: 
+02622: /*
+02623:  * Native fullscreen appearance.
+02624:  */
+02625: .editor-shell:fullscreen{
+02626:   width:100%;
+02627:   height:100%;
+02628:   max-width:none;
+02629:   margin:0;
+02630:   overflow:auto;
+...
+03225: </svg></button>
+03226:       </div>
+03227: 
+03228:       <div class="editor">
+03229:         <div id="playbookBanner" aria-live="polite">
+03230:           Low yield detected
+03231:           <button id="btnTopicGap" class="ghost" style="margin-left:8px;color:#fff;" type="button">Topic Gap Filler</button>
+03232:         </div>
+03233: 
+03234:         <div
+03235:           id="doc-content"
+03236:           class="doc-content"
+03237:           contenteditable="true"
+03238:           aria-label="Editable document area"
+03239:         >Upload a document to begin editing…</div>
+03240:       </div>
+03241: 
+03242:       <div style="height:38px;display:flex;align-items:center;gap:26px;padding:0 30px;background:#fff;border-top:1px solid #dbe3ef;color:#334155;font-size:12px;">
+03243:         <span><span class="dot" style="background:var(--kw-strong-br);"></span>Strong Internal</span>
+03244:         <span><span class="dot" style="background:var(--kw-opt-br);"></span>Semantic (Optional)</span>
+03245:         <span><span class="dot" style="background:var(--kw-ex-br);"></span>External</span>
+03246:         <span><span class="dot" style="background:var(--kw-applied);"></span>Applied Link</span>
+03247:         <span><span class="dot" style="background:var(--kw-bucket);"></span>Bucket - Internal</span>
+03248:         <span><span class="dot" style="background:#0f172a;"></span>Bucket - External</span>
+03249:       </div>
+...
+03363:         </div>
+03364: 
+03365:         <div class="sidebar-stack">
+03366:           <div class="card">
+03367:             <h3>Stopwords</h3>
+03368:             <p style="margin:6px 0 8px 0;font-size:12px;color:#6b7280;">
+03369:               One per line or separated by commas.
+03370:             </p>
+03371: 
+03372:             <textarea id="stopwordsBox" rows="6" style="width:100%;font-family:monospace;font-size:12px;padding:6px;"></textarea>
+03373: 
+03374:             <div style="display:flex;gap:8px;margin-top:8px;">
+03375:               <button id="saveStopwords" class="btn-ghost" type="button">Save</button>
+03376:               <button id="resetStopwords" class="btn-ghost" type="button">Reset to defaults</button>
+03377:             </div>
+03378: 
+03379:             <div id="stopwordsToast" style="font-size:12px;color:#10b981;margin-top:6px;"></div>
+03380:           </div>
+03381: 
+03382:           <div class="card">
+03383:             <h3>Keyword Buckets</h3>
+03384:             <p style="margin:6px 0 8px 0;font-size:12px;color:#6b7280;">
+03385:               Optional: add words or phrases. Buckets influence the engine ranking.
+03386:             </p>
+03387: 
+...
+04244:   const TITLE_ID = "editorDocumentTitle";
+04245:   const WORD_COUNT_ID = "editorWordCount";
+04246:   const STATUS_ID = "editorSaveStatus";
+04247:   const STATUS_TEXT_ID = "editorSaveStatusText";
+04248: 
+04249:   let editingTimer = null;
+04250:   let lastTitle = "";
+04251:   let lastWordCount = -1;
+04252: 
+04253:   function getEditorContentElement() {
+04254:     return (
+04255:       document.getElementById("doc-content") ||
+04256:       document.querySelector(".doc-content[contenteditable]") ||
+04257:       document.querySelector(".doc-content") ||
+04258:       document.querySelector("[contenteditable='true']")
+04259:     );
+04260:   }
+04261: 
+04262:   function getCurrentDocument() {
+04263:     try {
+04264:       if (
+04265:         typeof docs !== "undefined" &&
+04266:         Array.isArray(docs) &&
+04267:         typeof currentIndex !== "undefined" &&
+04268:         Number.isInteger(Number(currentIndex)) &&
+04269:         docs[Number(currentIndex)]
+04270:       ) {
+...
+04474: 
+04475: <script>
+04476: /* LC_EDITOR_HEADER_CONTROLS_RUNTIME_V1 */
+04477: (function () {
+04478:   "use strict";
+04479: 
+04480:   const PREVIEW_BUTTON_ID = "btnEditorPreview";
+04481:   const PREVIEW_TEXT_ID = "editorPreviewButtonText";
+04482:   const LAYOUT_BUTTON_ID = "btnEditorLayout";
+04483:   const FOCUS_BUTTON_ID = "btnEditorFocus";
+04484: 
+04485:   let previewMode = false;
+04486:   let previousContentEditable = null;
+04487: 
+04488:   function getEditorShell() {
+04489:     return (
+04490:       document.querySelector("section.editor-shell") ||
+04491:       document.querySelector(".editor-shell")
+04492:     );
+04493:   }
+04494: 
+04495:   function getEditorBody() {
+04496:     return (
+04497:       document.getElementById("doc-content") ||
+04498:       document.querySelector(".doc-content[contenteditable]") ||
+04499:       document.querySelector(".doc-content") ||
+04500:       document.querySelector("[contenteditable='true']") ||
+04501:       document.querySelector("[contenteditable='false']")
+04502:     );
+04503:   }
+04504: 
+04505:   function setPreviewMode(enabled) {
+04506:     const shell = getEditorShell();
+04507:     const editor = getEditorBody();
+04508:     const button = document.getElementById(PREVIEW_BUTTON_ID);
+04509:     const text = document.getElementById(PREVIEW_TEXT_ID);
+04510: 
+04511:     if (!shell || !editor || !button || !text) {
+04512:       return;
+04513:     }
+04514: 
+04515:     previewMode = Boolean(enabled);
+04516: 
+04517:     if (previewMode) {
+04518:       previousContentEditable = editor.getAttribute("contenteditable");
+04519: 
+04520:       shell.classList.add("lc-editor-preview-mode");
+04521:       editor.setAttribute("contenteditable", "false");
+04522: 
+04523:       button.setAttribute("aria-pressed", "true");
+04524:       button.title = "Return to editor";
+04525:       text.textContent = "Edit";
+04526:     } else {
+04527:       shell.classList.remove("lc-editor-preview-mode");
+04528: 
+04529:       if (previousContentEditable === null) {
+04530:         editor.removeAttribute("contenteditable");
+04531:       } else {
+04532:         editor.setAttribute(
+04533:           "contenteditable",
+04534:           previousContentEditable
+04535:         );
+04536:       }
+04537: 
+04538:       button.setAttribute("aria-pressed", "false");
+04539:       button.title = "Preview document";
+04540:       text.textContent = "Preview";
+04541:     }
+04542:   }
+04543: 
+04544:   function toggleEditorWidth() {
+04545:     const shell = getEditorShell();
+04546:     const button = document.getElementById(LAYOUT_BUTTON_ID);
+
+===========================================================================
+12.1.2 - EXISTING LINKING DECISION PERSISTENCE
+===========================================================================
+
+FILE: frontend/public/assets/js/app.js
+SHA256: ce5a3a8741e8254fdd34c322dc5ee0cacb5260c02c006bbe76a117578e17cb58
+Relevant references: 31
+...
+00110:   (typeof window !== "undefined" && window.LINKCRAFTOR_API_BASE)
+00111:     ? String(window.LINKCRAFTOR_API_BASE).replace(/\/+$/, "")
+00112:     : "";
+00113: 
+00114: function getCurrentWorkspaceId(fallback = "default") {
+00115:   return String(
+00116:     window.LINKCRAFTOR_WORKSPACE_ID ||
+00117:     window.LC_WORKSPACE_ID ||
+00118:     localStorage.getItem("lc_workspace_id") ||
+00119:     localStorage.getItem("workspace_id") ||
+00120:     fallback
+00121:   ).trim();
+00122: }
+00123: 
+00124: // =====================================================
+00125: // Layer 1.3 Ã¢â‚¬â€œ UI Ã¢â€ â€™ Decision Ingestion (canonical Layer 0)
+00126: // Endpoint: POST /api/engine/decision
+00127: // =====================================================
+00128: const API_DECISION = "/api/engine/decision";
+00129: 
+00130: 
+00131: 
+00132: async function emitDecision(eventType, phraseCtx, candidate, meta){
+00133:   try{
+00134:     const ws = String(
+00135:       (phraseCtx && phraseCtx.workspaceId) ||
+00136:       window.LC_WORKSPACE_ID ||
+00137:       window.CURRENT_WORKSPACE_ID ||
+00138:       getCurrentWorkspaceId("")
+00139:     ).trim();
+00140: const doc = String((phraseCtx && phraseCtx.docId) || window.LC_ACTIVE_DOC_ID || "doc_demo_001").trim();
+00141: const user = String(window.LC_USER_ID || "bernard").trim();
+00142: 
+00143: const decisionPayload = {
+00144:   phraseText: String(phraseCtx?.phraseText || phraseCtx?.phrase || "").trim(),
+00145:   targetId: String(candidate?.id || candidate?.topicId || "").trim(),
+00146:   title: String(candidate?.title || "").trim(),
+00147:   url: String(candidate?.url || "").trim()
+00148: };
+00149: 
+00150: const payload = {
+...
+00153:   userId: user,
+00154:   docId: doc,
+00155:   eventType,
+00156: 
+00157:   // required by feedback aggregator
+00158:   payload: decisionPayload,
+00159: 
+00160:   // diagnostic/debug context
+00161:   phraseCtx: phraseCtx || {},
+00162:   candidate: candidate || {},
+00163:   meta: {
+00164:     ts: Date.now(),
+00165:     ui: "editor",
+00166:     ...(meta || {})
+00167:   }
+00168: };
+00169: 
+00170: 
+00171:     const res = await fetch(`${API_BASE}${API_DECISION}`, {
+00172:       method: "POST",
+00173:       headers: { "Content-Type": "application/json" },
+00174:       body: JSON.stringify(payload)
+00175:     });
+00176: 
+00177:     const data = await res.json().catch(() => ({}));
+00178:     if (!res.ok) {
+00179:       console.warn("[DECISION] failed", res.status, data);
+00180:       return { ok:false, status:res.status, data };
+00181:     }
+00182: 
+00183:     console.log("[DECISION] ok", eventType, data);
+00184:     return { ok:true, data };
+00185:   }catch(err){
+00186:     console.warn("[DECISION] error", err);
+00187:     return { ok:false, error:String(err) };
+00188:   }
+00189: }
+...
+02026: /* ==========================================================================
+02027:    DOC CODE + PERSIST
+02028:    ========================================================================== */
+02029: function generateDocCode(existing = new Set()){
+02030:   const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+02031:   function randCode(){ let out=""; for (let i=0;i<4;i++) out += chars[Math.floor(Math.random()*chars.length)]; return out; }
+02032:   let code = randCode(), guard = 0;
+02033:   while (existing.has(code) && guard < 1000){ code = randCode(); guard++; }
+02034:   return code;
+02035: }
+02036: function getOrAssignCode(d){
+02037:   const codes = new Set(docs.filter(x=>x && x.docCode).map(x=>String(x.docCode).toUpperCase()));
+02038:   if (!d.docCode || !/^[A-Z0-9]{4}$/.test(String(d.docCode).toUpperCase())){
+02039:     d.docCode = generateDocCode(codes);
+02040:   } else { d.docCode = String(d.docCode).toUpperCase().slice(0,4); }
+02041:   return d.docCode;
+02042: }
+02043: function loadLinkedSet(){ try { const raw = localStorage.getItem(IL_LINKED_SET_KEY); LINKED_SET = new Set(raw ? JSON.parse(raw) : []); } catch { LINKED_SET = new Set(); } }
+02044: function saveLinkedSet(){ try { localStorage.setItem(IL_LINKED_SET_KEY, JSON.stringify(Array.from(LINKED_SET))); } catch {} }
+02045: function loadRejectedSet(){ try { const raw = localStorage.getItem(IL_REJECTED_SET_KEY); window.REJECTED_SET = new Set(raw ? JSON.parse(raw) : []); } catch { window.REJECTED_SET = new Set(); } }
+02046: function saveRejectedSet(){ try { localStorage.setItem(IL_REJECTED_SET_KEY, JSON.stringify(Array.from(window.REJECTED_SET||[]))); } catch {} }
+02047: 
+02048: /* === Rejection helpers (scoped) === */
+02049: function rejectedKey(type, phrase){ return `${type}:${norm(phrase)}`; }
+02050: function isRejected(type, phrase){
+02051:   window.REJECTED_SET = window.REJECTED_SET || new Set();
+02052:   return window.REJECTED_SET.has(rejectedKey(type, phrase));
+02053: }
+02054: function rejectPhrase(phrase, type="engine"){
+02055:   const p = norm(phrase);
+02056:   window.REJECTED_SET = window.REJECTED_SET || new Set();
+02057:   window.REJECTED_SET.add(rejectedKey(type, p));
+02058:   saveRejectedSet();
+02059: }
+02060: 
+02061: // Cache scraped sitemap content in memory (not persisted yet)
+02062: function registerSitemapContent(pages = []) {
+...
+02947:   .trim();
+02948: 
+02949:     a.className = (mark.className || "") + " lc-underlined";
+02950:     a.setAttribute("data-lc", "1"); // optional tracking flag
+02951: 
+02952:     // Preserve some metadata on the <a> if useful
+02953:     if (kind) a.dataset.kind = kind;
+02954:     if (strength) a.dataset.strength = strength;
+02955:     if (topicId) a.dataset.topicId = topicId;
+02956:     if (title) {
+02957:       a.title = title;
+02958:       a.dataset.title = title;
+02959:     }
+02960:     if (urlAttr && !a.dataset.url) a.dataset.url = urlAttr;
+02961:     if (confidence) a.dataset.runtimeNormalizedScore = String(confidence);
+02962: 
+02963:     mark.replaceWith(a);
+02964: 
+02965:     // Save applied state + emit LINK_SUGGESTION_ACCEPTED
+02966:     try {
+02967:       rememberAppliedLink(phrase, topicId, href, title, kind);
+02968:     } catch (e) {
+02969:       console.warn("[BulkApply] rememberAppliedLink failed", e);
+02970:     }
+02971: 
+02972:     applied++;
+02973: 
+02974:     console.log(
+02975:       `[BulkApply] MARK #${i}: APPLY Ã¢â‚¬â€ href="${href}", text="${text}"`
+02976:     );
+02977:   }
+02978: 
+02979:   console.log(
+02980:     "[BulkApply] SUMMARY (container) Ã¢â‚¬â€ applied=%d, skippedNoHref=%d, skippedNoText=%d",
+02981:     applied,
+02982:     skippedNoHref,
+02983:     skippedNoText
+02984:   );
+02985: 
+02986:   return { applied, skippedNoHref, skippedNoText };
+02987: }
+...
+03116: 
+03117: async function handleBulkApplyAllClick() {
+03118:   console.log("[BulkApply] Button clicked");
+03119: 
+03120:   const currentMarks = viewerEl
+03121:     ? viewerEl.querySelectorAll("mark.kwd, mark.kwd-strong, mark.kwd-optional, mark.kwd-int, mark.kwd-sem").length
+03122:     : 0;
+03123: 
+03124:   if (viewerEl && currentMarks > 0) {
+03125:     console.log("[BulkApply] Applying current document marks:", currentMarks);
+03126:     const stats = await bulkApplyInContainer(viewerEl);
+03127: 
+03128:     try { underlineLinkedPhrases?.(); } catch {}
+03129:     try { highlightBucketKeywords?.(); } catch {}
+03130:     try { updateHighlightBadge?.(); } catch {}
+03131:     try { rebuildEngineHighlightsPanel?.(); } catch {}
+03132:     try { rebuildLinkedPhrasesList?.(); } catch {}
+03133:     try { LR_rebuild?.(); } catch {}
+03134:     try { saveLinkedSet?.(); } catch {}
+03135: 
+03136:     console.log("[BulkApply] Current document applied:", stats);
+03137:     return stats;
+03138:   }
+03139: 
+03140:   console.log("[BulkApplyAll] No current marks found; falling back to all-doc bulk apply.");
+03141:   const stats = await bulkApplyAllDocs();
+03142: 
+03143:   try { underlineLinkedPhrases?.(); } catch {}
+03144:   try { highlightBucketKeywords?.(); } catch {}
+03145:   try { updateHighlightBadge?.(); } catch {}
+03146:   try { rebuildEngineHighlightsPanel?.(); } catch {}
+03147: 
+03148:   return stats;
+03149: }
+03150: 
+03151: // If you only have ONE bulk apply button (btnBulkApply), this will make
+03152: // that button run "bulk apply across ALL docs".
+...
+04436:     }
+04437: 
+04438:     applyingAll = false;
+04439:     showToast(
+04440:       errorBox,
+04441:       `Apply All (all docs) Ã¢â‚¬â€ total added ${totalAdded}.`,
+04442:       2300
+04443:     );
+04444:     updateHighlightBadge();
+04445:     rebuildEngineHighlightsPanel();
+04446:     rebuildRejectionsPanel();
+04447:   }
+04448: }
+04449: 
+04450: 
+04451: // ---------------------------------------------------------------------------
+04452: // Bulk apply helpers (current doc)
+04453: // ---------------------------------------------------------------------------
+04454: function rememberAppliedLink(phrase, topicId, url, title, kind) {
+04455:   console.log("[DecisionDebug] rememberAppliedLink called", {
+04456:     phrase,
+04457:     topicId,
+04458:     url,
+04459:     title,
+04460:     kind
+04461:   });
+04462:   const pNorm = norm(phrase);
+04463:   const key = `${pNorm}|${topicId || ""}|${url || ""}`;
+04464: 
+04465:   // Ensure globals exist
+04466:   if (!window.LINKED_SET) window.LINKED_SET = new Set();
+04467:   if (!window.LINKED_MAP) window.LINKED_MAP = new Map();
+04468:   if (!Array.isArray(window.APPLIED_LINKS)) window.APPLIED_LINKS = [];
+04469: 
+04470:   LINKED_SET.add(pNorm);
+04471:   LINKED_MAP.set(pNorm, { phrase, topicId, url, title, kind });
+04472: 
+04473:   if (!rememberAppliedLink._seen) rememberAppliedLink._seen = new Set();
+04474:   if (!rememberAppliedLink._seen.has(key)) {
+04475:     rememberAppliedLink._seen.add(key);
+04476:     APPLIED_LINKS.push({ phrase, topicId, url, title, kind });
+04477: 
+04478:     // Decision memory: only save ACCEPTED after a link is actually applied.
+04479:     try {
+04480:       const workspaceId =
+04481:         window.LC_WORKSPACE_ID ||
+04482:         window.CURRENT_WORKSPACE_ID ||
+04483:         getCurrentWorkspaceId("");
+04484:       const docId =
+04485:         (window.LC_ACTIVE_DOC_ID || null) ||
+04486:         (docs && currentIndex >= 0 && docs[currentIndex]
+04487:           ? (docs[currentIndex].doc_id || docs[currentIndex].docId || null)
+04488:           : null);
+04489: 
+04490:       const phraseCtx = {
+04491:         workspaceId,
+04492:         docId,
+04493:         phraseText: phrase,
+04494:         sectionType: "BODY",
+04495:         intent: "INFO",
+04496:         entities: []
+04497:       };
+04498: 
+04499:       const candidate = {
+04500:         id: topicId || "",
+04501:         title: title || phrase,
+04502:         url: url || "",
+04503:         sourceType: kind || "applied",
+04504:         isExternal: kind === "external",
+04505:         entities: []
+04506:       };
+04507: 
+04508:       if (typeof emitDecision === "function") {
+04509:         emitDecision("LINK_SUGGESTION_ACCEPTED", phraseCtx, candidate, {
+04510:           uiControl: "apply-link",
+04511:           kind,
+04512:           source: "rememberAppliedLink"
+04513:         }).catch(e => console.warn("[Decision] accepted emit failed", e));
+04514: 
+04515:         try {
+04516:           window.LC_ACCEPTED_LINKS = window.LC_ACCEPTED_LINKS || [];
+04517:           window.LC_ACCEPTED_LINKS.push({
+04518:             phrase,
+04519:             topicId,
+04520:             url,
+04521:             title,
+04522:             kind,
+04523:             accepted_at: new Date().toISOString()
+04524:           });
+04525: 
+04526:           if (typeof window.lcAutosaveWorkspaceSession === "function") {
+04527:             window.lcAutosaveWorkspaceSession("after_accept_link")
+04528:               .then(function(result){
+04529:                 if (result && result.ok) {
+04530:                   window.lcSetAutosaveStatus?.("saved");
+04531:                 } else {
+04532:                   window.lcSetAutosaveStatus?.("error", result);
+04533:                 }
+04534:               })
+04535:               .catch(function(err){
+...
+04547:     }
+04548:   }
+04549: }
+04550: 
+04551: /**
+04552:  * Auto-apply all engine suggestions in the CURRENT doc.
+04553:  * Includes strong, optional, and external suggestions.
+04554:  */
+04555: function autoApplyMarksInCurrentDoc() {
+04556:   if (!viewerEl) return 0;
+04557: 
+04558:   // Use the real anchor-insertion engine.
+04559:   // This converts <mark> suggestions into actual <a href="..."> links.
+04560:   if (typeof bulkApplyInContainer === "function") {
+04561:     bulkApplyInContainer(viewerEl)
+04562:       .then((stats) => {
+04563:         try { rebuildLinkedPhrasesList?.(); } catch {}
+04564:         try { LR_rebuild?.(); } catch {}
+04565:         try { saveLinkedSet?.(); } catch {}
+04566:         try { updateHighlightBadge?.(); } catch {}
+04567:         try { rebuildEngineHighlightsPanel?.(); } catch {}
+04568: 
+04569:         console.log("[ApplyLink] autoApplyMarksInCurrentDoc applied:", stats);
+04570:       })
+04571:       .catch((e) => console.warn("[ApplyLink] bulkApplyInContainer failed", e));
+04572: 
+04573:     return 1;
+04574:   }
+04575: 
+04576:   console.warn("[ApplyLink] bulkApplyInContainer not available");
+04577:   return 0;
+04578: }
+04579: 
+04580: 
+04581: /* ==========================================================================
+04582:    RESET LINKED PHRASES
+04583:    ========================================================================== */
+04584: const btnResetLinked = $("btnResetLinked");
+04585: const resetLinkedToast = $("resetLinkedToast");
+04586: btnResetLinked?.addEventListener("click", () => {
+04587:   LINKED_SET = new Set();
+04588:   LINKED_MAP = new Map();
+04589:   APPLIED_LINKS = [];
+04590:   saveLinkedSet();
+04591:   window.REJECTED_SET = new Set();
+04592:   saveRejectedSet();
+04593: 
+04594:   if (viewerEl) {
+04595:     const uds = Array.from(viewerEl.querySelectorAll(".lc-underlined"));
+04596:     for (const u of uds) {
+04597:       const tx = u.textContent || "";
+04598:       u.parentNode.replaceChild(document.createTextNode(tx), u);
+04599:     }
+04600:     viewerEl
+04601:       .querySelectorAll("mark.kwd, mark.kwd-int, mark.kwd-ext, mark.kwd-sem")
+04602:       .forEach(m => {
+04603:         const core = m.querySelector?.(".kw-core");
+04604:         const t = document.createTextNode((core?.textContent ?? m.textContent) || "");
+04605:         m.parentNode.replaceChild(t, m);
+04606:       });
+04607:   }
+04608: 
+...
+05812:     }
+05813:   }
+05814: 
+05815:   btnAutoLinkMain && (btnAutoLinkMain.disabled = false);
+05816: 
+05817:   // IL modal wiring (entity-aware, content-aware compatible)
+05818:   initILModal({
+05819:     root: document,
+05820:     getViewerEl,
+05821:     computeFinalUrl,
+05822:     slugifyHeading,
+05823:     findEngineSuggestionsForPhrase,
+05824:     rejectPhrase,
+05825:     unwrapMark,
+05826:     underlineLinkedPhrases,
+05827:     highlightBucketKeywords,
+05828:     updateHighlightBadge,
+05829:     rebuildEngineHighlightsPanel,
+05830:     saveLinkedSet,
+05831:     state: {
+05832:       LINKED_SET,
+05833:       LINKED_MAP,
+05834:       APPLIED_LINKS,
+05835:       setCurrentMark,
+05836:       setCurrentPhrase,
+05837:       getCurrentMark,
+05838:       getCurrentPhrase,
+05839:     },
+05840:   });
+05841: 
+05842:   // Buckets wiring
+05843:   initBuckets({
+05844:     root: document,
+05845:     getViewerEl: () => viewerEl,
+05846:     isRejected: (type, phrase) => isRejected(type, phrase),
+05847:   });
+05848: 
+...
+06122: // (Event delegation on viewerEl; no UI logic changes beyond emitting decisions)
+06123: // =====================================================
+06124: function wireDecisionButtons(){
+06125:   if (!viewerEl) return;
+06126:   if (viewerEl.dataset.decisionWired === "1") return;
+06127:   viewerEl.dataset.decisionWired = "1";
+06128: 
+06129:   viewerEl.addEventListener("click", async (e) => {
+06130:     const btn = e.target?.closest?.("button.kw-btn.kw-accept, button.kw-btn.kw-reject");
+06131:     if (!btn) return;
+06132: 
+06133:     const mark = btn.closest("mark.kwd");
+06134:     if (!mark) return;
+06135: 
+06136:     // Identify action type
+06137:     const isAccept = btn.classList.contains("kw-accept");
+06138:     // IMPORTANT:
+06139:     // Accept button only opens/reviews the suggestion.
+06140:     // It must NOT save LINK_SUGGESTION_ACCEPTED.
+06141:     // Final acceptance is saved only when Apply Link / Bulk Apply actually inserts a link.
+06142:     if (isAccept) {
+06143:       console.log("[Decision] Accept clicked: review/open only; no accepted decision saved yet.");
+06144:       return;
+06145:     }
+06146: 
+06147:     const eventType = "LINK_SUGGESTION_REJECTED";
+06148: 
+06149:     // Phrase
+06150:     let phrase = "";
+06151:     try {
+06152:       phrase = decodeURIComponent(mark.getAttribute("data-phrase") || "").trim();
+06153:     } catch {
+06154:       phrase = String(mark.getAttribute("data-phrase") || "").trim();
+06155:     }
+06156:     if (!phrase) phrase = (mark.textContent || "").replace(/[??]/g, "").trim();
+06157: 
+06158:     // Build phraseCtx (reuse your existing helper)
+06159:     const baseCtx = (typeof buildPhraseContext === "function") ? buildPhraseContext(phrase) : { phraseText: phrase };
+06160: 
+06161:     const workspaceId =
+06162:         window.LC_WORKSPACE_ID ||
+06163:         window.CURRENT_WORKSPACE_ID ||
+06164:         getCurrentWorkspaceId("");
+06165:     const docId =
+...
+06215:     }
+06216: 
+06217:     const candidate = {
+06218:       id: topicId || "",
+06219:       title: title || phrase,
+06220:       url: url || "",
+06221:       sourceType: kind || "engine",
+06222:       isExternal: kind === "external",
+06223:       entities: Array.isArray(baseCtx.entities) ? baseCtx.entities : []
+06224:     };
+06225: 
+06226:     // Emit decision (do not block UI)
+06227:     await emitDecision(eventType, phraseCtx, candidate, {
+06228:       uiControl: isAccept ? "kw-accept" : "kw-reject",
+06229:       kind
+06230:     });
+06231: 
+06232:       try {
+06233:         window.LC_REJECTED_LINKS = window.LC_REJECTED_LINKS || [];
+06234:         window.LC_REJECTED_LINKS.push({
+06235:           phrase,
+06236:           topicId,
+06237:           url,
+06238:           title,
+06239:           kind,
+06240:           rejected_at: new Date().toISOString()
+06241:         });
+06242: 
+06243:         if (typeof window.lcAutosaveWorkspaceSession === "function") {
+06244:           window.lcSetAutosaveStatus?.("saving");
+06245:           const autosaveResult = await window.lcAutosaveWorkspaceSession("after_reject_link");
+06246: 
+06247:           if (autosaveResult && autosaveResult.ok) {
+06248:             window.lcSetAutosaveStatus?.("saved");
+06249:           } else {
+06250:             window.lcSetAutosaveStatus?.("error", autosaveResult);
+06251:           }
+06252:         }
+...
+08408:   try {
+08409:     const ws = lcGetAutosaveWorkspaceId();
+08410:     const sessionId = lcGetAutosaveSessionId();
+08411:     const autosaveDocuments = lcGetAutosaveDocumentsSnapshot();
+08412:     const doc = autosaveDocuments[0] || lcGetEditorSnapshot();
+08413: 
+08414:     const payload = {
+08415:       workspace_id: ws,
+08416:       session_id: sessionId,
+08417:       domain: window.LC_CONNECTED_DOMAIN || window.CURRENT_DOMAIN || "",
+08418:       title: window.LC_ACTIVE_SESSION_TITLE || "Autosaved Workspace Session",
+08419:       active_document_id: doc.document_id,
+08420:       documents: autosaveDocuments,
+08421:       imported_urls: lcAutosaveArray(window.IMPORTED_URLS || window.LC_IMPORTED_URLS),
+08422:       draft_topics: lcAutosaveArray(window.DRAFT_TOPICS || window.LC_DRAFT_TOPICS),
+08423:       engine_state: {
+08424:         reason: reason || "manual_autosave",
+08425:         last_engine_run: window.LC_LAST_ENGINE_RUN || null,
+08426:         accepted_links: lcAutosaveArray(window.LC_ACCEPTED_LINKS),
+08427:         rejected_links: lcAutosaveArray(window.LC_REJECTED_LINKS),
+08428:         manual_links: lcAutosaveArray(window.LC_MANUAL_LINKS)
+08429:       },
+08430:       decisions: lcAutosaveArray(window.LC_LINK_DECISIONS)
+08431:     };
+08432: 
+08433:     const res = await fetch("/api/workspace/autosave", {
+08434:       method: "POST",
+08435:       headers: {
+08436:         "Content-Type": "application/json"
+08437:       },
+08438:       body: JSON.stringify(payload)
+08439:     });
+08440: 
+08441:     const data = await res.json();
+08442: 
+08443:     if (!res.ok || !data.ok) {
+08444:       throw new Error(data.detail || "Autosave failed");
+08445:     }
+08446: 
+08447:     window.LC_AUTOSAVE_STATE.lastSavedAt = data.saved_at || new Date().toISOString();
+08448:     window.LC_AUTOSAVE_STATE.saving = false;
+...
+08660: 
+08661:     try {
+08662:       const importsBlock = data.imported_sitemaps || {};
+08663:       const imported = Array.isArray(importsBlock.imported_urls) ? importsBlock.imported_urls : [];
+08664:       window.LC_IMPORTED_URLS = imported;
+08665:       window.IMPORTED_URLS = new Set(imported);
+08666:     } catch(e) {}
+08667: 
+08668:     try {
+08669:       const draftsBlock = data.draft_topics || {};
+08670:       const draftRows = Array.isArray(draftsBlock.draft_topics) ? draftsBlock.draft_topics : [];
+08671:       window.LC_DRAFT_TOPICS = draftRows;
+08672:       window.DRAFT_TOPICS = draftRows;
+08673:     } catch(e) {}
+08674: 
+08675:     try {
+08676:       const engineBlock = data.engine_state || {};
+08677:       window.LC_LAST_ENGINE_RUN = engineBlock.last_engine_run || null;
+08678:       window.LC_ACCEPTED_LINKS = engineBlock.accepted_links || [];
+08679:       window.LC_REJECTED_LINKS = engineBlock.rejected_links || [];
+08680:       window.LC_MANUAL_LINKS = engineBlock.manual_links || [];
+08681:     } catch(e) {}
+08682: 
+08683:     try { updateImportBadge(); } catch(e) {}
+08684:     try { updateUnifiedImportCount?.(workspaceId); } catch(e) {}
+08685: 
+08686:     const panel = document.getElementById("workFolderPanel");
+08687:     if (panel) panel.style.display = "none";
+08688: 
+08689:     try { showToast(errorBox, "Workspace opened.", 1800); } catch(e) {}
+08690: 
+08691:     console.log("[Workspace Restore] opened", {
+08692:       workspaceId,
+08693:       sessionId,
+08694:       documents: docs.length
+08695:     });
+08696: 
+08697:   } catch(e) {
+08698:     console.warn("[Workspace Restore] failed:", e);
+
+DECISION ENDPOINT FILE: backend/server/routes/engine_decisions.py
+00311: @router.post("/decision", response_model=DecisionWriteResponse)
+00312: def ingest_decision(event: DecisionEvent):
+00313:     # ---- Layer 1.7: WARNING_SHOWN is held, not stored ----
+00314:     if event.eventType == "WARNING_SHOWN":
+00315:         return DecisionWriteResponse(
+00316:             ok=True,
+00317:             written=False,
+00318:             path=os.path.abspath(DECISIONS_PATH),
+00319:             eventType=event.eventType,
+00320:             timestamp=event.timestamp,
+00321:         )
+00322: 
+00323:     obj = event.model_dump()
+00324:     _append_jsonl(obj)
+00325: 
+00326:     try:
+00327:         update_cluster_feedback_from_decision(obj)
+00328:     except Exception:
+00329:         pass
+00330: 
+00331:     return DecisionWriteResponse(
+00332:         ok=True,
+00333:         written=True,
+00334:         path=os.path.abspath(DECISIONS_PATH),
+00335:         eventType=event.eventType,
+00336:         timestamp=event.timestamp,
+00337:     )
+
+DECISION ENDPOINT FILE: backend/server/routes/engine_decisions.py
+00339: @router.get("/decisions/recent")
+00340: def recent_decisions(limit: int = Query(20, ge=1, le=200)):
+00341:     items = _read_recent_jsonl(limit)
+00342:     return {"ok": True, "count": len(items), "results": items}
+
+DECISION ENDPOINT FILE: backend/server/routes/engine_decisions.py
+00344: @router.get("/decisions/aggregate")
+00345: def aggregate_decisions(
+00346:     workspaceId: str = Query(..., min_length=1),
+00347:     docId: Optional[str] = None,
+00348:     limit_scan: int = Query(5000, ge=100, le=200000),
+00349: ):
+00350:     results = get_aggregated_link_feedback(workspaceId=workspaceId, docId=docId, limit_scan=limit_scan)
+00351:     return {"ok": True, "count": len(results), "results": results}
+
+DECISION ENDPOINT FILE: backend/server/routes/engine_decisions.py
+00354: @router.get("/decisions/aggregate_fast")
+00355: def aggregate_decisions_fast(
+00356:     workspaceId: str = Query(..., min_length=1),
+00357:     docId: Optional[str] = None,
+00358:     limit_scan: int = Query(5000, ge=100, le=200000),
+00359:     ttl_seconds: int = Query(_FEEDBACK_CACHE_TTL_SECONDS, ge=1, le=300),
+00360: ):
+00361:     results = get_aggregated_link_feedback_cached(
+00362:         workspaceId=workspaceId,
+00363:         docId=docId,
+00364:         limit_scan=limit_scan,
+00365:         ttl_seconds=ttl_seconds,
+00366:     )
+00367:     return {"ok": True, "count": len(results), "results": results}
+
+DECISION ENDPOINT FILE: backend/server/routes/engine_decisions.py
+00370: @router.get("/decisions/warnings/aggregate")
+00371: def aggregate_warning_outcomes(
+00372:     workspaceId: str = Query(..., min_length=1),
+00373:     docId: Optional[str] = None,
+00374:     limit_scan: int = Query(5000, ge=100, le=200000),
+00375: ):
+00376:     results = get_aggregated_warning_outcomes(workspaceId=workspaceId, docId=docId, limit_scan=limit_scan)
+00377:     return {"ok": True, "count": len(results), "results": results}
+Decision endpoint matches: 5
+
+===========================================================================
+12.1.3 - WORKSPACE INFORMATION PERSISTENCE
+===========================================================================
+
+FILE: backend/server/routes/workspace_autosave.py
+SHA256: af101463734c72c9b865f989e5c7fbbe4619ac6422252f54071dcfd9a4948ccc
+...
+00001: 
+00002: from __future__ import annotations
+00003: 
+00004: from typing import Any, Dict, List, Optional
+00005: 
+00006: from fastapi import APIRouter, HTTPException
+00007: from pydantic import BaseModel, Field
+00008: 
+00009: from backend.server.stores.workspace_session_store import (
+00010:     create_session_manifest,
+00011:     session_root,
+00012:     write_json,
+00013:     read_json,
+00014:     utc_now_iso,
+00015:     workspace_root,
+00016:     ensure_workspace_saved_session_dirs,
+00017:     ensure_session_dirs,
+00018:     create_session_id,
+00019: )
+00020: 
+00021: 
+00022: router = APIRouter(prefix="/api/workspace", tags=["workspace-autosave"])
+00023: 
+00024: 
+00025: def fix_mojibake_text(value: Any) -> Any:
+00026:     if not isinstance(value, str):
+00027:         return value
+00028: 
+00029:     text = value
+00030: 
+00031:     replacements = {
+00032:         "\u00e2\u20ac\u201d": "\u2014",
+00033:         "\u00e2\u20ac\u201c": "\u2013",
+00034:         "\u00e2\u20ac\u02dc": "\u2018",
+00035:         "\u00e2\u20ac\u2122": "\u2019",
+00036:         "\u00e2\u20ac\u0153": "\u201c",
+00037:         "\u00e2\u20ac\u009d": "\u201d",
+00038:         "\u00e2\u20ac\u00a6": "\u2026",
+00039:         "\u00c2\u00a0": " ",
+00040:         "\u00c2": "",
+00041:     }
+00042: 
+00043:     for bad, good in replacements.items():
+00044:         text = text.replace(bad, good)
+00045: 
+00046:     return text
+00047: 
+00048: 
+00049: def deep_fix_mojibake(value: Any) -> Any:
+00050:     if isinstance(value, dict):
+00051:         return {k: deep_fix_mojibake(v) for k, v in value.items()}
+00052:     if isinstance(value, list):
+00053:         return [deep_fix_mojibake(v) for v in value]
+00054:     return fix_mojibake_text(value)
+00055: 
+00056: 
+00057: 
+00058: class AutosaveDocument(BaseModel):
+00059:     document_id: str = ""
+00060:     title: str = ""
+00061:     filename: str = ""
+00062:     html: str = ""
+00063:     text: str = ""
+00064:     metadata: Dict[str, Any] = Field(default_factory=dict)
+00065: 
+00066: 
+00067: class AutosavePayload(BaseModel):
+00068:     workspace_id: str
+00069:     session_id: str
+00070:     domain: str = ""
+00071:     title: str = ""
+00072:     active_document_id: str = ""
+00073:     documents: List[AutosaveDocument] = Field(default_factory=list)
+00074:     imported_urls: List[Dict[str, Any]] = Field(default_factory=list)
+00075:     draft_topics: List[Dict[str, Any]] = Field(default_factory=list)
+00076:     engine_state: Dict[str, Any] = Field(default_factory=dict)
+00077:     decisions: List[Dict[str, Any]] = Field(default_factory=list)
+00078: 
+00079: 
+00080: 
+00081: 
+00082: # LC_CREATE_BLANK_WORKSPACE_ROUTE_3_3_1
+00083: @router.post("/create_blank")
+00084: def create_blank_workspace(payload: Dict[str, Any]) -> Dict[str, Any]:
+00085:     workspace_id = str(payload.get("workspace_id") or "").strip()
+00086:     workspace_name = str(payload.get("workspace_name") or "").strip()
+00087:     session_id = str(payload.get("session_id") or "").strip()
+00088: 
+00089:     if not workspace_id:
+00090:         raise HTTPException(status_code=400, detail="workspace_id is required")
+00091: 
+00092:     if not workspace_name:
+00093:         workspace_name = workspace_id.replace("ws_", "").replace("_", " ").title()
+00094: 
+00095:     if not session_id:
+00096:         session_id = create_session_id("blank_session")
+00097: 
+00098:     ensure_workspace_saved_session_dirs(workspace_id)
+00099:     ensure_session_dirs(workspace_id, session_id)
+00100: 
+00101:     root = workspace_root(workspace_id)
+00102:     now = utc_now_iso()
+00103: 
+00104:     profile = {
+00105:         "workspace_id": workspace_id,
+00106:         "workspace_name": workspace_name,
+00107:         "workspace_mode": "blank",
+00108:         "source_type": "blank",
+00109:         "created_at": now,
+00110:         "updated_at": now,
+00111:     }
+00112: 
+00113:     write_json(root / "workspace_profile.json", profile)
+00114: 
+00115:     create_session_manifest(
+00116:         workspace_id=workspace_id,
+00117:         session_id=session_id,
+00118:         domain="",
+00119:         title=workspace_name,
+00120:     )
+00121: 
+00122:     return {
+00123:         "ok": True,
+00124:         "workspace": profile,
+00125:         "workspace_id": workspace_id,
+00126:         "workspace_name": workspace_name,
+00127:         "session_id": session_id,
+00128:     }
+00129: 
+00130: 
+00131: @router.post("/autosave")
+00132: def autosave_workspace_session(payload: AutosavePayload) -> Dict[str, Any]:
+00133:     workspace_id = payload.workspace_id.strip()
+00134:     session_id = payload.session_id.strip()
+00135: 
+00136:     if not workspace_id:
+00137:         raise HTTPException(status_code=400, detail="workspace_id is required")
+00138: 
+00139:     if not session_id:
+00140:         raise HTTPException(status_code=400, detail="session_id is required")
+00141: 
+00142:     create_session_manifest(
+00143:         workspace_id=workspace_id,
+00144:         session_id=session_id,
+00145:         domain=payload.domain,
+00146:         title=payload.title or session_id,
+00147:     )
+00148: 
+00149:     root = session_root(workspace_id, session_id)
+00150:     now = utc_now_iso()
+00151: 
+00152:     clean_documents = deep_fix_mojibake([doc.model_dump() for doc in payload.documents])
+00153: 
+00154:     documents_data = {
+00155:         "workspace_id": workspace_id,
+00156:         "session_id": session_id,
+00157:         "active_document_id": payload.active_document_id,
+00158:         "documents": clean_documents,
+00159:         "updated_at": now,
+00160:     }
+00161: 
+00162:     imports_data = {
+00163:         "workspace_id": workspace_id,
+00164:         "session_id": session_id,
+00165:         "domain": payload.domain,
+00166:         "imported_urls": deep_fix_mojibake(payload.imported_urls),
+00167:         "import_stats": {
+00168:             "total_urls": len(payload.imported_urls),
+00169:             "source": "autosave",
+00170:         },
+00171:         "updated_at": now,
+00172:     }
+00173: 
+00174:     drafts_data = {
+00175:         "workspace_id": workspace_id,
+00176:         "session_id": session_id,
+00177:         "draft_topics": deep_fix_mojibake(payload.draft_topics),
+00178:         "updated_at": now,
+00179:     }
+00180: 
+00181:     engine_data = {
+00182:         "workspace_id": workspace_id,
+00183:         "session_id": session_id,
+00184:         "domain": payload.domain,
+00185:         "active_document_id": payload.active_document_id,
+00186:         "last_engine_run": payload.engine_state.get("last_engine_run"),
+00187:         "accepted_links": payload.engine_state.get("accepted_links", []),
+00188:         "rejected_links": payload.engine_state.get("rejected_links", []),
+00189:         "manual_links": payload.engine_state.get("manual_links", []),
+00190:         "raw_state": deep_fix_mojibake(payload.engine_state),
+00191:         "updated_at": now,
+00192:     }
+00193: 
+00194:     decisions_data = {
+00195:         "workspace_id": workspace_id,
+00196:         "session_id": session_id,
+00197:         "decisions": deep_fix_mojibake(payload.decisions),
+00198:         "updated_at": now,
+00199:     }
+00200: 
+00201:     write_json(root / "documents" / "documents.json", documents_data)
+00202:     write_json(root / "imports" / "imported_sitemaps.json", imports_data)
+00203:     write_json(root / "drafts" / "draft_topics.json", drafts_data)
+00204:     write_json(root / "engine" / "session_state.json", engine_data)
+00205:     write_json(root / "decisions" / "decisions.json", decisions_data)
+00206: 
+00207:     manifest_path = root / "manifest.json"
+00208:     manifest = read_json(manifest_path) or {}
+00209:     if isinstance(manifest, dict):
+00210:         manifest["updated_at"] = now
+00211:         manifest["domain"] = payload.domain
+00212:         manifest["title"] = payload.title or manifest.get("title") or session_id
+00213:         manifest["active_document_id"] = payload.active_document_id
+00214:         write_json(manifest_path, manifest)
+00215: 
+00216:     return {
+00217:         "ok": True,
+00218:         "workspace_id": workspace_id,
+00219:         "session_id": session_id,
+00220:         "saved_at": now,
+00221:         "saved": {
+00222:             "documents": len(payload.documents),
+00223:             "imported_urls": len(payload.imported_urls),
+00224:             "draft_topics": len(payload.draft_topics),
+00225:             "decisions": len(payload.decisions),
+00226:             "engine_state": True,
+00227:         },
+00228:         "session_path": str(root),
+00229:     }
+00230: 
+00231: 
+00232: 
+00233: @router.get("/saved-sessions")
+00234: def list_saved_workspace_sessions(workspace_id: str) -> Dict[str, Any]:
+00235:     workspace_id = workspace_id.strip()
+00236: 
+00237:     if not workspace_id:
+00238:         raise HTTPException(status_code=400, detail="workspace_id is required")
+00239: 
+00240:     from backend.server.stores.workspace_session_store import saved_sessions_root
+00241: 
+00242:     root = saved_sessions_root(workspace_id)
+00243:     sessions = []
+00244: 
+00245:     if root.exists():
+00246:         for session_dir in sorted(root.iterdir(), reverse=True):
+00247:             if not session_dir.is_dir():
+00248:                 continue
+00249: 
+00250:             manifest = read_json(session_dir / "manifest.json") or {}
+00251: 
+00252:             if not isinstance(manifest, dict):
+00253:                 manifest = {}
+00254: 
+00255:             sessions.append({
+00256:                 "session_id": manifest.get("session_id") or session_dir.name,
+00257:                 "title": manifest.get("title") or session_dir.name,
+00258:                 "domain": manifest.get("domain") or "",
+00259:                 "created_at": manifest.get("created_at") or "",
+00260:                 "updated_at": manifest.get("updated_at") or "",
+00261:                 "active_document_id": manifest.get("active_document_id") or "",
+00262:                 "path": str(session_dir),
+00263:             })
+00264: 
+00265:     return {
+00266:         "ok": True,
+00267:         "workspace_id": workspace_id,
+00268:         "count": len(sessions),
+00269:         "sessions": sessions,
+00270:     }
+00271: 
+00272: 
+00273: @router.get("/saved-session")
+00274: def load_saved_workspace_session(workspace_id: str, session_id: str) -> Dict[str, Any]:
+00275:     workspace_id = workspace_id.strip()
+00276:     session_id = session_id.strip()
+00277: 
+00278:     if not workspace_id:
+00279:         raise HTTPException(status_code=400, detail="workspace_id is required")
+00280: 
+00281:     if not session_id:
+00282:         raise HTTPException(status_code=400, detail="session_id is required")
+00283: 
+00284:     root = session_root(workspace_id, session_id)
+00285: 
+00286:     if not root.exists():
+00287:         raise HTTPException(status_code=404, detail="saved session not found")
+00288: 
+00289:     manifest = read_json(root / "manifest.json") or {}
+00290:     documents = read_json(root / "documents" / "documents.json") or {}
+00291:     imported_sitemaps = read_json(root / "imports" / "imported_sitemaps.json") or {}
+00292:     draft_topics = read_json(root / "drafts" / "draft_topics.json") or {}
+00293:     engine_state = read_json(root / "engine" / "session_state.json") or {}
+00294:     decisions = read_json(root / "decisions" / "decisions.json") or {}
+00295: 
+00296:     return {
+00297:         "ok": True,
+00298:         "workspace_id": workspace_id,
+00299:         "session_id": session_id,
+00300:         "manifest": manifest,
+00301:         "documents": documents,
+00302:         "imported_sitemaps": imported_sitemaps,
+00303:         "draft_topics": draft_topics,
+00304:         "engine_state": engine_state,
+00305:         "decisions": decisions,
+00306:     }
+00307: 
+00308: 
+00309: 
+00310: @router.get("/workspace-folder")
+00311: def list_workspace_folder_items() -> Dict[str, Any]:
+00312:     from backend.server.stores.workspace_session_store import DATA_DIR
+00313: 
+00314:     items = []
+00315: 
+00316:     if DATA_DIR.exists():
+00317:         for ws_dir in sorted(DATA_DIR.iterdir()):
+00318:             if not ws_dir.is_dir():
+00319:                 continue
+00320: 
+00321:             workspace_id = ws_dir.name
+00322:             profile_path = ws_dir / "workspace_profile.json"
+00323:             profile = read_json(profile_path) or {}
+00324: 
+00325:             saved_root = ws_dir / "saved_sessions"
+00326:             latest_updated = ""
+00327:             latest_session_id = ""
+00328: 
+00329:             if saved_root.exists():
+00330:                 for session_dir in saved_root.iterdir():
+00331:                     if not session_dir.is_dir():
+00332:                         continue
+00333: 
+00334:                     manifest = read_json(session_dir / "manifest.json") or {}
+00335:                     if not isinstance(manifest, dict):
+00336:                         manifest = {}
+00337: 
+00338:                     updated_at = manifest.get("updated_at") or manifest.get("created_at") or ""
+00339: 
+00340:                     if updated_at > latest_updated:
+00341:                         latest_updated = updated_at
+00342:                         latest_session_id = manifest.get("session_id") or session_dir.name
+00343: 
+00344:             workspace_name = ""
+00345:             if isinstance(profile, dict):
+00346:                 workspace_name = profile.get("workspace_name") or ""
+00347: 
+00348:             if not workspace_name:
+00349:                 workspace_name = workspace_id.replace("ws_", "").replace("_", " ").title()
+00350: 
+00351:             # LC_WORKSPACE_FOLDER_METADATA_3_2_5
+00352:             items.append({
+00353:                 "workspace_id": workspace_id,
+00354:                 "workspace_name": workspace_name,
+00355:                 "latest_session_id": latest_session_id,
+00356:                 "updated_at": latest_updated,
+00357:                 "workspace_mode": profile.get("workspace_mode") if isinstance(profile, dict) else "",
+00358:                 "site_url": profile.get("site_url") if isinstance(profile, dict) else "",
+00359:                 "domain": profile.get("domain") if isinstance(profile, dict) else "",
+00360:                 "source_type": profile.get("source_type") if isinstance(profile, dict) else "",
+00361:                 # LC_WORK_FOLDER_CONNECTION_STATUS_6_8_BACKEND
+00362:                 "connection_status": profile.get("connection_status") if isinstance(profile, dict) else "",
+00363:             })
+00364: 
+00365:     return {
+00366:         "ok": True,
+00367:         "count": len(items),
+00368:         "workspaces": items,
+00369:     }
+00370: 
+00371: 
+00372: @router.post("/workspace-folder/name")
+00373: def save_workspace_folder_name(payload: Dict[str, Any]) -> Dict[str, Any]:
+00374:     workspace_id = str(payload.get("workspace_id") or "").strip()
+00375:     workspace_name = str(payload.get("workspace_name") or "").strip()
+00376: 
+00377:     if not workspace_id:
+00378:         raise HTTPException(status_code=400, detail="workspace_id is required")
+00379: 
+00380:     if not workspace_name:
+00381:         raise HTTPException(status_code=400, detail="workspace_name is required")
+00382: 
+00383:     from backend.server.stores.workspace_session_store import workspace_root
+00384: 
+00385:     root = workspace_root(workspace_id)
+00386:     root.mkdir(parents=True, exist_ok=True)
+00387: 
+00388:     profile_path = root / "workspace_profile.json"
+00389:     existing = read_json(profile_path) or {}
+00390:     if not isinstance(existing, dict):
+00391:         existing = {}
+00392: 
+00393:     # LC_WORKSPACE_PROFILE_STANDARD_STRUCTURE_4_4
+00394:     now = utc_now_iso()
+00395: 
+00396:     data = dict(existing)
+00397:     data["workspace_id"] = workspace_id
+00398:     data["workspace_name"] = workspace_name
+00399:     data["workspace_mode"] = str(payload.get("workspace_mode") or data.get("workspace_mode") or "").strip()
+00400:     data["domain"] = str(payload.get("domain") or data.get("domain") or "").strip()
+00401:     data["site_url"] = str(payload.get("site_url") or data.get("site_url") or "").strip()
+00402:     data["source_type"] = str(payload.get("source_type") or data.get("source_type") or "").strip()
+00403:     data["created_at"] = str(data.get("created_at") or now)
+00404:     data["updated_at"] = now
+00405: 
+00406:     # Keep legacy sitemap_url only if an old caller still sends it.
+00407:     if payload.get("sitemap_url") is not None:
+00408:         data["sitemap_url"] = str(payload.get("sitemap_url") or "").strip()
+00409: 
+00410:     write_json(profile_path, data)
+00411: 
+00412:     return {
+00413:         "ok": True,
+00414:         "workspace": data,
+00415:     }
+00416: 
+00417: 
+00418: 
+00419: 
+00420: 
+00421: # LC_DISCONNECT_DOMAIN_ROUTE_6_4
+00422: @router.post("/disconnect_domain")
+00423: def disconnect_workspace_domain(payload: Dict[str, Any]) -> Dict[str, Any]:
+00424:     workspace_id = str(payload.get("workspace_id") or "").strip()
+00425: 
+00426:     if not workspace_id:
+00427:         raise HTTPException(status_code=400, detail="workspace_id is required")
+00428: 
+00429:     from backend.server.stores.workspace_session_store import workspace_root
+00430: 
+00431:     root = workspace_root(workspace_id)
+00432:     root.mkdir(parents=True, exist_ok=True)
+00433: 
+00434:     profile_path = root / "workspace_profile.json"
+00435:     profile = read_json(profile_path) or {}
+00436: 
+00437:     if not isinstance(profile, dict):
+00438:         profile = {}
+00439: 
+00440:     old_domain = str(profile.get("domain") or "").strip()
+00441: 
+00442:     profile["workspace_id"] = workspace_id
+00443:     profile["domain"] = ""
+00444:     profile["connection_status"] = "disconnected"
+00445:     profile["disconnected_at"] = utc_now_iso()
+00446:     profile["updated_at"] = utc_now_iso()
+00447: 
+00448:     if "site_url" not in profile:
+00449:         profile["site_url"] = ""
+00450: 
+00451:     if "workspace_mode" not in profile:
+00452:         profile["workspace_mode"] = "blank"
+00453: 
+00454:     if "source_type" not in profile:
+00455:         profile["source_type"] = profile.get("workspace_mode") or "blank"
+00456: 
+00457:     write_json(profile_path, profile)
+00458: 
+00459:     return {
+00460:         "ok": True,
+00461:         "workspace_id": workspace_id,
+00462:         "old_domain": old_domain,
+00463:         "connection_status": "disconnected",
+00464:         "workspace": profile,
+00465:     }
+00466: 
+00467: 
+00468: @router.delete("/workspace-folder")
+00469: def delete_workspace_folder_item(workspace_id: str) -> Dict[str, Any]:
+00470:     if not workspace_id:
+00471:         raise HTTPException(status_code=400, detail="workspace_id is required")
+00472: 
+00473:     from backend.server.stores.workspace_session_store import workspace_root
+00474:     import shutil
+00475: 
+00476:     root = workspace_root(workspace_id)
+00477: 
+00478:     if not root.exists() or not root.is_dir():
+00479:         raise HTTPException(status_code=404, detail="workspace not found")
+00480: 
+00481:     shutil.rmtree(root)
+00482: 
+00483:     return {
+00484:         "ok": True,
+00485:         "deleted_workspace_id": workspace_id,
+00486:     }
+
+FILE: backend/server/stores/workspace_session_store.py
+SHA256: 0b7de2db01d36f21d64c2ddf9ba3d712ee7c1881ee5109cbe25a43dfec85d77c
+...
+00001: 
+00002: from __future__ import annotations
+00003: 
+00004: import json
+00005: import re
+00006: from datetime import datetime, timezone
+00007: from pathlib import Path
+00008: from typing import Any, Dict, List
+00009: 
+00010: 
+00011: DATA_DIR = Path("backend/server/data/workspaces")
+00012: 
+00013: 
+00014: def utc_now_iso() -> str:
+00015:     return datetime.now(timezone.utc).isoformat()
+00016: 
+00017: 
+00018: def safe_slug(value: str) -> str:
+00019:     text = str(value or "default").strip().lower()
+00020:     text = re.sub(r"[^a-z0-9]+", "_", text)
+00021:     text = re.sub(r"^_+|_+$", "", text)
+00022:     return text or "default"
+00023: 
+00024: 
+00025: def workspace_root(workspace_id: str) -> Path:
+00026:     return DATA_DIR / safe_slug(workspace_id)
+00027: 
+00028: 
+00029: def saved_sessions_root(workspace_id: str) -> Path:
+00030:     return workspace_root(workspace_id) / "saved_sessions"
+00031: 
+00032: 
+00033: def ensure_workspace_saved_session_dirs(workspace_id: str) -> Dict[str, Any]:
+00034:     root = workspace_root(workspace_id)
+00035:     sessions = saved_sessions_root(workspace_id)
+00036: 
+00037:     root.mkdir(parents=True, exist_ok=True)
+00038:     sessions.mkdir(parents=True, exist_ok=True)
+00039: 
+00040:     return {
+00041:         "workspace_id": workspace_id,
+00042:         "workspace_root": str(root),
+00043:         "saved_sessions_root": str(sessions),
+00044:         "created_at": utc_now_iso(),
+00045:     }
+00046: 
+00047: 
+00048: def create_session_id(prefix: str = "session") -> str:
+00049:     stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+00050:     return f"{safe_slug(prefix)}_{stamp}"
+00051: 
+00052: 
+00053: def session_root(workspace_id: str, session_id: str) -> Path:
+00054:     return saved_sessions_root(workspace_id) / safe_slug(session_id)
+00055: 
+00056: 
+00057: def ensure_session_dirs(workspace_id: str, session_id: str) -> Dict[str, Any]:
+00058:     root = session_root(workspace_id, session_id)
+00059: 
+00060:     folders = {
+00061:         "root": root,
+00062:         "documents": root / "documents",
+00063:         "imports": root / "imports",
+00064:         "drafts": root / "drafts",
+00065:         "engine": root / "engine",
+00066:         "decisions": root / "decisions",
+00067:     }
+00068: 
+00069:     for folder in folders.values():
+00070:         folder.mkdir(parents=True, exist_ok=True)
+00071: 
+00072:     return {
+00073:         "workspace_id": workspace_id,
+00074:         "session_id": session_id,
+00075:         "paths": {key: str(value) for key, value in folders.items()},
+00076:         "created_at": utc_now_iso(),
+00077:     }
+00078: 
+00079: 
+00080: def write_json(path: Path, data: Dict[str, Any] | List[Any]) -> None:
+00081:     path.parent.mkdir(parents=True, exist_ok=True)
+00082:     path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+00083: 
+00084: 
+00085: def read_json(path: Path) -> Dict[str, Any] | List[Any] | None:
+00086:     if not path.exists():
+00087:         return None
+00088:     try:
+00089:         return json.loads(path.read_text(encoding="utf-8"))
+00090:     except Exception:
+00091:         return None
+00092: 
+00093: 
+00094: def create_default_session_files(
+00095:     workspace_id: str,
+00096:     session_id: str,
+00097:     domain: str = "",
+00098: ) -> Dict[str, Any]:
+00099:     ensure_session_dirs(workspace_id, session_id)
+00100:     root = session_root(workspace_id, session_id)
+00101: 
+00102:     files = {
+00103:         "documents": root / "documents" / "documents.json",
+00104:         "imported_sitemaps": root / "imports" / "imported_sitemaps.json",
+00105:         "draft_topics": root / "drafts" / "draft_topics.json",
+00106:         "engine_state": root / "engine" / "session_state.json",
+00107:         "decisions": root / "decisions" / "decisions.json",
+00108:     }
+00109: 
+00110:     defaults = {
+00111:         "documents": {
+00112:             "workspace_id": workspace_id,
+00113:             "session_id": session_id,
+00114:             "active_document_id": "",
+00115:             "documents": [],
+00116:             "updated_at": utc_now_iso(),
+00117:         },
+00118:         "imported_sitemaps": {
+00119:             "workspace_id": workspace_id,
+00120:             "session_id": session_id,
+00121:             "domain": domain,
+00122:             "imported_urls": [],
+00123:             "import_stats": {
+00124:                 "total_urls": 0,
+00125:                 "source": "",
+00126:             },
+00127:             "updated_at": utc_now_iso(),
+00128:         },
+00129:         "draft_topics": {
+00130:             "workspace_id": workspace_id,
+00131:             "session_id": session_id,
+00132:             "draft_topics": [],
+00133:             "updated_at": utc_now_iso(),
+00134:         },
+00135:         "engine_state": {
+00136:             "workspace_id": workspace_id,
+00137:             "session_id": session_id,
+00138:             "domain": domain,
+00139:             "active_document_id": "",
+00140:             "last_engine_run": None,
+00141:             "accepted_links": [],
+00142:             "rejected_links": [],
+00143:             "manual_links": [],
+00144:             "updated_at": utc_now_iso(),
+00145:         },
+00146:         "decisions": {
+00147:             "workspace_id": workspace_id,
+00148:             "session_id": session_id,
+00149:             "decisions": [],
+00150:             "updated_at": utc_now_iso(),
+00151:         },
+00152:     }
+00153: 
+00154:     for key, file_path in files.items():
+00155:         if not file_path.exists():
+00156:             write_json(file_path, defaults[key])
+00157: 
+00158:     return {
+00159:         "ok": True,
+00160:         "workspace_id": workspace_id,
+00161:         "session_id": session_id,
+00162:         "files": {key: str(path) for key, path in files.items()},
+00163:     }
+00164: 
+00165: 
+00166: def create_session_manifest(
+00167:     workspace_id: str,
+00168:     session_id: str,
+00169:     domain: str = "",
+00170:     title: str = "",
+00171: ) -> Dict[str, Any]:
+00172:     ensure_session_dirs(workspace_id, session_id)
+00173:     create_default_session_files(workspace_id, session_id, domain)
+00174: 
+00175:     manifest = {
+00176:         "workspace_id": workspace_id,
+00177:         "session_id": session_id,
+00178:         "domain": domain,
+00179:         "title": title or session_id,
+00180:         "created_at": utc_now_iso(),
+00181:         "updated_at": utc_now_iso(),
+00182:         "version": "workspace_session_snapshot_v1",
+00183:         "contains": {
+00184:             "documents": True,
+00185:             "imported_sitemaps": True,
+00186:             "draft_topics": True,
+00187:             "engine_state": True,
+00188:             "decisions": True,
+00189:         },
+00190:         "files": {
+00191:             "documents": "documents/documents.json",
+00192:             "imported_sitemaps": "imports/imported_sitemaps.json",
+00193:             "draft_topics": "drafts/draft_topics.json",
+00194:             "engine_state": "engine/session_state.json",
+00195:             "decisions": "decisions/decisions.json",
+00196:         },
+00197:     }
+00198: 
+00199:     write_json(session_root(workspace_id, session_id) / "manifest.json", manifest)
+00200:     return manifest
+
+FILE: frontend/public/assets/js/app.js
+SHA256: ce5a3a8741e8254fdd34c322dc5ee0cacb5260c02c006bbe76a117578e17cb58
+Relevant references: 39
+...
+00417:   hidden: Array.isArray(out.hidden) ? out.hidden : [],
+00418:   meta: (out.meta && typeof out.meta === "object") ? out.meta : {}
+00419: };
+00420: }
+00421: 
+00422: 
+00423: // ================================
+00424: // URL / SITEMAP IMPORT (BACKEND)
+00425: // ================================
+00426: async function apiImportUrlsFile(file, workspaceId = "default") {
+00427:   const API_BASE = (window.LINKCRAFTOR_API_BASE || "http://127.0.0.1:8001").replace(/\/+$/, "");
+00428:   const fd = new FormData();
+00429:   fd.append("file", file);
+00430: 
+00431:   const res = await fetch(
+00432:     `${API_BASE}/api/urls/import?workspace_id=${encodeURIComponent(workspaceId)}`,
+00433:     { method: "POST", body: fd }
+00434:   );
+00435: 
+00436:   const data = await res.json().catch(() => ({}));
+00437:   if (!res.ok) throw new Error(data?.detail || data?.error || `HTTP ${res.status}`);
+00438:   return data; // { ok, added, total, ... } (depends on backend)
+00439: }
+00440: 
+00441: async function apiLoadImportedUrls(workspaceId = "default", limit = 200000) {
+00442:   const API_BASE = (window.LINKCRAFTOR_API_BASE || "http://127.0.0.1:8001").replace(/\/+$/, "");
+00443:   const res = await fetch(
+00444:     `${API_BASE}/api/urls/list?workspace_id=${encodeURIComponent(workspaceId)}&limit=${encodeURIComponent(limit)}`
+00445:   );
+00446: 
+00447:   const data = await res.json().catch(() => ({}));
+00448:   if (!res.ok) throw new Error(data?.detail || data?.error || `HTTP ${res.status}`);
+00449: 
+00450:   // Be tolerant to backend field names
+00451:   const arr =
+00452:     (Array.isArray(data.urls) && data.urls) ||
+00453:     (Array.isArray(data.items) && data.items) ||
+00454:     [];
+00455: 
+00456:   // Ensure it's an array of strings
+00457:   return arr.map(x => String(x || "").trim()).filter(Boolean);
+00458: }
+00459: 
+00460: function setImportCount(value = 0) {
+00461:   try {
+00462:     const el = document.getElementById("importCount");
+00463:     if (el) el.textContent = String(Number(value) || 0);
+00464:   } catch (e) {
+00465:     console.warn("[importCount] set failed:", e);
+00466:   }
+00467: }
+00468: 
+00469: async function updateUnifiedImportCount(workspaceId = "default") {
+00470:   try {
+00471:     const base = (window.LINKCRAFTOR_API_BASE || "http://127.0.0.1:8001").replace(/\/+$/, "");
+00472: 
+00473:     // A) URLs (sitemap/backup) count
+00474:     const r1 = await fetch(`${base}/api/urls/list?workspace_id=${encodeURIComponent(workspaceId)}&limit=200000`);
+00475:     const d1 = await r1.json().catch(() => ({}));
+00476:     const urlCount = (r1.ok && Array.isArray(d1.urls)) ? d1.urls.length : 0;
+00477: 
+00478:     // B) Draft topics count
+00479: const r2 = await fetch(`${base}/api/draft/list?workspace_id=${encodeURIComponent(workspaceId)}&limit=200000`);
+00480: const d2 = await r2.json().catch(() => ({}));
+00481: 
+00482: let draftCount = 0;
+00483: 
+00484: if (r2.ok) {
+00485:   if (typeof d2.count === "number") {
+00486:     draftCount = d2.count;
+00487:   } else if (Array.isArray(d2.topics)) {
+00488:     draftCount = d2.topics.length;
+00489:   } else if (d2.topics && typeof d2.topics === "object") {
+00490:     draftCount = Object.keys(d2.topics).length;
+00491:   }
+00492: }
+00493: 
+00494: 
+...
+01368:   }
+01369:   window.__LC_RB2_RUNNING = true;
+01370:   try {
+01371:   if (!viewerEl) return 0;
+01372: 
+01373:   const append        = opts.append !== false;
+01374:   const perPassLimit  = opts.perPassLimit || MAX_UNIQUE_PHRASES;
+01375:   const silent        = !!opts.silent;
+01376: 
+01377:   
+01378: 
+01379:   const plainText = viewerEl?.textContent || "";
+01380: 
+01381:   const wsId = (() => {
+01382:     const domain = String(
+01383:       window.LC_CONNECTED_DOMAIN ||
+01384:       window.CURRENT_DOMAIN ||
+01385:       localStorage.getItem("lc_domain") ||
+01386:       ""
+01387:     ).trim();
+01388: 
+01389:     if (domain) {
+01390:       return "ws_" + domain
+01391:         .replace(/^https?:\/\//i, "")
+01392:         .replace(/^www\./i, "")
+01393:         .replace(/\/.*$/, "")
+01394:         .replace(/[^a-zA-Z0-9]+/g, "_")
+01395:         .replace(/^_+|_+$/g, "")
+01396:         .toLowerCase();
+01397:     }
+01398: 
+...
+01583: });
+01584: 
+01585: cleanupMarksInHeadings(viewerEl);
+01586: underlineLinkedPhrases();
+01587: updateHighlightBadge();
+01588: rebuildEngineHighlightsPanel();
+01589: 
+01590: LAST_ENGINE_OUTPUT = {
+01591:   internal_strong: out.internal_strong || [],
+01592:   semantic_optional: out.semantic_optional || [],
+01593:   hidden: out.hidden || [],
+01594:   meta: out.meta || {}
+01595: };
+01596: 
+01597:   try {
+01598:     window.LC_LAST_ENGINE_RUN = {
+01599:       completed_at: new Date().toISOString(),
+01600:       internal_strong_count: (out.internal_strong || []).length,
+01601:       semantic_optional_count: (out.semantic_optional || []).length,
+01602:       hidden_count: (out.hidden || []).length
+01603:     };
+01604: 
+01605:     if (typeof window.lcAutosaveWorkspaceSession === "function") {
+01606:       window.lcSetAutosaveStatus?.("saving");
+01607:       const autosaveResult = await window.lcAutosaveWorkspaceSession("after_engine_run");
+01608: 
+01609:       if (autosaveResult && autosaveResult.ok) {
+01610:         window.lcSetAutosaveStatus?.("saved");
+01611:       } else {
+01612:         window.lcSetAutosaveStatus?.("error", autosaveResult);
+01613:       }
+...
+02667:     console.warn("[ClearSession] uploaded file session clear failed:", e);
+02668: 
+02669:     try {
+02670:       showToast?.(
+02671:         errorBox,
+02672:         "Session cleanup incomplete: " + (e?.message || String(e)),
+02673:         4000
+02674:       );
+02675:     } catch {}
+02676: 
+02677:     return;
+02678:   }
+02679: 
+02680:   // Clear backend imported sitemap URLs.
+02681:   try {
+02682:     await fetch(`${API_BASE}/api/urls/clear?workspace_id=${encodeURIComponent(ws)}`, {
+02683:       method: "POST",
+02684:     });
+02685:   } catch (e) {
+02686:     console.warn("[ClearSession] imported URL clear failed:", e);
+02687:   }
+02688: 
+02689:   // Clear backend draft map imports.
+02690:   try {
+02691:     await fetch(`${API_BASE}/api/draft/clear?workspace_id=${encodeURIComponent(ws)}`, {
+02692:       method: "POST",
+02693:     });
+02694:   } catch (e) {
+02695:     console.warn("[ClearSession] draft clear failed:", e);
+02696:   }
+02697: 
+02698:   try {
+02699:   await loadDraftsFromBackend(ws);
+02700: } catch {}
+02701: 
+02702: try {
+02703:   await loadImportsFromBackend();
+02704: } catch {}
+02705: 
+02706: try {
+...
+05309: 
+05310: // ==========================================================================
+05311: // IMPORTED_URLS storage Ã¢â‚¬â€ BACKEND ONLY (localStorage disabled)
+05312: // ==========================================================================
+05313: 
+05314: async function saveImportedUrlsLocal(){
+05315:   // Backend is the source of truth now; nothing to do here.
+05316:   return true;
+05317: }
+05318: 
+05319: async function loadImportedUrlsLocal(){
+05320:   // Load from backend instead of localStorage
+05321:   try {
+05322:     const base = (window.LINKCRAFTOR_API_BASE || "http://127.0.0.1:8001").replace(/\/+$/, "");
+05323:     const ws = getCurrentWorkspaceId("default");
+05324: const res = await fetch(`${base}/api/urls/list?workspace_id=${encodeURIComponent(ws)}&limit=200000`);
+05325:     const data = await res.json().catch(() => ({}));
+05326:     if (!res.ok) throw new Error(data?.detail || "Not Found");
+05327: 
+05328:     IMPORTED_URLS = new Set(Array.isArray(data.urls) ? data.urls : []);
+05329:     console.log("[Imports] BACKEND loaded:", IMPORTED_URLS.size);
+05330:     return IMPORTED_URLS;
+05331:   } catch (e) {
+05332:     console.warn("[Imports] Could not load imports from backend:", e?.message || e);
+05333:     IMPORTED_URLS = new Set();
+05334:     return IMPORTED_URLS;
+05335:   }
+05336: }
+05337: 
+05338: 
+05339: 
+05340: 
+05341: // ================================
+05342: // Draft Topics Ã¢â‚¬â€ BACKEND load on startup
+05343: // ================================
+05344: async function loadDraftsFromBackend(workspaceId = "default") {
+05345:   const API_BASE = (window.LINKCRAFTOR_API_BASE || "http://127.0.0.1:8001").replace(/\/+$/, "");
+05346: 
+05347:   const res = await fetch(`${API_BASE}/api/draft/list?workspace_id=${encodeURIComponent(workspaceId)}&limit=200000`);
+05348:   const data = await res.json().catch(() => ({}));
+05349:   if (!res.ok) throw new Error(data?.detail || data?.error || `HTTP ${res.status}`);
+05350: 
+05351:   const rows = Array.isArray(data.topics) ? data.topics : [];
+05352:   const next = new Map();
+05353: 
+05354:   for (const r of rows) {
+05355:     const topic_id = String(r.topic_id || "").trim();
+05356:     const working_title = String(r.working_title || "").trim();
+05357:     if (!topic_id || !working_title) continue;
+05358: 
+05359:     next.set(topic_id, {
+05360:       id: `d:${topic_id}`,
+05361:       topic_id,
+05362:       working_title,
+...
+05417:   }
+05418: }
+05419: 
+05420: /**
+05421:  * Load IMPORTED_TOPICS from BACKEND (single source of truth).
+05422:  * Replaces localStorage imports completely.
+05423:  */
+05424: async function loadImportsFromBackend() {
+05425:   try {
+05426:     const base =
+05427:       (typeof window !== "undefined" && window.LINKCRAFTOR_API_BASE)
+05428:         ? String(window.LINKCRAFTOR_API_BASE).replace(/\/+$/, "")
+05429:         : "http://127.0.0.1:8001";
+05430: 
+05431:     const ws = getCurrentWorkspaceId("default");
+05432: const url = `${base}/api/urls/list?workspace_id=${encodeURIComponent(ws)}&limit=200000`;
+05433:     const res = await fetch(url);
+05434:     const data = await res.json().catch(() => ({}));
+05435: 
+05436:     if (!res.ok) {
+05437:       const msg = data?.detail || data?.error || `HTTP ${res.status}`;
+05438:       throw new Error(msg);
+05439:     }
+05440: 
+05441:     const urls = Array.isArray(data.urls) ? data.urls : [];
+05442: 
+05443:     // Reset in-memory structures (same as before)
+05444:     IMPORTED_TOPICS.length = 0;
+05445:     IMPORT_TITLE_INDEX.clear();
+05446:     IMPORT_URL_INDEX.clear();
+05447: 
+...
+05713: 
+05714: // ========================== BOOT ===============================
+05715: async function boot() {
+05716: 
+05717: 
+05718:   applyStopwords();
+05719:   loadSettingsFromStore();
+05720: 
+05721:   loadLinkedSet();
+05722:   loadRejectedSet();
+05723:   wireDecisionButtons();
+05724:   LINKED_MAP = new Map();
+05725:   loadImportedUrlsLocal();
+05726: 
+05727:   // NEW: reload imported topics (sitemap/backup/draft/external) from localStorage
+05728:   loadImportsFromBackend(); // DISABLED: /api/urls/list not available
+05729: 
+05730: 
+05731: 
+05732:   loadTitleIndexFromLocal();
+05733:   loadPublishedTopics();
+05734:   loadDraftTopics();
+05735: 
+05736:   const recovered = loadState();
+05737:   if (!recovered) {
+05738:     safeSetText(docCountMeta, "Doc 0 of 0", "docCountMeta");
+05739:     updateDocNavButtons();
+05740:     underlineLinkedPhrases();
+05741:     highlightBucketKeywords();
+05742:     updateHighlightBadge();
+05743:     rebuildEngineHighlightsPanel();
+...
+05918:           if (inDraft) {
+05919:             inDraft.setAttribute("accept", ".csv,.txt");
+05920:             inDraft.value = "";
+05921:             closeMenu(); inDraft.click();
+05922:           }
+05923:           return;
+05924:         }
+05925: 
+05926:        if (action === "clear-imports") {
+05927:   (async () => {
+05928:     try {
+05929:       const base = (window.LINKCRAFTOR_API_BASE || "http://127.0.0.1:8001").replace(/\/+$/, "");
+05930:       const ws = getCurrentWorkspaceId("default");
+05931: 
+05932:       // 1) Clear sitemap/imported URLs (backend)
+05933:       await fetch(`${base}/api/urls/clear?workspace_id=${encodeURIComponent(ws)}`, { method: "POST" });
+05934: 
+05935:       // 2) Clear draft map (backend)  ?
+05936:       const r2 = await fetch(`${base}/api/draft/clear?workspace_id=${encodeURIComponent(ws)}`, { method: "POST" });
+05937:       const d2 = await r2.json().catch(() => ({}));
+05938:       if (!r2.ok) throw new Error(d2?.detail || d2?.error || `HTTP ${r2.status}`);
+05939: 
+05940:       // 3) Reload both backend stores to repaint UI immediately
+05941:       await loadImportsFromBackend();
+05942:       await loadDraftsFromBackend(ws);
+05943: 
+05944:       // 4) Update unified badge
+05945:       updateImportBadge();
+05946: 
+05947:       closeMenu();
+05948:       alert("Imported URLs + Draft map cleared (backend).");
+05949:     } catch (e) {
+05950:       console.error("[clear-imports] failed:", e);
+05951:       alert("Clear failed: " + (e?.message || e));
+...
+06006:   if (CURRENT_IMPORT_KIND !== "draft") {
+06007:     alert("External URL import is disabled here. Use the External Resolver flow instead.");
+06008:     return;
+06009:   }
+06010: 
+06011:   try {
+06012:   // Use the backend draft importer that already exists earlier in app.js
+06013:   const API_BASE = (window.LINKCRAFTOR_API_BASE || "http://127.0.0.1:8001").replace(/\/+$/, "");
+06014: 
+06015:   const fd = new FormData();
+06016:   fd.append("file", file);
+06017: 
+06018:   const ws = getCurrentWorkspaceId("default");
+06019: 
+06020:   const res = await fetch(
+06021:     `${API_BASE}/api/draft/import?workspace_id=${encodeURIComponent(ws)}`,
+06022:     { method: "POST", body: fd }
+06023:   );
+06024:   const r = await res.json().catch(() => ({}));
+06025:   if (!res.ok) throw new Error(r?.detail || r?.error || `HTTP ${res.status}`);
+06026: 
+06027:   // Reload draft topics into memory (same logic you already use elsewhere)
+06028:   const res2 = await fetch(
+06029:     `${API_BASE}/api/draft/list?workspace_id=${encodeURIComponent(ws)}&limit=200000`
+06030:   );
+06031:   const data2 = await res2.json().catch(() => ({}));
+06032:   if (!res2.ok) throw new Error(data2?.detail || data2?.error || `HTTP ${res2.status}`);
+06033: 
+06034:   const rows = Array.isArray(data2.topics) ? data2.topics : [];
+06035: 
+06036:   const activeDraftIds = rows.map((_, i) => `draft_${String(i + 1).padStart(4, "0")}`);
+06037: 
+06038: await fetch(`${API_BASE}/api/site/target_pools/active_target_set/save`, {
+06039:   method: "POST",
+06040:   headers: { "Content-Type": "application/json" },
+06041:   body: JSON.stringify({
+06042:     workspace_id: ws,
+06043:     active_draft_ids: activeDraftIds,
+06044:     preserve_omitted_fields: true
+06045:   })
+06046: });
+06047: 
+06048:   // Reuse your existing mapper if present; otherwise keep it simple
+06049:   try { applyDraftToMemory?.(rows); } catch {}
+06050: 
+06051: // Update the single combined badge
+06052: await updateUnifiedImportCount(ws);
+06053: 
+...
+06350:   }
+06351: 
+06352:   function ensureImportedUrlsSet() {
+06353:     if (!window.IMPORTED_URLS || !(window.IMPORTED_URLS instanceof Set)) {
+06354:       window.IMPORTED_URLS = new Set();
+06355:     }
+06356:     return window.IMPORTED_URLS;
+06357:   }
+06358: 
+06359:  async function uploadToBackend(file) {
+06360:   const fd = new FormData();
+06361:   // Backend MUST be expecting UploadFile named "file"
+06362:   fd.append("file", file, file.name);
+06363: 
+06364:   const ws = getCurrentWorkspaceId("default");
+06365:   const url = `${API_BASE}/api/urls/import?workspace_id=${encodeURIComponent(ws)}`;
+06366:   const res = await fetch(url, { method: "POST", body: fd });
+06367: 
+06368:   const data = await res.json().catch(() => ({}));
+06369:   if (!res.ok) {
+06370:     const detail = data?.detail || data?.error || `HTTP ${res.status}`;
+06371:     throw new Error(detail);
+06372:   }
+06373:   return data;
+06374: }
+06375: 
+06376:   async function reloadFromBackend() {
+06377:   const ws = getCurrentWorkspaceId("default");
+06378: const url = `${API_BASE}/api/urls/list?workspace_id=${encodeURIComponent(ws)}&limit=200000`;
+06379:   const res = await fetch(url);
+06380: 
+06381:   const data = await res.json().catch(() => ({}));
+06382:   if (!res.ok) {
+06383:     const detail = data?.detail || data?.error || `HTTP ${res.status}`;
+06384:     throw new Error(detail);
+06385:   }
+06386: 
+06387:   const set = ensureImportedUrlsSet();
+06388:   const before = set.size;
+06389: 
+06390:   const urls = Array.isArray(data?.urls) ? data.urls : [];
+06391: 
+06392:   // ? GUARD: never wipe a non-empty in-memory set with an empty backend response
+06393:   // This prevents the "82 then 0" flip you keep seeing.
+...
+06461:         } else {
+06462:           window.lcSetAutosaveStatus?.("error", autosaveResult);
+06463:         }
+06464:       }
+06465:     } catch (autosaveErr) {
+06466:       console.warn("[LinkCraftor Autosave] after sitemap import failed:", autosaveErr);
+06467:       window.lcSetAutosaveStatus?.("error", autosaveErr);
+06468:     }
+06469: 
+06470: 
+06471:   if (ws) {
+06472:     try {
+06473:       const API_BASE = (window.LINKCRAFTOR_API_BASE || "http://127.0.0.1:8001").replace(/\/+$/, "");
+06474:       const importedUrls = await apiLoadImportedUrls(ws, 200000);
+06475: 
+06476:     const saveRes = await fetch(`${API_BASE}/api/site/target_pools/active_target_set/save`, {
+06477:   method: "POST",
+06478:   headers: { "Content-Type": "application/json" },
+06479:   body: JSON.stringify({
+06480:     workspace_id: ws,
+06481:     active_imported_urls: importedUrls,
+06482:     preserve_omitted_fields: true
+06483:   })
+06484: });
+06485: 
+06486:       const saveData = await saveRes.json().catch(() => ({}));
+06487:       if (!saveRes.ok) {
+06488:         throw new Error(saveData?.detail || saveData?.error || `active_target_set/save failed: HTTP ${saveRes.status}`);
+06489:       }
+06490: 
+06491: 
+06492:       console.log("[SITEMAP->ACTIVE] save result:", saveData);
+06493: 
+06494:       console.log("[SITEMAP->ACTIVE] activated imported URLs:", importedUrls.length);
+06495:     } catch (err) {
+06496:       console.warn("[SITEMAP->ACTIVE] activation/rebuild failed:", err);
+06497:     }
+06498:   }
+06499: 
+06500:   // Immediately update the existing count display
+06501:   try {
+06502:     const el = document.getElementById("importCount");
+06503:     setImportCount(ws ? (after || 0) : 0);
+...
+06953:           localStorage.removeItem(connectAttemptKey);
+06954:           connectAttemptUncertain = false;
+06955:           alert("Connection request rejected before activation. Check the request or service availability.");
+06956:         } else {
+06957:           alert("Connection outcome is uncertain. Verify the workspace with the backend before retrying.");
+06958:         }
+06959:         return;
+06960:       }
+06961: 
+06962:         const identity = lcMakeNewWorkspaceIdentity(data.domain || domain, customWorkspaceName);
+06963: 
+06964:         // Use backend canonical workspace ID for all runtime engines.
+06965:         // Do NOT use timestamped identity.workspaceId for RB2/target pools.
+06966:         const workspaceId = data.workspace_id;
+06967:         const workspaceName = data.workspace_name || customWorkspaceName || identity.workspaceName;
+06968:         const sessionId = localStorage.getItem("lc_active_session_id_" + workspaceId) || identity.sessionId;
+06969:         const cleanDomain = data.domain || identity.cleanDomain;
+06970: 
+06971:         if (!workspaceId) {
+06972:           alert("Could not connect domain: missing backend workspace ID");
+06973:           return;
+06974:         }
+06975: 
+06976:         // The canonical backend response confirms submission.
+06977:         localStorage.removeItem(connectAttemptKey);
+06978:         connectAttemptUncertain = false;
+06979: 
+06980:         localStorage.setItem("lc_workspace_id", workspaceId);
+06981:         localStorage.setItem("lc_domain", cleanDomain);
+06982:         localStorage.setItem(
+06983:           "lc_workspace_name_" + workspaceId,
+06984:           workspaceName
+06985:         );
+06986:         displayActiveWorkspaceName(workspaceName);
+06987:         // LC_STORE_DOMAIN_WORKSPACE_MODE_1_3
+06988:         localStorage.setItem("lc_workspace_mode", "domain");
+06989:         localStorage.setItem("lc_active_session_id_" + workspaceId, sessionId);
+06990: 
+06991:         window.LINKCRAFTOR_WORKSPACE_ID = workspaceId;
+06992:         window.CURRENT_WORKSPACE_ID = workspaceId;
+06993:         window.LC_WORKSPACE_ID = workspaceId;
+06994:         window.LC_ACTIVE_SESSION_ID = sessionId;
+06995:         window.LC_ACTIVE_SESSION_TITLE = workspaceName;
+06996:         window.LC_CONNECTED_DOMAIN = cleanDomain;
+06997:         window.CURRENT_DOMAIN = cleanDomain;
+06998: 
+06999:         // Workspace profile is persisted atomically by
+07000:         // /api/site/workspace/connect_domain.
+07001: 
+07002:         const receivedStatus = String(data.connection_status || "pending").trim().toLowerCase();
+07003:         const connectionStatus = ["processing", "failed", "disconnected", "pending"].includes(receivedStatus)
+07004:           ? receivedStatus : "pending";
+07005: 
+07006:         localStorage.setItem(
+07007:           "lc_connection_status_" + workspaceId,
+07008:           connectionStatus
+07009:         );
+07010: 
+07011:         lcResetConnectionStatusV1();
+...
+08066:           }
+08067:         } catch (e) {
+08068:           console.warn("[Logout] file session clear failed:", e?.message || e);
+08069: 
+08070:           // Cleanup failure must not prevent logout.
+08071:           try {
+08072:             showToast?.(
+08073:               errorBox,
+08074:               "Session cleanup incomplete. Signing out.",
+08075:               4000
+08076:             );
+08077:           } catch {}
+08078:         }
+08079: 
+08080:         try {
+08081:           await fetch(`${API_BASE}/api/urls/clear?workspace_id=${encodeURIComponent(ws)}`, {
+08082:             method: "POST",
+08083:           });
+08084:         } catch (e) {
+08085:           console.warn("[Logout] URL clear failed:", e?.message || e);
+08086:         }
+08087: 
+08088:         try {
+08089:           await fetch(`${API_BASE}/api/draft/clear?workspace_id=${encodeURIComponent(ws)}`, {
+08090:             method: "POST",
+08091:           });
+08092:         } catch (e) {
+08093:           console.warn("[Logout] draft clear failed:", e?.message || e);
+08094:         }
+08095:       }
+08096: 
+08097:       try { localStorage.removeItem("lc_domain"); } catch {}
+08098:       try { localStorage.removeItem("lc_workspace_id"); } catch {}
+08099: 
+08100:       window.LINKCRAFTOR_WORKSPACE_ID = "";
+08101:       window.CURRENT_WORKSPACE_ID = "";
+08102:       window.LC_WORKSPACE_ID = "";
+08103:       window.LC_ACTIVE_DOC_ID = "";
+08104: 
+08105:         // LC_LOGOUT_HARD_RESET_PATCH_V1
+08106:         try { if (ws) localStorage.removeItem("lc_active_session_id_" + ws); } catch {}
+08107:         try { localStorage.removeItem("workspace_id"); } catch {}
+08108: 
+08109:         window.LC_ACTIVE_SESSION_ID = "";
+08110:         window.LC_ACTIVE_SESSION_TITLE = "";
+08111:         window.LC_CONNECTED_DOMAIN = "";
+08112:         window.CURRENT_DOMAIN = "";
+08113: 
+08114:         try { clearState(); } catch {}
+08115:         try { docs.splice(0, docs.length); } catch {}
+08116:         try { currentIndex = -1; } catch {}
+08117: 
+08118:         try {
+08119:           if (viewerEl) {
+08120:             viewerEl.innerHTML = "<div class='doc-root'><p>Upload a document to begin editing...</p></div>";
+08121:           }
+08122:         } catch {}
+08123: 
+08124:         try {
+08125:           if (editor) editor.innerHTML = "";
+08126:         } catch {}
+...
+08227: function lcGetAutosaveWorkspaceId(){
+08228:   try {
+08229:     return (
+08230:       window.LC_WORKSPACE_ID ||
+08231:       window.CURRENT_WORKSPACE_ID ||
+08232:       (typeof getCurrentWorkspaceId === "function" ? getCurrentWorkspaceId("") : "") ||
+08233:       ""
+08234:     );
+08235:   } catch(e) {
+08236:     return "";
+08237:   }
+08238: }
+08239: 
+08240: function lcGetAutosaveSessionId(){
+08241:   try {
+08242:     if (window.LC_ACTIVE_SESSION_ID) return window.LC_ACTIVE_SESSION_ID;
+08243: 
+08244:     const ws = lcGetAutosaveWorkspaceId();
+08245:     const key = "lc_active_session_id_" + ws;
+08246:     let existing = localStorage.getItem(key);
+08247: 
+08248:     if (!existing) {
+08249:       existing = "autosave_" + new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14);
+08250:       localStorage.setItem(key, existing);
+08251:     }
+08252: 
+08253:     window.LC_ACTIVE_SESSION_ID = existing;
+08254:     return existing;
+08255:   } catch(e) {
+08256:     return "autosave_fallback_session";
+08257:   }
+08258: }
+08259: 
+08260: function lcGetEditorSnapshot(){
+08261:   const editor =
+08262:     document.querySelector("#editor") ||
+08263:     document.querySelector(".ql-editor") ||
+08264:     document.querySelector("[contenteditable='true']");
+08265: 
+08266:   const html = editor ? editor.innerHTML : "";
+08267:   const text = editor ? editor.innerText : "";
+08268: 
+08269:   return {
+08270:     document_id: window.LC_ACTIVE_DOCUMENT_ID || window.ACTIVE_DOCUMENT_ID || "active_document",
+08271:     title: window.LC_ACTIVE_DOCUMENT_TITLE || document.title || "Untitled Document",
+08272:     filename: window.LC_ACTIVE_DOCUMENT_FILENAME || "",
+08273:     html: html,
+08274:     text: text,
+08275:     metadata: {
+08276:       source: "frontend_autosave",
+08277:       captured_at: new Date().toISOString()
+08278:     }
+08279:   };
+08280: }
+08281: 
+08282: 
+08283: 
+08284: 
+08285: function lcFixMojibakeText(value){
+08286:   let text = String(value || "");
+...
+08402:     };
+08403:   }
+08404: 
+08405:   window.LC_AUTOSAVE_STATE.saving = true;
+08406:   window.LC_AUTOSAVE_STATE.lastError = null;
+08407: 
+08408:   try {
+08409:     const ws = lcGetAutosaveWorkspaceId();
+08410:     const sessionId = lcGetAutosaveSessionId();
+08411:     const autosaveDocuments = lcGetAutosaveDocumentsSnapshot();
+08412:     const doc = autosaveDocuments[0] || lcGetEditorSnapshot();
+08413: 
+08414:     const payload = {
+08415:       workspace_id: ws,
+08416:       session_id: sessionId,
+08417:       domain: window.LC_CONNECTED_DOMAIN || window.CURRENT_DOMAIN || "",
+08418:       title: window.LC_ACTIVE_SESSION_TITLE || "Autosaved Workspace Session",
+08419:       active_document_id: doc.document_id,
+08420:       documents: autosaveDocuments,
+08421:       imported_urls: lcAutosaveArray(window.IMPORTED_URLS || window.LC_IMPORTED_URLS),
+08422:       draft_topics: lcAutosaveArray(window.DRAFT_TOPICS || window.LC_DRAFT_TOPICS),
+08423:       engine_state: {
+08424:         reason: reason || "manual_autosave",
+08425:         last_engine_run: window.LC_LAST_ENGINE_RUN || null,
+08426:         accepted_links: lcAutosaveArray(window.LC_ACCEPTED_LINKS),
+08427:         rejected_links: lcAutosaveArray(window.LC_REJECTED_LINKS),
+08428:         manual_links: lcAutosaveArray(window.LC_MANUAL_LINKS)
+08429:       },
+08430:       decisions: lcAutosaveArray(window.LC_LINK_DECISIONS)
+08431:     };
+08432: 
+08433:     const res = await fetch("/api/workspace/autosave", {
+08434:       method: "POST",
+08435:       headers: {
+08436:         "Content-Type": "application/json"
+08437:       },
+08438:       body: JSON.stringify(payload)
+08439:     });
+08440: 
+...
+08608:     }
+08609: 
+08610:     const documentsBlock = data.documents || {};
+08611:     const savedDocs = Array.isArray(documentsBlock.documents)
+08612:       ? documentsBlock.documents
+08613:       : [];
+08614: 
+08615:     if (!savedDocs.length) {
+08616:       alert("Workspace opened, but no saved documents were found.");
+08617:       return;
+08618:     }
+08619: 
+08620:     window.LINKCRAFTOR_WORKSPACE_ID = workspaceId;
+08621:     window.CURRENT_WORKSPACE_ID = workspaceId;
+08622:     window.LC_WORKSPACE_ID = workspaceId;
+08623:     window.LC_ACTIVE_SESSION_ID = sessionId;
+08624: 
+08625:     try { localStorage.setItem("lc_workspace_id", workspaceId); } catch {}
+08626:     lcResetConnectionStatusV1();
+08627:     updateConnectionStatus("", "pending");
+08628:     void lcRefreshConnectionStatusV1();
+08629: 
+08630:     docs.splice(0, docs.length, ...savedDocs.map(function(d, index){
+08631:       return {
+08632:         doc_id: d.document_id || d.doc_id || ("restored_doc_" + (index + 1)),
+08633:         docId: d.document_id || d.docId || d.doc_id || ("restored_doc_" + (index + 1)),
+08634:         title: d.title || d.filename || ("Restored Document " + (index + 1)),
+08635:         filename: d.filename || d.title || ("restored-document-" + (index + 1)),
+08636:         html: d.html || "",
+08637:         text: d.text || "",
+08638:         metadata: d.metadata || {}
+...
+08662:       const importsBlock = data.imported_sitemaps || {};
+08663:       const imported = Array.isArray(importsBlock.imported_urls) ? importsBlock.imported_urls : [];
+08664:       window.LC_IMPORTED_URLS = imported;
+08665:       window.IMPORTED_URLS = new Set(imported);
+08666:     } catch(e) {}
+08667: 
+08668:     try {
+08669:       const draftsBlock = data.draft_topics || {};
+08670:       const draftRows = Array.isArray(draftsBlock.draft_topics) ? draftsBlock.draft_topics : [];
+08671:       window.LC_DRAFT_TOPICS = draftRows;
+08672:       window.DRAFT_TOPICS = draftRows;
+08673:     } catch(e) {}
+08674: 
+08675:     try {
+08676:       const engineBlock = data.engine_state || {};
+08677:       window.LC_LAST_ENGINE_RUN = engineBlock.last_engine_run || null;
+08678:       window.LC_ACCEPTED_LINKS = engineBlock.accepted_links || [];
+08679:       window.LC_REJECTED_LINKS = engineBlock.rejected_links || [];
+08680:       window.LC_MANUAL_LINKS = engineBlock.manual_links || [];
+08681:     } catch(e) {}
+08682: 
+08683:     try { updateImportBadge(); } catch(e) {}
+08684:     try { updateUnifiedImportCount?.(workspaceId); } catch(e) {}
+08685: 
+08686:     const panel = document.getElementById("workFolderPanel");
+08687:     if (panel) panel.style.display = "none";
+08688: 
+08689:     try { showToast(errorBox, "Workspace opened.", 1800); } catch(e) {}
+08690: 
+08691:     console.log("[Workspace Restore] opened", {
+08692:       workspaceId,
+
+===========================================================================
+12.1.4 - AUTOSAVE AND RESTORATION BOUNDARY
+===========================================================================
+
+FILE: frontend/public/assets/js/app.js
+SHA256: ce5a3a8741e8254fdd34c322dc5ee0cacb5260c02c006bbe76a117578e17cb58
+Relevant references: 11
+...
+00988:     // FALLBACK MATCHER (client-side, self-contained)
+00989:     // Matches drafts to imported sitemap URLs by final slug, ignoring:
+00990:     // - "/drafts/" path segment in draft planned_url
+00991:     // - "Drafts " prefix in working_title
+00992:     // -------------------------------------------------------------------
+00993:     (async function applyLocalAuditFallback(){
+00994:       try {
+00995:         // Only run fallback if backend has no matches
+00996:         const matchedArr = Array.isArray(data?.matched) ? data.matched : [];
+00997:         if (matchedArr.length > 0) return;
+00998: 
+00999:         // Gather imports from the canonical place your backend hydrate uses
+01000:         const importedSet =
+01001:           (window.IMPORTED_URLS && window.IMPORTED_URLS instanceof Set) ? window.IMPORTED_URLS :
+01002:           ((typeof IMPORTED_URLS !== "undefined" && IMPORTED_URLS instanceof Set) ? IMPORTED_URLS : null);
+01003: 
+01004:         // If imports not ready, attempt one hydrate (race-proof)
+01005:         if ((!importedSet || importedSet.size === 0) && typeof window.__LC_reloadFromBackend === "function") {
+01006:           try { await window.__LC_reloadFromBackend(); } catch {}
+01007:         }
+01008: 
+01009:         const importedSet2 =
+01010:           (window.IMPORTED_URLS && window.IMPORTED_URLS instanceof Set) ? window.IMPORTED_URLS :
+01011:           ((typeof IMPORTED_URLS !== "undefined" && IMPORTED_URLS instanceof Set) ? IMPORTED_URLS : null);
+01012: 
+01013:         const imported = importedSet2 ? Array.from(importedSet2) : [];
+01014:         if (!imported.length) {
+01015:           console.log("[AuditCard] FALLBACK skipped: no imported URLs available");
+01016:           return;
+01017:         }
+01018: 
+01019:         // Drafts: prefer explicit list from payload; otherwise use "missing"
+01020:         const missingArr = Array.isArray(data?.missing) ? data.missing : [];
+01021:         const draftsRaw =
+01022:           (Array.isArray(data?.drafts) ? data.drafts :
+01023:           (Array.isArray(data?.draft_topics) ? data.draft_topics :
+01024:           (Array.isArray(data?.topics) ? data.topics : [])));
+01025: 
+01026:         const drafts = draftsRaw.length ? draftsRaw : missingArr;
+01027:         if (!Array.isArray(drafts) || drafts.length === 0) {
+01028:           console.log("[AuditCard] FALLBACK skipped: no drafts available");
+01029:           return;
+01030:         }
+01031: 
+01032:         function normText(s){
+01033:           return String(s || "")
+01034:             .toLowerCase()
+01035:             .replace(/&/g, " and ")
+01036:             .replace(/['"]/g, "")
+01037:             .replace(/[^a-z0-9\s-]/g, " ")
+01038:             .replace(/\s+/g, " ")
+01039:             .trim();
+01040:         }
+01041: 
+01042:         function slugifyLite(s){
+01043:           return normText(s)
+01044:             .replace(/\s+/g, "-")
+01045:             .replace(/-+/g, "-")
+01046:             .replace(/^-|-$/g, "");
+01047:         }
+01048: 
+01049:         function stripDraftsPrefix(title){
+01050:           return String(title || "").replace(/^drafts?\s+/i, "").trim();
+01051:         }
+01052: 
+01053:         function urlLastSlug(u){
+01054:           try{
+01055:             const url = String(u || "").trim();
+01056:             if (!url) return "";
+01057:             const clean = url.split("#")[0].split("?")[0].replace(/\/+$/, "");
+01058:             const parts = clean.split("/").filter(Boolean);
+...
+08192: 
+08193:       if (connectButton) {
+08194:         const uncertain = Boolean(
+08195:           localStorage.getItem(
+08196:             "lc_connect_domain_unverified_attempt_v1"
+08197:           )
+08198:         );
+08199: 
+08200:         // Reopening the modal must not inherit a stale disabled state.
+08201:         // Active request protection remains in the click handler.
+08202:         connectButton.disabled = false;
+08203:         connectButton.textContent = "Connect Domain";
+08204:       }
+08205: 
+08206:       if (domainModal) {
+08207:         domainModal.style.display = "flex";
+08208:       }
+08209: 
+08210:       console.log("[Logout] Hard workspace disconnect complete. Domain reconnect required.");
+08211:     });
+08212:   });
+08213: })();
+08214: 
+08215: 
+08216: // ============================================================
+08217: // LinkCraftor Workspace Autosave Engine
+08218: // Phase 3.1: Base autosave function
+08219: // ============================================================
+08220: 
+08221: window.LC_AUTOSAVE_STATE = window.LC_AUTOSAVE_STATE || {
+08222:   lastSavedAt: null,
+08223:   saving: false,
+08224:   lastError: null
+08225: };
+08226: 
+08227: function lcGetAutosaveWorkspaceId(){
+08228:   try {
+08229:     return (
+08230:       window.LC_WORKSPACE_ID ||
+08231:       window.CURRENT_WORKSPACE_ID ||
+08232:       (typeof getCurrentWorkspaceId === "function" ? getCurrentWorkspaceId("") : "") ||
+08233:       ""
+08234:     );
+08235:   } catch(e) {
+08236:     return "";
+08237:   }
+08238: }
+08239: 
+08240: function lcGetAutosaveSessionId(){
+08241:   try {
+08242:     if (window.LC_ACTIVE_SESSION_ID) return window.LC_ACTIVE_SESSION_ID;
+08243: 
+08244:     const ws = lcGetAutosaveWorkspaceId();
+08245:     const key = "lc_active_session_id_" + ws;
+08246:     let existing = localStorage.getItem(key);
+08247: 
+08248:     if (!existing) {
+08249:       existing = "autosave_" + new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14);
+08250:       localStorage.setItem(key, existing);
+08251:     }
+08252: 
+08253:     window.LC_ACTIVE_SESSION_ID = existing;
+08254:     return existing;
+08255:   } catch(e) {
+08256:     return "autosave_fallback_session";
+08257:   }
+08258: }
+08259: 
+08260: function lcGetEditorSnapshot(){
+08261:   const editor =
+08262:     document.querySelector("#editor") ||
+08263:     document.querySelector(".ql-editor") ||
+08264:     document.querySelector("[contenteditable='true']");
+08265: 
+08266:   const html = editor ? editor.innerHTML : "";
+08267:   const text = editor ? editor.innerText : "";
+08268: 
+08269:   return {
+08270:     document_id: window.LC_ACTIVE_DOCUMENT_ID || window.ACTIVE_DOCUMENT_ID || "active_document",
+08271:     title: window.LC_ACTIVE_DOCUMENT_TITLE || document.title || "Untitled Document",
+08272:     filename: window.LC_ACTIVE_DOCUMENT_FILENAME || "",
+08273:     html: html,
+08274:     text: text,
+08275:     metadata: {
+08276:       source: "frontend_autosave",
+08277:       captured_at: new Date().toISOString()
+08278:     }
+08279:   };
+08280: }
+08281: 
+08282: 
+08283: 
+08284: 
+08285: function lcFixMojibakeText(value){
+08286:   let text = String(value || "");
+08287: 
+08288:   const replacements = [
+08289:     ["\u00e2\u20ac\u201d", "\u2014"],
+08290:     ["\u00e2\u20ac\u201c", "\u2013"],
+08291:     ["\u00e2\u20ac\u02dc", "\u2018"],
+08292:     ["\u00e2\u20ac\u2122", "\u2019"],
+08293:     ["\u00e2\u20ac\u0153", "\u201c"],
+08294:     ["\u00e2\u20ac\u009d", "\u201d"],
+08295:     ["\u00e2\u20ac\u00a6", "\u2026"],
+08296:     ["\u00c2\u00a0", " "],
+08297:     ["\u00c2", ""]
+08298:   ];
+08299: 
+08300:   for (const pair of replacements) {
+08301:     text = text.split(pair[0]).join(pair[1]);
+08302:   }
+08303: 
+08304:   return text;
+08305: }
+08306: 
+08307: function lcGetAutosaveDocumentsSnapshot(){
+08308:   try {
+08309:     const docsSource = (typeof window.LC_getDocsSnapshot === "function") ? window.LC_getDocsSnapshot() : [];
+08310:     if (Array.isArray(docsSource) && docsSource.length) {
+08311:       return docsSource.map(function(d, index){
+08312:         const rawText = lcFixMojibakeText(d.text || "").trim();
+08313:         const rawHtml = lcFixMojibakeText(d.html || "").trim();
+08314: 
+08315:         const isPlaceholder =
+08316:           rawText === "Upload a document to begin editing?" ||
+08317:           rawText === "Upload a document to begin editing?" ||
+08318:           rawHtml.includes("Upload a document to begin editing");
+08319: 
+08320:         if (isPlaceholder) return null;
+08321: 
+08322:         const id = d.doc_id || d.docId || d.document_id || ("doc_" + (index + 1));
+08323:         return {
+08324:           document_id: id,
+08325:           doc_id: id,
+08326:           docId: id,
+08327:           title: lcFixMojibakeText(d.title || d.filename || ("Document " + (index + 1))),
+08328:           filename: lcFixMojibakeText(d.filename || ""),
+08329:           ext: d.ext || ((d.filename || "").match(/\.[^.]+$/)?.[0] || ""),
+08330:           html: rawHtml,
+08331:           text: rawText,
+08332:           metadata: d.metadata || {},
+08333:           code: d.code || d.shortCode || ""
+08334:         };
+08335:       });
+08336:     }
+08337: 
+08338:     const fallback = lcGetEditorSnapshot();
+08339: 
+08340:     const isPlaceholder =
+08341:       String(fallback.text || "").trim() === "Upload a document to begin editing?" ||
+08342:       String(fallback.text || "").trim() === "Upload a document to begin editing?";
+08343: 
+08344:     if (isPlaceholder) {
+08345:       return [];
+08346:     }
+08347: 
+08348:     return [fallback];
+08349:   } catch(e) {
+08350:     return [];
+08351:   }
+08352: }
+08353: 
+08354: function lcAutosaveArray(value){
+08355:   try {
+08356:     if (!value) return [];
+08357:     if (Array.isArray(value)) return value;
+08358:     if (value instanceof Set) return Array.from(value).map(function(item){
+08359:       if (typeof item === "string") return { url: item };
+08360:       return item;
+08361:     });
+08362:     if (value instanceof Map) return Array.from(value.values());
+08363:     if (typeof value === "object") return Object.values(value);
+08364:     return [];
+08365:   } catch(e) {
+08366:     return [];
+08367:   }
+08368: }
+08369: 
+08370: async function lcAutosaveWorkspaceSession(reason){
+08371: 
+08372:   const autosaveWorkspaceId = String(
+08373:     window.LC_WORKSPACE_ID ||
+08374:     window.currentWorkspaceId ||
+08375:     localStorage.getItem("lc_workspace_id") ||
+08376:     localStorage.getItem("workspace_id") ||
+08377:     ""
+08378:   ).trim();
+08379: 
+08380:   if (
+08381:     !autosaveWorkspaceId ||
+08382:     autosaveWorkspaceId === "default" ||
+08383:     autosaveWorkspaceId === "null" ||
+08384:     autosaveWorkspaceId === "undefined"
+08385:   ) {
+08386:     console.debug(
+08387:       "[LinkCraftor Autosave] skipped: workspace_id unavailable"
+08388:     );
+08389: 
+08390:     return {
+08391:       ok: true,
+08392:       skipped: true,
+08393:       reason: "workspace_id_unavailable",
+08394:     };
+08395:   }
+08396: 
+08397:   if (window.LC_AUTOSAVE_STATE.saving) {
+08398:     return {
+08399:       ok: false,
+08400:       skipped: true,
+08401:       reason: "autosave_already_running"
+08402:     };
+08403:   }
+08404: 
+08405:   window.LC_AUTOSAVE_STATE.saving = true;
+...
+08558:     lcRunTimedAutosave();
+08559:   }, 30000);
+08560: 
+08561:   console.log("[LinkCraftor Autosave] 30-second timer started");
+08562: }
+08563: 
+08564: window.lcSetAutosaveStatus = lcSetAutosaveStatus;
+08565: window.lcRunTimedAutosave = lcRunTimedAutosave;
+08566: window.lcStartAutosaveTimer = lcStartAutosaveTimer;
+08567: 
+08568: if (document.readyState === "loading") {
+08569:   document.addEventListener("DOMContentLoaded", function(){
+08570:     lcStartAutosaveTimer();
+08571:   });
+08572: } else {
+08573:   lcStartAutosaveTimer();
+08574: }
+08575: 
+08576: 
+08577: 
+08578: 
+08579: 
+08580: 
+08581: 
+08582: 
+08583: 
+08584: 
+08585: 
+08586: 
+08587: 
+08588: // ============================================================
+08589: // Workspace Folder Restore
+08590: // Opens a saved workspace file directly into the editor
+08591: // ============================================================
+08592: 
+08593: window.LC_openWorkspaceFileInEditor = async function(workspaceId, sessionId){
+08594:   if (!workspaceId || !sessionId) {
+08595:     alert("This workspace has no saved session yet.");
+08596:     return;
+08597:   }
+08598: 
+08599:   try {
+08600:     const res = await fetch(
+08601:       `/api/workspace/saved-session?workspace_id=${encodeURIComponent(workspaceId)}&session_id=${encodeURIComponent(sessionId)}`
+08602:     );
+08603: 
+08604:     const data = await res.json();
+08605: 
+08606:     if (!res.ok || !data.ok) {
+08607:       throw new Error(data.detail || "Could not open workspace");
+08608:     }
+08609: 
+08610:     const documentsBlock = data.documents || {};
+08611:     const savedDocs = Array.isArray(documentsBlock.documents)
+08612:       ? documentsBlock.documents
+08613:       : [];
+08614: 
+08615:     if (!savedDocs.length) {
+08616:       alert("Workspace opened, but no saved documents were found.");
+08617:       return;
+08618:     }
+08619: 
+08620:     window.LINKCRAFTOR_WORKSPACE_ID = workspaceId;
+08621:     window.CURRENT_WORKSPACE_ID = workspaceId;
+08622:     window.LC_WORKSPACE_ID = workspaceId;
+08623:     window.LC_ACTIVE_SESSION_ID = sessionId;
+08624: 
+08625:     try { localStorage.setItem("lc_workspace_id", workspaceId); } catch {}
+08626:     lcResetConnectionStatusV1();
+08627:     updateConnectionStatus("", "pending");
+08628:     void lcRefreshConnectionStatusV1();
+08629: 
+08630:     docs.splice(0, docs.length, ...savedDocs.map(function(d, index){
+08631:       return {
+08632:         doc_id: d.document_id || d.doc_id || ("restored_doc_" + (index + 1)),
+08633:         docId: d.document_id || d.docId || d.doc_id || ("restored_doc_" + (index + 1)),
+08634:         title: d.title || d.filename || ("Restored Document " + (index + 1)),
+08635:         filename: d.filename || d.title || ("restored-document-" + (index + 1)),
+08636:         html: d.html || "",
+08637:         text: d.text || "",
+08638:         metadata: d.metadata || {}
+08639:       };
+08640:     }));
+08641: 
+08642:     currentIndex = 0;
+08643: 
+08644:     try { saveState(); } catch(e) {}
+08645:     try { refreshDropdown(); } catch(e) {}
+08646:     try { updateDocNavButtons(); } catch(e) {}
+08647:     try { renderDoc(0); } catch(e) { console.warn("[Workspace Restore] renderDoc failed:", e); }
+08648: 
+08649:     try {
+08650:       if (documentsBlock.active_document_id) {
+08651:         const activeIdx = docs.findIndex(function(d){
+08652:           return String(d.doc_id || d.docId || "") === String(documentsBlock.active_document_id);
+08653:         });
+08654:         if (activeIdx >= 0) {
+08655:           currentIndex = activeIdx;
+08656:           renderDoc(activeIdx);
+08657:         }
+08658:       }
+08659:     } catch(e) {}
+08660: 
+08661:     try {
+08662:       const importsBlock = data.imported_sitemaps || {};
+08663:       const imported = Array.isArray(importsBlock.imported_urls) ? importsBlock.imported_urls : [];
+08664:       window.LC_IMPORTED_URLS = imported;
+08665:       window.IMPORTED_URLS = new Set(imported);
+08666:     } catch(e) {}
+08667: 
+08668:     try {
+08669:       const draftsBlock = data.draft_topics || {};
+08670:       const draftRows = Array.isArray(draftsBlock.draft_topics) ? draftsBlock.draft_topics : [];
+08671:       window.LC_DRAFT_TOPICS = draftRows;
+08672:       window.DRAFT_TOPICS = draftRows;
+08673:     } catch(e) {}
+08674: 
+08675:     try {
+08676:       const engineBlock = data.engine_state || {};
+08677:       window.LC_LAST_ENGINE_RUN = engineBlock.last_engine_run || null;
+08678:       window.LC_ACCEPTED_LINKS = engineBlock.accepted_links || [];
+08679:       window.LC_REJECTED_LINKS = engineBlock.rejected_links || [];
+08680:       window.LC_MANUAL_LINKS = engineBlock.manual_links || [];
+08681:     } catch(e) {}
+08682: 
+08683:     try { updateImportBadge(); } catch(e) {}
+08684:     try { updateUnifiedImportCount?.(workspaceId); } catch(e) {}
+08685: 
+08686:     const panel = document.getElementById("workFolderPanel");
+08687:     if (panel) panel.style.display = "none";
+08688: 
+08689:     try { showToast(errorBox, "Workspace opened.", 1800); } catch(e) {}
+08690: 
+08691:     console.log("[Workspace Restore] opened", {
+08692:       workspaceId,
+08693:       sessionId,
+08694:       documents: docs.length
+08695:     });
+08696: 
+08697:   } catch(e) {
+08698:     console.warn("[Workspace Restore] failed:", e);
+08699:     alert("Could not open workspace: " + (e.message || e));
+08700:   }
+08701: };
+08702: 
+
+FILE: frontend/public/index.html
+SHA256: e4fcd4e62cd514d4f4a39def38882835d6038fd141f459e15eb4023735359270
+Relevant references: 4
+...
+03773:           <div class="lc-cw-trust">
+03774:             <strong>Live website workspace</strong>
+03775:             LinkCraftor connects this workspace to your live domain and builds a Live Domain Target Pool from discovered site URLs.
+03776:           </div>
+03777:         </div>
+03778:       </div>
+03779: 
+03780:       <div class="lc-cw-actions">
+03781:         <button id="btnCreateWorkspaceCancel" class="lc-cw-cancel" type="button">Cancel</button>
+03782:         <button id="btnConnectDomain" class="btn-primary lc-cw-continue" type="button">
+03783:           Connect Domain
+03784:         </button>
+03785:       </div>
+03786:     </div>
+03787:   </div>
+03788: </div>
+03789: 
+03790: <script>
+03791:   (function(){
+03792:     const btn = document.getElementById("workFolderBtn");
+03793:     const panel = document.getElementById("workFolderPanel");
+03794:     const close = document.getElementById("workFolderClose");
+03795: 
+03796: 
+03797: 
+03798:     async function loadWorkspaceFileIntoEditor(workspaceId, sessionId){
+03799:       if (!workspaceId || !sessionId) {
+03800:         alert("This workspace has no saved session yet.");
+03801:         return;
+03802:       }
+03803: 
+03804:       try {
+03805:         const res = await fetch(
+03806:           `/api/workspace/saved-session?workspace_id=${encodeURIComponent(workspaceId)}&session_id=${encodeURIComponent(sessionId)}`
+03807:         );
+03808:         const data = await res.json();
+03809: 
+03810:         if (!res.ok || !data.ok) {
+03811:           throw new Error(data.detail || "Could not open workspace");
+03812:         }
+03813: 
+03814:         const documentsBlock = data.documents || {};
+03815:         const savedDocs = Array.isArray(documentsBlock.documents)
+03816:           ? documentsBlock.documents
+03817:           : [];
+03818: 
+03819:         if (!savedDocs.length) {
+03820:           alert("Workspace opened, but no saved documents were found.");
+03821:           return;
+03822:         }
+03823: 
+03824:         window.LINKCRAFTOR_WORKSPACE_ID = workspaceId;
+03825:         window.CURRENT_WORKSPACE_ID = workspaceId;
+03826:         window.LC_WORKSPACE_ID = workspaceId;
+03827:         window.LC_ACTIVE_SESSION_ID = sessionId;
+03828: 
+03829:         try { localStorage.setItem("lc_workspace_id", workspaceId); } catch {}
+03830: 
+03831:         if (typeof docs !== "undefined" && Array.isArray(docs)) {
+...
+03981:                   background:#f8fafc;
+03982:                 "
+03983:               >
+03984:                 <button
+03985:                   type="button"
+03986:                   class="lc-workspace-file"
+03987:                   data-workspace-id="${workspaceId}"
+03988:                   data-session-id="${sessionId}"
+03989:                   style="width:100%;text-align:left;border:0;background:transparent;padding:0;cursor:pointer;"
+03990:                 >
+03991:                   <div style="font-weight:800;color:#0f172a;font-size:14px;">${name}</div>
+03992:                   <div style="font-size:12px;color:#64748b;margin-top:4px;">${updated}</div>
+03993:                   ${badgeHtml}
+03994:                 </button>
+03995: 
+03996:                 <div style="display:flex;gap:8px;margin-top:10px;">
+03997:                   <button type="button" class="lc-workspace-rename" data-workspace-id="${workspaceId}" data-workspace-name="${String(name).replace(/"/g, "&quot;")}" style="font-size:12px;border:1px solid #cbd5e1;background:#fff;border-radius:8px;padding:6px 8px;cursor:pointer;">Rename</button>
+03998:                   <button type="button" class="lc-workspace-delete" data-workspace-id="${workspaceId}" data-workspace-name="${String(name).replace(/"/g, "&quot;")}" style="font-size:12px;border:1px solid #fecaca;background:#fff5f5;color:#b91c1c;border-radius:8px;padding:6px 8px;cursor:pointer;">Delete</button>
+03999:                 </div>
+04000:               </div>
+04001:             `;
+04002:         }).join("");
+04003: 
+04004:         list.querySelectorAll(".lc-workspace-file").forEach(function(btn){
+04005:           btn.addEventListener("click", async function(){
+04006:             if (typeof window.LC_openWorkspaceFileInEditor === "function") {
+04007:               await window.LC_openWorkspaceFileInEditor(
+04008:                 btn.getAttribute("data-workspace-id"),
+04009:                 btn.getAttribute("data-session-id")
+04010:               );
+04011:             } else {
+04012:               alert("Workspace opener is not ready yet. Refresh and try again.");
+04013:             }
+04014:           });
+04015:         });
+04016: 
+04017:           list.querySelectorAll(".lc-workspace-rename").forEach(function(btn){
+04018:             btn.addEventListener("click", async function(e){
+04019:               e.preventDefault();
+04020:               e.stopPropagation();
+04021: 
+04022:               const workspaceId = btn.getAttribute("data-workspace-id");
+04023:               const oldName = btn.getAttribute("data-workspace-name") || "";
+04024:               const nextName = prompt("Rename workspace:", oldName);
+04025: 
+04026:               if (!nextName || !nextName.trim()) return;
+04027: 
+04028:               try {
+04029:                 const res = await fetch("/api/workspace/workspace-folder/name", {
+04030:                   method: "POST",
+04031:                   headers: { "Content-Type": "application/json" },
+04032:                   body: JSON.stringify({
+
+===========================================================================
+12.1.5 - SOURCE INTEGRITY
+===========================================================================
+Inspected source files: 6
+Missing source files: 0
+Changed source files: 0
+Implementation modifications: 0
+Existing customer data modifications: 0
+Runtime activation: NOT PERFORMED
+12.1 EVIDENCE COLLECTION: PASS
+Persistence responsibility qualification: PENDING REVIEW

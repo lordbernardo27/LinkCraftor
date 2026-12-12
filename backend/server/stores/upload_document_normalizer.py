@@ -452,6 +452,26 @@ def normalize_uploaded_document_v1(
             if value
         ]
 
+        # LC_NORMALIZED_BODY_ELIGIBILITY_V1
+        if not normalized_text.strip():
+            metadata["normalization"] = {
+                "version": NORMALIZATION_VERSION,
+                "status": NORMALIZATION_STATUS_INELIGIBLE_EXTRACTION,
+                "unicode_form": "NFC",
+                "operations": [],
+                "reason": "empty_normalized_content",
+            }
+            return _result_from_input(
+                extraction_result,
+                title=normalized_title,
+                text=normalized_text,
+                headings=normalized_headings,
+                normalization_status=(
+                    NORMALIZATION_STATUS_INELIGIBLE_EXTRACTION
+                ),
+                metadata=metadata,
+            )
+
         metadata["normalization"] = {
             "version": NORMALIZATION_VERSION,
             "status": NORMALIZATION_STATUS_SUCCESS,

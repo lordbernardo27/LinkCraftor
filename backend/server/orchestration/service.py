@@ -131,7 +131,8 @@ def mark_job_completed(
     # FIX: metadata was previously passed to BOTH the progress update and the
     # status update, merging the same dict twice. Progress just records 100%;
     # metadata rides on the terminal status change.
-    update_job_progress(job_id, 100.0)
+    # LC_IDEMPOTENT_SERVICE_COMPLETION_V1
+    # Completion is persisted in one canonical job save.
     return update_job_status(job_id, JOB_STATUS_COMPLETED, metadata=metadata or {})
 
 

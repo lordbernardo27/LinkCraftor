@@ -324,7 +324,13 @@ def _resolve_registration(
 ) -> tuple[str, Optional[Mapping[str, Any]]]:
     """Resolve job-type support without loading any persistent registry."""
 
-    if job_type in supported_job_types:
+    # LC_CANONICAL_REGISTRATION_PRECEDENCE_V1
+    # Static support must not discard an explicitly
+    # supplied Runtime Registration contract.
+    if (
+        runtime_registration is None
+        and job_type in supported_job_types
+    ):
         return "static", None
 
     if runtime_registration is None:
@@ -796,6 +802,33 @@ def create_universal_job(
             runtime_registration=runtime_registration,
         )
     )
+
+
+    # LC_REGISTERED_JOB_IDENTITY_GUARD_V1
+    if registration is not None:
+        for field_name in ("pipeline", "stage"):
+            declared = registration.get(field_name)
+
+            if declared and getattr(normalized, field_name) != declared:
+                raise UniversalJobCreationError(
+                    "Canonical job identity conflicts with registration.",
+                    code="runtime_registration_identity_mismatch",
+                    violations=(
+                        f"{field_name} must match Runtime Registration",
+                    ),
+                )
+
+        if "workspace_id" in normalized.payload:
+            payload_workspace = normalized.payload["workspace_id"]
+
+            if payload_workspace != normalized.workspace_id:
+                raise UniversalJobCreationError(
+                    "Payload workspace conflicts with canonical job.",
+                    code="runtime_registration_workspace_mismatch",
+                    violations=(
+                        "payload.workspace_id must match workspace_id",
+                    ),
+                )
 
     status = initial_universal_job_status(
         enqueue=normalized.enqueue,

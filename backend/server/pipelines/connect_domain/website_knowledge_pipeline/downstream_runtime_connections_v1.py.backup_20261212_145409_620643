@@ -1,0 +1,257 @@
+
+from collections.abc import Mapping
+from pathlib import Path
+
+PIPELINE = "website_source_pipeline"
+
+VALIDATION_JOB = "article_validation_population_v3"
+WUC_JOB = "website_unified_content_population_v1"
+UUCD_JOB = "website_knowledge_uucd_convergence_v1"
+
+
+def _require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def _identity(value, name):
+    _require(
+        isinstance(value, str)
+        and bool(value)
+        and value.strip() == value,
+        "Invalid identity: " + name,
+    )
+    return value
+
+
+def _count(value, name):
+    _require(
+        type(value) is int and value > 0,
+        "Invalid population count: " + name,
+    )
+    return value
+
+
+def _payload(job, expected_type):
+
+    _require(
+        isinstance(job, Mapping),
+        "Runtime job must be a mapping.",
+    )
+
+    _require(
+        job.get("job_type") == expected_type,
+        "Unexpected runtime job type.",
+    )
+
+    payload = job.get("payload")
+
+    _require(
+        isinstance(payload, Mapping),
+        "Runtime payload is missing.",
+    )
+
+    workspace = _identity(
+        job.get("workspace_id"),
+        "workspace_id",
+    )
+
+    _require(
+        payload.get("workspace_id") == workspace,
+        "Workspace identity mismatch.",
+    )
+
+    return dict(payload)
+
+
+def build_wuc_successor_payload_v1(
+    *,
+    workspace_id,
+    validation_result,
+):
+
+    workspace_id = _identity(
+        workspace_id, "workspace_id"
+    )
+
+    _require(
+        isinstance(validation_result, Mapping),
+        "Article Validation result is missing.",
+    )
+
+    _require(
+        validation_result.get("workspace_id")
+        == workspace_id,
+        "Article Validation workspace mismatch.",
+    )
+
+    _require(
+        type(validation_result.get("fail_count")) is int
+        and validation_result["fail_count"] == 0,
+        "Article Validation contains failures.",
+    )
+
+    count = _count(
+        validation_result.get("pass_count"),
+        "pass_count",
+    )
+
+    _require(
+        validation_result.get("processed_count") == count,
+        "Article Validation population mismatch.",
+    )
+
+    return {
+        "workspace_id": workspace_id,
+        "article_validation_run_id": _identity(
+            validation_result.get("run_id"),
+            "article_validation_run_id",
+        ),
+        "article_validation_certificate_id": _identity(
+            validation_result.get("certificate_id"),
+            "article_validation_certificate_id",
+        ),
+        "expected_pass_count": count,
+    }
+
+
+def build_uucd_successor_payload_v1(
+    *,
+    workspace_id,
+    wuc_result,
+):
+
+    _require(
+        isinstance(wuc_result, Mapping),
+        "WUC result is missing.",
+    )
+
+    _require(
+        wuc_result.get("workspace_id") == workspace_id,
+        "WUC workspace mismatch.",
+    )
+
+    _require(
+        wuc_result.get("certificate_status")
+        == "CERTIFIED",
+        "WUC population is not certified.",
+    )
+
+    _require(
+        wuc_result.get("accounting_pass") is True,
+        "WUC population accounting failed.",
+    )
+
+    count = _count(
+        wuc_result.get("pass_count"),
+        "pass_count",
+    )
+
+    _require(
+        wuc_result.get("input_count") == count
+        and wuc_result.get("processed_count") == count
+        and wuc_result.get("fail_count") == 0
+        and wuc_result.get("full_body_handoff_ready_count")
+        == count,
+        "WUC population mismatch.",
+    )
+
+    return {
+        "workspace_id": workspace_id,
+        "article_validation_run_id": _identity(
+            wuc_result.get("article_validation_run_id"),
+            "article_validation_run_id",
+        ),
+        "article_validation_certificate_id": _identity(
+            wuc_result.get(
+                "article_validation_certificate_id"
+            ),
+            "article_validation_certificate_id",
+        ),
+        "wuc_run_id": _identity(
+            wuc_result.get("run_id"),
+            "wuc_run_id",
+        ),
+        "wuc_certificate_id": _identity(
+            wuc_result.get("certificate_id"),
+            "wuc_certificate_id",
+        ),
+        "expected_pass_count": count,
+    }
+
+
+def execute_wuc_runtime_job_v1(job):
+
+    payload = _payload(job, WUC_JOB)
+
+    from backend.server.website_unified_content.wuc_population_runner_v1 import (
+        run_wuc_population_v1,
+    )
+
+    result = run_wuc_population_v1(
+        workspace_id=payload["workspace_id"],
+        expected_pass_count=_count(
+            payload.get("expected_pass_count"),
+            "expected_pass_count",
+        ),
+        run_id=_identity(
+            job.get("job_id"),
+            "job_id",
+        ),
+        article_validation_run_id=_identity(
+            payload.get("article_validation_run_id"),
+            "article_validation_run_id",
+        ),
+        article_validation_certificate_id=_identity(
+            payload.get(
+                "article_validation_certificate_id"
+            ),
+            "article_validation_certificate_id",
+        ),
+    )
+
+    _require(
+        isinstance(result, Mapping),
+        "Invalid WUC execution result.",
+    )
+
+    result = dict(result)
+
+    result["article_validation_run_id"] = (
+        payload["article_validation_run_id"]
+    )
+
+    result["article_validation_certificate_id"] = (
+        payload["article_validation_certificate_id"]
+    )
+
+    build_uucd_successor_payload_v1(
+        workspace_id=payload["workspace_id"],
+        wuc_result=result,
+    )
+
+    return result
+
+
+def downstream_registration_definitions_v1():
+
+    return (
+        {
+            "job_type": WUC_JOB,
+            "handler": execute_wuc_runtime_job_v1,
+            "pipeline": PIPELINE,
+            "stage": "website_unified_content",
+            "predecessor_stages": (
+                "article_validation",
+            ),
+            "successor_stages": (
+                "website_knowledge_uucd",
+            ),
+            "required_payload_fields": (
+                "workspace_id",
+                "article_validation_run_id",
+                "article_validation_certificate_id",
+                "expected_pass_count",
+            ),
+        },
+    )

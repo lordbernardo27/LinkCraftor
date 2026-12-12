@@ -129,8 +129,7 @@ def converge_certified_wuc_descriptor_v1(
     # Only the authoritative Article Validation PASS contract
     # may establish certified source provenance.
     contract = load_article_validation_pass_contract_v1(
-        workspace_id
-    )
+        workspace_id, article_validation_run_id=descriptor.get("article_validation_run_id"), article_validation_certificate_id=descriptor.get("article_validation_certificate_id"))
 
     if not isinstance(contract, Mapping):
         raise ValueError(

@@ -86,6 +86,7 @@ def verify_body(
     expected_body_length: int | None = None,
     expected_body_byte_length: int | None = None,
     expected_body_word_count: int | None = None,
+    return_verified_snapshot: bool = False,
 ) -> dict[str, Any]:
     """Verify one stored body through the Management Layer."""
 
@@ -97,6 +98,7 @@ def verify_body(
         expected_body_length=expected_body_length,
         expected_body_byte_length=expected_body_byte_length,
         expected_body_word_count=expected_body_word_count,
+        return_verified_snapshot=return_verified_snapshot,
     )
 
 

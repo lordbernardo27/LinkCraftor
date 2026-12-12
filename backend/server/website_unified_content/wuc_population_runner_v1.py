@@ -136,6 +136,8 @@ def run_wuc_population_v1(
     workspace_id: str,
     expected_pass_count: int | None = None,
     run_id: str = "",
+    article_validation_run_id: str | None = None,
+    article_validation_certificate_id: str | None = None,
 ) -> dict[str, Any]:
     normalized_run_id = (
         str(
@@ -149,8 +151,7 @@ def run_wuc_population_v1(
             workspace_id,
             expected_pass_count=(
                 expected_pass_count
-            ),
-        )
+            ), article_validation_run_id=article_validation_run_id, article_validation_certificate_id=article_validation_certificate_id)
     )
 
     descriptors = contract.get(

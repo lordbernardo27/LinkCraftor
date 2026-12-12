@@ -961,6 +961,11 @@ def workspace_governance_transaction_v1(workspace_id):
             _GOVERNANCE_PERSISTENCE_LOCK_STATE.active = active
 
         if key in active:
+            # Never expose or mutate incomplete journal evidence.
+            if _governance_journal_path_v1(workspace_id).exists():
+                raise RuntimeError(
+                    "WORKSPACE_JOURNAL_RECOVERY_REQUIRED"
+                )
             yield
             return
 
