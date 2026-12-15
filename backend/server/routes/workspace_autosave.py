@@ -75,6 +75,7 @@ class AutosavePayload(BaseModel):
     draft_topics: List[Dict[str, Any]] = Field(default_factory=list)
     engine_state: Dict[str, Any] = Field(default_factory=dict)
     decisions: List[Dict[str, Any]] = Field(default_factory=list)
+    expected_revision: str | None = None
 
 
 
@@ -128,8 +129,7 @@ def create_blank_workspace(payload: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-@router.post("/autosave")
-def autosave_workspace_session(payload: AutosavePayload) -> Dict[str, Any]:
+def _lc_phase12_native_save_unlocked(payload: AutosavePayload) -> Dict[str, Any]:
     workspace_id = payload.workspace_id.strip()
     session_id = payload.session_id.strip()
 
@@ -270,8 +270,7 @@ def list_saved_workspace_sessions(workspace_id: str) -> Dict[str, Any]:
     }
 
 
-@router.get("/saved-session")
-def load_saved_workspace_session(workspace_id: str, session_id: str) -> Dict[str, Any]:
+def _lc_phase12_native_restore_unlocked(workspace_id: str, session_id: str) -> Dict[str, Any]:
     workspace_id = workspace_id.strip()
     session_id = session_id.strip()
 
@@ -484,3 +483,505 @@ def delete_workspace_folder_item(workspace_id: str) -> Dict[str, Any]:
         "ok": True,
         "deleted_workspace_id": workspace_id,
     }
+
+
+
+# LC_PHASE12_REVISION_CONTROL_V1_BEGIN
+
+import hashlib as _lc_revision_hashlib
+import json as _lc_revision_json
+import os as _lc_revision_os
+import re as _lc_revision_re
+import tempfile as _lc_revision_tempfile
+import time as _lc_revision_time
+import uuid as _lc_revision_uuid
+
+from contextlib import contextmanager as _lc_revision_contextmanager
+from backend.server.stores import workspace_session_store as _lc_revision_store
+
+
+_LC_REVISION_FILES = (
+    "manifest.json",
+    "documents/documents.json",
+    "imports/imported_sitemaps.json",
+    "drafts/draft_topics.json",
+    "engine/session_state.json",
+    "decisions/decisions.json",
+)
+
+
+def _lc_revision_identity(workspace_id, session_id):
+
+    ws = workspace_id.strip()
+    sid = session_id.strip()
+
+    for value in (ws, sid):
+
+        if (
+            not _lc_revision_re.fullmatch(
+                r"[A-Za-z0-9_][A-Za-z0-9_-]{0,127}",
+                value
+            )
+            or value.lower() in {
+                "default",
+                "null",
+                "undefined",
+                "autosave_fallback_session"
+            }
+        ):
+
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid revision session identity"
+            )
+
+    return ws, sid
+
+
+def _lc_revision_root(ws, sid):
+
+    root = session_root(ws, sid).resolve()
+    base = _lc_revision_store.DATA_DIR.resolve()
+
+    if base not in root.parents:
+
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid revision storage boundary"
+        )
+
+    return root
+
+
+@_lc_revision_contextmanager
+def _lc_revision_lock(root):
+
+    # Lock file is separate from the session directory.
+    # Its identity is based on the resolved storage path.
+    # Never delete a lock file while workers may hold it.
+
+    root.parent.mkdir(parents=True, exist_ok=True)
+
+    lock_identity = _lc_revision_os.path.normcase(
+        str(root)
+    )
+
+    lock_name = (
+        ".lc_autosave_" +
+        _lc_revision_hashlib.sha256(
+            lock_identity.encode("utf-8")
+        ).hexdigest() +
+        ".lock"
+    )
+
+    lock_path = root.parent / lock_name
+
+    with lock_path.open("a+b") as handle:
+
+        handle.seek(0, 2)
+
+        if handle.tell() == 0:
+            handle.write(b"\x00")
+            handle.flush()
+
+        acquired = False
+
+        deadline = (
+            _lc_revision_time.monotonic() + 10
+        )
+
+        try:
+
+            while not acquired:
+
+                handle.seek(0)
+
+                try:
+
+                    if _lc_revision_os.name == "nt":
+
+                        import msvcrt
+
+                        msvcrt.locking(
+                            handle.fileno(),
+                            msvcrt.LK_NBLCK,
+                            1
+                        )
+
+                    else:
+
+                        import fcntl
+
+                        fcntl.flock(
+                            handle.fileno(),
+                            fcntl.LOCK_EX |
+                            fcntl.LOCK_NB
+                        )
+
+                    acquired = True
+
+                except OSError:
+
+                    if (
+                        _lc_revision_time.monotonic()
+                        >= deadline
+                    ):
+
+                        raise HTTPException(
+                            status_code=503,
+                            detail={
+                                "code":"session_lock_unavailable"
+                            }
+                        )
+
+                    _lc_revision_time.sleep(0.025)
+
+            yield
+
+        finally:
+
+            if acquired:
+
+                handle.seek(0)
+
+                if _lc_revision_os.name == "nt":
+
+                    import msvcrt
+
+                    msvcrt.locking(
+                        handle.fileno(),
+                        msvcrt.LK_UNLCK,
+                        1
+                    )
+
+                else:
+
+                    import fcntl
+
+                    fcntl.flock(
+                        handle.fileno(),
+                        fcntl.LOCK_UN
+                    )
+
+
+def _lc_revision_marker(root):
+
+    return root / ".lc_autosave_revision_v1.json"
+
+
+def _lc_revision_read_marker(root):
+
+    path = _lc_revision_marker(root)
+
+    if not path.exists():
+
+        # Existing legacy sessions need no destructive migration.
+        return None
+
+    try:
+
+        value = _lc_revision_json.loads(
+            path.read_text(encoding="utf-8")
+        )
+
+        assert isinstance(value, dict)
+
+        assert value["state"] in {
+            "writing", "ready"
+        }
+
+        assert _lc_revision_re.fullmatch(
+            r"[0-9a-f]{32}",
+            value["nonce"]
+        )
+
+        return value
+
+    except Exception:
+
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code":"revision_state_invalid"
+            }
+        )
+
+
+def _lc_revision_write_marker(root, state, nonce):
+
+    root.mkdir(parents=True, exist_ok=True)
+
+    destination = _lc_revision_marker(root)
+
+    temp_name = None
+
+    try:
+
+        with _lc_revision_tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=root,
+            prefix=".lc_revision_",
+            suffix=".tmp",
+            delete=False
+        ) as handle:
+
+            temp_name = handle.name
+
+            _lc_revision_json.dump(
+                {
+                    "state":state,
+                    "nonce":nonce
+                },
+                handle
+            )
+
+            handle.flush()
+
+            _lc_revision_os.fsync(
+                handle.fileno()
+            )
+
+        _lc_revision_os.replace(
+            temp_name,
+            destination
+        )
+
+    finally:
+
+        if (
+            temp_name is not None
+            and _lc_revision_os.path.exists(temp_name)
+        ):
+
+            _lc_revision_os.unlink(temp_name)
+
+
+def _lc_revision_fingerprint(root, ws, sid, nonce):
+
+    digest = _lc_revision_hashlib.sha256()
+
+    def include(value):
+
+        digest.update(
+            len(value).to_bytes(8,"big")
+        )
+
+        digest.update(value)
+
+    include(ws.encode("utf-8"))
+    include(sid.encode("utf-8"))
+    include(nonce.encode("utf-8"))
+
+    try:
+
+        for relative in _LC_REVISION_FILES:
+
+            include(relative.encode("utf-8"))
+
+            path = root / relative
+
+            if not path.is_file():
+
+                if relative == "manifest.json":
+                    raise ValueError("Missing manifest")
+
+                include(b"missing")
+                continue
+
+            data = path.read_bytes()
+
+            value = _lc_revision_json.loads(
+                data.decode("utf-8-sig")
+            )
+
+            if not isinstance(value,dict):
+                raise ValueError("Invalid session record")
+
+            include(b"present")
+            include(data)
+
+    except Exception:
+
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code":"revision_snapshot_unavailable"
+            }
+        )
+
+    return "r1-" + digest.hexdigest()
+
+
+def _lc_revision_current(root, ws, sid):
+
+    if not root.exists():
+        return "new"
+
+    marker = _lc_revision_read_marker(root)
+
+    if marker is not None:
+
+        if marker["state"] != "ready":
+
+            # Interrupted writes are never silently accepted.
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code":"session_write_recovery_required"
+                }
+            )
+
+        nonce = marker["nonce"]
+
+    else:
+
+        nonce = "legacy"
+
+    return _lc_revision_fingerprint(
+        root, ws, sid, nonce
+    )
+
+
+@router.post("/autosave")
+def autosave_workspace_session(
+    payload: AutosavePayload
+) -> Dict[str, Any]:
+
+    ws, sid = _lc_revision_identity(
+        payload.workspace_id,
+        payload.session_id
+    )
+
+    expected = payload.expected_revision
+
+    if expected is None:
+
+        raise HTTPException(
+            status_code=428,
+            detail={
+                "code":"expected_revision_required"
+            }
+        )
+
+    if (
+        expected != "new"
+        and not _lc_revision_re.fullmatch(
+            r"r1-[0-9a-f]{64}",
+            expected
+        )
+    ):
+
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code":"expected_revision_invalid"
+            }
+        )
+
+    root = _lc_revision_root(ws, sid)
+
+    with _lc_revision_lock(root):
+
+        actual = _lc_revision_current(
+            root, ws, sid
+        )
+
+        if expected != actual:
+
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code":"revision_conflict",
+                    "workspace_id":ws,
+                    "session_id":sid,
+                    "expected_revision":expected,
+                    "current_revision":actual
+                }
+            )
+
+        nonce = _lc_revision_uuid.uuid4().hex
+
+        # Invalidate the preceding revision before native writes.
+        # A failed write leaves the session recovery-blocked.
+
+        _lc_revision_write_marker(
+            root,
+            "writing",
+            nonce
+        )
+
+        result = _lc_phase12_native_save_unlocked(
+            payload
+        )
+
+        if (
+            not isinstance(result,dict)
+            or result.get("ok") is not True
+            or result.get("workspace_id") != ws
+            or result.get("session_id") != sid
+            or not result.get("saved_at")
+        ):
+
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code":"native_save_unconfirmed"
+                }
+            )
+
+        revision = _lc_revision_fingerprint(
+            root, ws, sid, nonce
+        )
+
+        _lc_revision_write_marker(
+            root,
+            "ready",
+            nonce
+        )
+
+        return {
+            **result,
+            "previous_revision":actual,
+            "revision":revision
+        }
+
+
+@router.get("/saved-session")
+def load_saved_workspace_session(
+    workspace_id: str,
+    session_id: str
+) -> Dict[str, Any]:
+
+    ws, sid = _lc_revision_identity(
+        workspace_id,
+        session_id
+    )
+
+    root = _lc_revision_root(ws, sid)
+
+    with _lc_revision_lock(root):
+
+        revision = _lc_revision_current(
+            root, ws, sid
+        )
+
+        if revision == "new":
+
+            raise HTTPException(
+                status_code=404,
+                detail="Saved session not found"
+            )
+
+        result = _lc_phase12_native_restore_unlocked(
+            ws,
+            sid
+        )
+
+        return {
+            **result,
+            "revision":revision
+        }
+
+
+# LC_PHASE12_REVISION_CONTROL_V1_END

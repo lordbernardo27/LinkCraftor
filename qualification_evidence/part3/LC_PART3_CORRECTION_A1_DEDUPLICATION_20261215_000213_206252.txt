@@ -1,0 +1,1444 @@
+===========================================================================
+PART 3 - CORRECTION A1
+3.5.7 CANONICAL CORPUS DEDUPLICATION
+===========================================================================
+3.11 KNOWLEDGE HANDOFF: BLOCKED
+RUNTIME INTEGRATION: EXCLUDED
+PRODUCTION ACTIVATION: NO-GO
+
+A. CANONICAL IDENTITY AND PERSISTENCE
+
+FUNCTION: resolve_canonical_version_identity_v1
+FILE: backend/server/universal_unified_content_document/uucd_engine_v1.py
+SIGNATURE: (*, workspace_id, source_type, source_record_id, content_hash, registered_source)
+SOURCE START
+def resolve_canonical_version_identity_v1(
+    *,
+    workspace_id,
+    source_type,
+    source_record_id,
+    content_hash,
+    registered_source,
+):
+    """Resolve registered identity or propose a new version identity.
+
+    The caller must supply authoritative workspace-scoped registry
+    evidence. This function does not verify physical artifacts,
+    reserve identities, authorize processing, or write storage.
+    """
+    import re
+
+    from backend.server.stores.source_lifecycle_control import (
+        _inspect_source_version_registry_v1,
+    )
+
+    proposed_id = _stable_version_document_id_v1(
+        workspace_id=workspace_id,
+        source_type=source_type,
+        source_record_id=source_record_id,
+        content_hash=content_hash,
+    )
+
+    if registered_source is None:
+        return {
+            "document_id": proposed_id,
+            "disposition": "NEW_VERSION_CANDIDATE",
+            "content_hash": content_hash,
+        }
+
+    if not isinstance(registered_source, dict):
+        raise ValueError("INVALID_REGISTERED_SOURCE")
+
+    if (
+        registered_source.get("source_type") != source_type
+        or registered_source.get("source_id") != source_record_id
+        or registered_source.get(
+            "workspace_id", workspace_id
+        ) != workspace_id
+    ):
+        raise ValueError("CANONICAL_SOURCE_IDENTITY_CONFLICT")
+
+    inspected = _inspect_source_version_registry_v1(
+        registered_source
+    )
+
+    matches = [
+        version
+        for version in inspected["versions"]
+        if version["content_hash"] == content_hash
+    ]
+
+    if len(matches) > 1:
+        raise ValueError("AMBIGUOUS_CANONICAL_VERSION")
+
+    if matches:
+        version = matches[0]
+        document_ids = version["document_ids"]
+
+        if len(document_ids) != 1:
+            raise ValueError("AMBIGUOUS_CANONICAL_DOCUMENT_ID")
+
+        document_id = document_ids[0]
+
+        if not re.fullmatch(
+            r"uucd_[0-9a-f]{32}", document_id
+        ):
+            raise ValueError("INVALID_REGISTERED_CANONICAL_ID")
+
+        return {
+            "document_id": document_id,
+            "disposition": "REGISTERED_VERSION_REUSED",
+            "content_hash": content_hash,
+            "version_role": (
+                "CURRENT"
+                if version is inspected["latest"]
+                else "HISTORICAL"
+            ),
+        }
+
+    if proposed_id in registered_source.get(
+        "document_ids", []
+    ):
+        raise ValueError("CANONICAL_DOCUMENT_ID_CONFLICT")
+
+    return {
+        "document_id": proposed_id,
+        "disposition": "NEW_VERSION_CANDIDATE",
+        "content_hash": content_hash,
+    }
+
+SOURCE END
+[PASS] Capture: resolve_canonical_version_identity_v1
+
+FUNCTION: resolve_physical_canonical_identity_v1
+FILE: backend/server/universal_unified_content_document/uucd_engine_v1.py
+SIGNATURE: (*, project_root, workspace_id, source_type, source_record_id, content_hash)
+SOURCE START
+def resolve_physical_canonical_identity_v1(
+    *,
+    project_root,
+    workspace_id,
+    source_type,
+    source_record_id,
+    content_hash,
+):
+    """Resolve canonical identity using registry and physical evidence.
+
+    Read-only authority. The operational caller must hold the
+    applicable transaction lock through resolution and convergence.
+    This function does not grant authorization or commit versions.
+    """
+    from pathlib import Path
+
+    from backend.server.stores import (
+        source_lifecycle_control as lifecycle,
+    )
+
+    from backend.server.universal_unified_content_document import (
+        uucd_persistence_v1 as persistence,
+    )
+
+    from backend.server.pipelines.upload_document.upload_recovery_journal_store import (
+        _require_safe_recovery_journal_path_v1,
+    )
+
+    root = _require_safe_recovery_journal_path_v1(
+        Path(project_root),
+        directory=True,
+    )
+
+    if not (root / "backend/server/main.py").is_file():
+        raise ValueError("INVALID_CANONICAL_PROJECT_ROOT")
+
+    workspace_id = persistence._require_workspace_id(
+        workspace_id
+    )
+
+    expected_registry_path = (
+        root
+        / "backend/server/data/source_lifecycle_controls"
+        / workspace_id
+        / ("source_lifecycle_control_" + workspace_id + ".json")
+    )
+
+    registry_path = lifecycle.lifecycle_control_path(
+        workspace_id
+    ).absolute()
+
+    if registry_path != expected_registry_path:
+        raise ValueError("CANONICAL_REGISTRY_ROOT_CONFLICT")
+
+    _require_safe_recovery_journal_path_v1(
+        registry_path,
+        allow_missing=True,
+    )
+
+    registry = lifecycle.load_lifecycle_control(
+        workspace_id
+    )
+
+    if registry.get("workspace_id") != workspace_id:
+        raise ValueError("CANONICAL_REGISTRY_WORKSPACE_CONFLICT")
+
+    sources = registry.get("sources")
+
+    if not isinstance(sources, dict):
+        raise ValueError("INVALID_CANONICAL_SOURCE_REGISTRY")
+
+    key = lifecycle._source_key(
+        source_type,
+        source_record_id,
+    )
+
+    source = sources.get(key)
+
+    if key in sources and not isinstance(source, dict):
+        raise ValueError("INVALID_REGISTERED_SOURCE")
+
+    if source is not None:
+        if source.get("source_key") != key:
+            raise ValueError("CANONICAL_SOURCE_KEY_CONFLICT")
+
+    identity = {
+        "workspace_id": workspace_id,
+        "source_type": source_type,
+        "source_record_id": source_record_id,
+    }
+
+    resolved = resolve_canonical_version_identity_v1(
+        **identity,
+        content_hash=content_hash,
+        registered_source=source,
+    )
+
+    proposed_id = resolved["document_id"]
+    legacy_id = _stable_document_id(**identity)
+
+    def inspect_physical(document_id):
+
+        ref = _stable_content_ref(
+            workspace_id=workspace_id,
+            document_id=document_id,
+        )
+
+        target = persistence._resolve_canonical_uucd_path(
+            project_root=root,
+            workspace_id=workspace_id,
+            document_id=document_id,
+            supplied_content_ref=ref,
+        )
+
+        if not target.exists():
+            return None
+
+        record = persistence._load_existing_record(target)
+
+        if not isinstance(record, dict):
+            raise ValueError("INVALID_PHYSICAL_CANONICAL_RECORD")
+
+        expected = {
+            "workspace_id": workspace_id,
+            "source_type": source_type,
+            "source_id": source_record_id,
+            "document_id": document_id,
+            "content_ref": ref,
+        }
+
+        if any(
+            record.get(field) != value
+            for field, value in expected.items()
+        ):
+            raise ValueError("PHYSICAL_CANONICAL_IDENTITY_CONFLICT")
+
+        stored_hash = lifecycle._validate_version_content_hash_v1(
+            record.get("content_hash")
+        )
+
+        if record.get("schema_version") != "universal_unified_content_document_v2":
+            raise ValueError("INVALID_PHYSICAL_CANONICAL_SCHEMA")
+
+        if record.get("body_status") != "STORED_AND_VERIFIED":
+            raise ValueError("PHYSICAL_CANONICAL_BODY_UNVERIFIED")
+
+        information = record.get("persistence")
+
+        if (
+            not isinstance(information, dict)
+            or information.get("persistence_status")
+            != "PERSISTED_AND_VERIFIED"
+            or information.get("content_body_stored_here")
+            is not False
+            or "content_body" in record
+        ):
+            raise ValueError("PHYSICAL_CANONICAL_PERSISTENCE_UNVERIFIED")
+
+        handoff = record.get("handoff")
+
+        if (
+            not isinstance(handoff, dict)
+            or handoff.get("uucd_persisted") is not True
+            or handoff.get("body_store_verified") is not True
+        ):
+            raise ValueError("PHYSICAL_CANONICAL_HANDOFF_UNVERIFIED")
+
+        body_ref = record.get("body_ref")
+
+        if not isinstance(body_ref, str) or not body_ref.strip():
+            raise ValueError("PHYSICAL_CANONICAL_BODY_REFERENCE_MISSING")
+
+        relative = Path(body_ref)
+
+        if (
+            relative.is_absolute()
+            or ".." in relative.parts
+            or ":" in body_ref
+            or "\\" in body_ref
+        ):
+            raise ValueError("UNSAFE_PHYSICAL_CANONICAL_BODY_REFERENCE")
+
+        expected_parent = (
+            root
+            / "backend/server/data/universal_article_body_store"
+            / workspace_id
+            / "bodies"
+        )
+
+        body_path = root / relative
+
+        if (
+            body_path.parent != expected_parent
+            or not body_path.name.endswith(
+                "_" + document_id[-12:] + ".txt"
+            )
+        ):
+            raise ValueError("PHYSICAL_CANONICAL_BODY_IDENTITY_CONFLICT")
+
+        body_path = _require_safe_recovery_journal_path_v1(
+            body_path
+        )
+
+        body_bytes = body_path.read_bytes()
+        body = body_bytes.decode("utf-8")
+
+        if compute_canonical_content_hash_v1(body) != stored_hash:
+            raise ValueError("PHYSICAL_CANONICAL_BODY_HASH_CONFLICT")
+
+        if (
+            len(body) != record.get("body_length")
+            or len(body.split()) != record.get("body_word_count")
+        ):
+            raise ValueError("PHYSICAL_CANONICAL_BODY_LENGTH_CONFLICT")
+
+        return record
+
+    def verify_candidate_ownership(document_id):
+
+        for owner_key, owner in sources.items():
+
+            if not isinstance(owner, dict):
+                raise ValueError("INVALID_CANONICAL_SOURCE_OWNER")
+
+            if owner_key == key:
+                continue
+
+            if document_id in owner.get("document_ids", []):
+                raise ValueError("CANONICAL_DOCUMENT_ALREADY_OWNED")
+
+            for version in owner.get("versions", []):
+
+                if document_id in version.get("document_ids", []):
+                    raise ValueError("CANONICAL_DOCUMENT_ALREADY_OWNED")
+
+    if resolved["disposition"] == "REGISTERED_VERSION_REUSED":
+
+        verify_candidate_ownership(proposed_id)
+
+        record = inspect_physical(proposed_id)
+
+        if record is None:
+            raise ValueError("REGISTERED_CANONICAL_RECORD_MISSING")
+
+        if record["content_hash"] != content_hash:
+            raise ValueError("REGISTERED_CANONICAL_HASH_CONFLICT")
+
+        alternate_id = _stable_version_document_id_v1(
+            **identity,
+            content_hash=content_hash,
+        )
+
+        for candidate_id in {legacy_id, alternate_id} - {proposed_id}:
+
+            alternate = inspect_physical(candidate_id)
+
+            if (
+                alternate is not None
+                and alternate["content_hash"] == content_hash
+            ):
+                raise ValueError("AMBIGUOUS_PHYSICAL_CANONICAL_VERSION")
+
+        return {
+            **resolved,
+            "content_ref": record["content_ref"],
+            "body_ref": record["body_ref"],
+            "physical_record": record,
+            "physical_verified": True,
+        }
+
+    matches = []
+
+    for document_id in dict.fromkeys(
+        (legacy_id, proposed_id)
+    ):
+
+        record = inspect_physical(document_id)
+
+        if record is None:
+            continue
+
+        if record["content_hash"] == content_hash:
+
+            verify_candidate_ownership(document_id)
+            matches.append(record)
+
+        elif document_id == proposed_id:
+            raise ValueError("PHYSICAL_VERSION_IDENTITY_CONFLICT")
+
+    if len(matches) > 1:
+        raise ValueError("AMBIGUOUS_PHYSICAL_CANONICAL_VERSION")
+
+    if matches:
+
+        record = matches[0]
+
+        lifecycle._plan_source_version_registration_v1(
+            registry=registry,
+            source_type=source_type,
+            source_id=source_record_id,
+            document_ids=[record["document_id"]],
+            content_hash=content_hash,
+        )
+
+        return {
+            "document_id": record["document_id"],
+            "content_hash": content_hash,
+            "disposition": "PHYSICAL_VERSION_RECONCILIATION_REQUIRED",
+            "content_ref": record["content_ref"],
+            "body_ref": record["body_ref"],
+            "physical_record": record,
+            "physical_verified": True,
+        }
+
+    verify_candidate_ownership(proposed_id)
+
+    lifecycle._plan_source_version_registration_v1(
+        registry=registry,
+        source_type=source_type,
+        source_id=source_record_id,
+        document_ids=[proposed_id],
+        content_hash=content_hash,
+    )
+
+    return {
+        **resolved,
+        "content_ref": _stable_content_ref(
+            workspace_id=workspace_id,
+            document_id=proposed_id,
+        ),
+        "body_ref": None,
+        "physical_record": None,
+        "physical_verified": False,
+    }
+
+SOURCE END
+[PASS] Capture: resolve_physical_canonical_identity_v1
+
+FUNCTION: prepare_version_aware_uucd_envelope_v1
+FILE: backend/server/universal_unified_content_document/uucd_engine_v1.py
+SIGNATURE: (envelope, *, project_root)
+SOURCE START
+def prepare_version_aware_uucd_envelope_v1(
+    envelope,
+    *,
+    project_root,
+):
+    """Prepare a version-aware envelope without writing storage.
+
+    Caller must hold the applicable transaction lock through
+    identity resolution, persistence and governance.
+
+    Existing verified permanent records are returned separately
+    for authorized reuse or reconciliation.
+    """
+    from copy import deepcopy
+
+    validate_universal_handoff_envelope_v1(envelope)
+
+    prepared = deepcopy(dict(envelope))
+    record = prepared["uucd_record"]
+    payload = prepared["body_payload"]
+
+    workspace_id = record["workspace_id"]
+    content_hash = record["content_hash"]
+
+    resolved = resolve_physical_canonical_identity_v1(
+        project_root=project_root,
+        workspace_id=workspace_id,
+        source_type=record["source_type"],
+        source_record_id=record["source_id"],
+        content_hash=content_hash,
+    )
+
+    document_id = resolved["document_id"]
+    content_ref = resolved["content_ref"]
+    body_ref = resolved["body_ref"]
+
+    if body_ref is None:
+        body_ref = _stable_body_ref(
+            workspace_id=workspace_id,
+            document_id=document_id,
+            title=document_id,
+        )
+
+    record.update({
+        "document_id": document_id,
+        "content_ref": content_ref,
+        "body_ref": body_ref,
+    })
+
+    payload.update({
+        "document_id": document_id,
+        "body_ref": body_ref,
+    })
+
+    record["handoff"].update({
+        "content_ref": content_ref,
+        "body_ref": body_ref,
+    })
+
+    binding_values = {
+        field: record[field]
+        for field in BINDING_FIELD_NAMES
+    }
+
+    prepared["binding"] = {
+        **binding_values,
+        "binding_hash": _binding_hash(binding_values),
+        "binding_status": "BOUND_AND_VERIFIED",
+    }
+
+    validate_universal_handoff_envelope_v1(prepared)
+
+    if compute_canonical_content_hash_v1(
+        payload["content_body"]
+    ) != content_hash:
+        raise ValueError("VERSION_ENVELOPE_CONTENT_HASH_CONFLICT")
+
+    return {
+        "envelope": prepared,
+        "identity_resolution": resolved,
+        "existing_persisted_record": resolved["physical_record"],
+        "physical_verified": resolved["physical_verified"],
+        "persistence_required": (
+            resolved["physical_record"] is None
+        ),
+    }
+
+SOURCE END
+[PASS] Capture: prepare_version_aware_uucd_envelope_v1
+
+FUNCTION: persist_version_aware_envelope_v1
+FILE: backend/server/universal_unified_content_document/uucd_persistence_v1.py
+SIGNATURE: (envelope, *, project_root, require_existing=False)
+SOURCE START
+def persist_version_aware_envelope_v1(
+    envelope,
+    *,
+    project_root,
+    require_existing=False,
+):
+    """Persist or reuse one verified canonical content version.
+
+    The operational caller must hold the existing workspace
+    lifecycle transaction lock through this operation and any
+    subsequent governance or committed-state verification.
+
+    This authority does not authorize sources, register versions,
+    submit runtime jobs or perform semantic processing.
+    """
+    from copy import deepcopy
+
+    from backend.server.universal_unified_content_document import (
+        uucd_engine_v1 as engine,
+    )
+
+    from backend.server.universal_article_body_store import (
+        body_store_writer_v1 as writer,
+    )
+
+    if not isinstance(require_existing, bool):
+        raise UUCDPersistenceContractError(
+            "require_existing must be boolean."
+        )
+
+    root = _project_root(project_root)
+
+    prepared = engine.prepare_version_aware_uucd_envelope_v1(
+        envelope,
+        project_root=root,
+    )
+
+    canonical = prepared["envelope"]
+    incoming = canonical["uucd_record"]
+    existing = prepared["existing_persisted_record"]
+
+    if require_existing and existing is None:
+        raise UUCDPersistenceConflictError(
+            "Required committed canonical record is missing."
+        )
+
+    if existing is not None:
+
+        if prepared["physical_verified"] is not True:
+            raise UUCDPersistenceVerificationError(
+                "Existing canonical evidence is not verified."
+            )
+
+        fields = (
+            "workspace_id",
+            "source_type",
+            "source_id",
+            "document_id",
+            "content_hash",
+            "content_ref",
+            "body_ref",
+            "body_length",
+            "body_word_count",
+        )
+
+        if any(
+            existing.get(field) != incoming.get(field)
+            for field in fields
+        ):
+            raise UUCDPersistenceConflictError(
+                "Existing canonical version identity conflict."
+            )
+
+        # Recover the exact original finalized record
+        # from the verified permanent representation.
+        #
+        # Preserve existing metadata rather than replacing
+        # it with transient or retitled incoming metadata.
+
+        finalized = verify_persisted_record_integrity_v1(existing)
+
+        # Body Store independently verifies exact incoming
+        # body bytes against the existing canonical body.
+
+        body_result = writer.write_verified_body_from_envelope_v1(
+            canonical,
+            project_root=root,
+            overwrite=False,
+        )
+
+        if (
+            body_result.get("write_status")
+            != "STORED_AND_VERIFIED"
+            or body_result["write_certificate"].get(
+                "existing_file_action"
+            )
+            != "EXISTING_IDENTICAL_REUSED"
+        ):
+            raise UUCDPersistenceVerificationError(
+                "Existing verified body was not reused."
+            )
+
+        body_result = deepcopy(body_result)
+        body_result["finalized_uucd_record"] = finalized
+
+        persisted = persist_finalized_uucd_v1(
+            finalized,
+            project_root=root,
+            overwrite=False,
+        )
+
+        if (
+            persisted.get("persistence_action")
+            != "EXISTING_IDENTICAL_REUSED"
+            or persisted.get("persisted_uucd_record")
+            != existing
+        ):
+            raise UUCDPersistenceVerificationError(
+                "Existing permanent canonical record was not reused."
+            )
+
+        disposition = "REUSED_VERIFIED"
+
+    else:
+
+        body_result = writer.write_verified_body_from_envelope_v1(
+            canonical,
+            project_root=root,
+            overwrite=False,
+        )
+
+        if (
+            body_result.get("write_status")
+            != "STORED_AND_VERIFIED"
+        ):
+            raise UUCDPersistenceVerificationError(
+                "Canonical Body Store verification failed."
+            )
+
+        persisted = persist_finalized_uucd_v1(
+            body_result["finalized_uucd_record"],
+            project_root=root,
+            overwrite=False,
+        )
+
+        body_action = body_result[
+            "write_certificate"
+        ]["existing_file_action"]
+
+        if body_action == "EXISTING_IDENTICAL_REUSED":
+            disposition = "RECOVERED_VERIFIED_BODY"
+
+        elif body_action == "CREATED":
+            disposition = "CREATED_VERIFIED"
+
+        else:
+            raise UUCDPersistenceVerificationError(
+                "Unexpected physical body disposition."
+            )
+
+    if (
+        persisted.get("persistence_status")
+        != "PERSISTED_AND_VERIFIED"
+    ):
+        raise UUCDPersistenceVerificationError(
+            "Canonical permanent persistence failed."
+        )
+
+    record = persisted["persisted_uucd_record"]
+
+    for field in (
+        "workspace_id",
+        "source_type",
+        "source_id",
+        "document_id",
+        "content_hash",
+        "content_ref",
+        "body_ref",
+    ):
+        if record.get(field) != incoming.get(field):
+            raise UUCDPersistenceVerificationError(
+                "Canonical persistence identity mismatch: "
+                + field
+            )
+
+    return {
+        "status": "VERSION_AWARE_PERSISTENCE_COMPLETE",
+        "disposition": disposition,
+        "identity_resolution": prepared["identity_resolution"],
+        "body_store_result": body_result,
+        "persistence_result": persisted,
+        "persisted_uucd_record": record,
+        "governance_performed": False,
+        "runtime_executed": False,
+        "queue_job_created": False,
+        "semantic_processing_performed": False,
+    }
+
+SOURCE END
+[PASS] Capture: persist_version_aware_envelope_v1
+
+FUNCTION: persist_finalized_uucd_v1
+FILE: backend/server/universal_unified_content_document/uucd_persistence_v1.py
+SIGNATURE: (finalized_uucd_record: 'Mapping[str, Any]', *, project_root: 'str | Path', overwrite: 'bool' = False) -> 'dict[str, Any]'
+SOURCE START
+def persist_finalized_uucd_v1(finalized_uucd_record: Mapping[str, Any], *, project_root: str | Path, overwrite: bool=False) -> dict[str, Any]:
+    """Persist one finalized UUCD Record to its canonical per-document JSON."""
+    if not isinstance(finalized_uucd_record, Mapping):
+        raise UUCDPersistenceContractError('finalized_uucd_record must be a mapping.')
+    if not isinstance(overwrite, bool):
+        raise UUCDPersistenceContractError('overwrite must be boolean.')
+    root = _project_root(project_root)
+    validated = _validate_finalized_record(finalized_uucd_record)
+    target_path = _resolve_canonical_uucd_path(project_root=root, workspace_id=validated['workspace_id'], document_id=validated['document_id'], supplied_content_ref=validated['content_ref'])
+    body_verification = _verify_body_prerequisite(project_root=root, validated=validated)
+    action = 'CREATED'
+    persisted_record: dict[str, Any]
+    previous_bytes: bytes | None = None
+    if target_path.exists():
+        existing = _load_existing_record(target_path)
+        existing_persistence = existing.get('persistence')
+        if isinstance(existing_persistence, Mapping) and (_exact_persisted_retry_matches_v1(existing, validated) or _timestamp_only_retry_matches(existing, validated['record'])):
+            persisted_record = existing
+            action = 'EXISTING_IDENTICAL_REUSED'
+        elif not overwrite:
+            raise UUCDPersistenceConflictError('A different canonical UUCD Record already exists for this document_id.')
+        else:
+            previous_bytes = target_path.read_bytes()
+            persisted_record = _build_persisted_record(validated=validated, persisted_at=_utc_now_iso())
+            action = 'OVERWRITTEN'
+    else:
+        persisted_record = _build_persisted_record(validated=validated, persisted_at=_utc_now_iso())
+    if action != 'EXISTING_IDENTICAL_REUSED':
+        serialized = _canonical_json_bytes(persisted_record)
+        try:
+            _atomic_write(target_path=target_path, payload=serialized, overwrite=action == 'OVERWRITTEN')
+            persistence_verification = _verify_persisted_record(target_path=target_path, expected_record=persisted_record)
+        except Exception:
+            if action == 'OVERWRITTEN':
+                if previous_bytes is not None:
+                    _atomic_write(target_path=target_path, payload=previous_bytes, overwrite=True)
+            raise
+    else:
+        persistence_verification = _verify_persisted_record(target_path=target_path, expected_record=persisted_record)
+    if persistence_verification.get('content_body_present'):
+        raise UUCDPersistenceVerificationError('Persisted UUCD unexpectedly contains content_body.')
+    certificate = {'certificate_schema_version': UUCD_PERSISTENCE_CERTIFICATE_SCHEMA_VERSION, 'persistence_version': UUCD_PERSISTENCE_VERSION, 'certificate_status': 'CERTIFIED', 'workspace_id': validated['workspace_id'], 'document_id': validated['document_id'], 'content_ref': validated['content_ref'], 'body_ref': validated['body_ref'], 'content_hash': validated['content_hash'], 'body_length': validated['body_length'], 'body_word_count': validated['body_word_count'], 'body_verification': body_verification, 'persistence_verification': persistence_verification, 'persistence_action': action, 'uucd_record_persisted': True, 'content_body_persisted_in_uucd': False, 'runtime_executed': False, 'queue_job_created': False, 'semantic_processing_performed': False, 'certified_at': _utc_now_iso()}
+    return {'persistence_status': 'PERSISTED_AND_VERIFIED', 'persistence_action': action, 'uucd_path': str(target_path), 'persisted_uucd_record': persisted_record, 'persistence_certificate': certificate, 'next_stage': 'runtime_queue_handoff'}
+
+SOURCE END
+[PASS] Capture: persist_finalized_uucd_v1
+
+FUNCTION: verify_persisted_record_integrity_v1
+FILE: backend/server/universal_unified_content_document/uucd_persistence_v1.py
+SIGNATURE: (existing: 'Mapping[str, Any]') -> 'dict[str, Any]'
+SOURCE START
+def verify_persisted_record_integrity_v1(existing: Mapping[str, Any]) -> dict[str, Any]:
+    """Verify a permanent record using its original canonical fingerprint.
+
+    Return the reconstructed finalized record. Never modify the input,
+    regenerate stored evidence, write files or authorize runtime work.
+    """
+    if not isinstance(existing, Mapping):
+        raise UUCDPersistenceVerificationError(
+            "Canonical record integrity requires a mapping."
+        )
+
+    for field in ("metadata", "handoff", "persistence"):
+        if not isinstance(existing.get(field), dict):
+            raise UUCDPersistenceVerificationError(
+                "Canonical record integrity evidence invalid: " + field
+            )
+
+    fingerprint = existing["persistence"].get("input_record_sha256")
+    if not isinstance(fingerprint, str) or not SHA256_PATTERN.fullmatch(fingerprint):
+        raise UUCDPersistenceVerificationError(
+            "Canonical persistence fingerprint is invalid."
+        )
+
+    finalized = deepcopy(existing)
+
+    stored_persistence = finalized.pop("persistence")
+
+    finalized["metadata"].pop(
+        "uucd_persistence_version", None
+    )
+
+    finalized["metadata"].pop(
+        "uucd_persisted_at", None
+    )
+
+    finalized["metadata"]["persistence_status"] = (
+        "READY_FOR_UUCD_PERSISTENCE"
+    )
+
+    finalized["handoff"].pop(
+        "uucd_persisted", None
+    )
+
+    finalized["handoff"].update({
+        "eligible_for_uucd_persistence": True,
+        "next_stage": "uucd_persistence",
+    })
+
+    validated = _validate_finalized_record(finalized)
+
+    if (
+        validated["input_record_sha256"]
+        != stored_persistence["input_record_sha256"]
+    ):
+        raise UUCDPersistenceVerificationError(
+            "Original finalized record fingerprint mismatch."
+        )
+
+    if not _exact_persisted_retry_matches_v1(
+        existing,
+        validated,
+    ):
+        raise UUCDPersistenceVerificationError(
+            "Existing permanent record reconstruction failed."
+        )
+
+    return finalized
+
+SOURCE END
+[PASS] Capture: verify_persisted_record_integrity_v1
+
+B. CURRENT CORPUS CONSUMPTION BOUNDARY
+
+CONSUMER: load_persisted_uucd_for_runtime_v1
+FILE: backend/server/universal_unified_content_document/uucd_persistence_v1.py
+def load_persisted_uucd_for_runtime_v1(
+    *,
+    project_root: str | Path,
+    workspace_id: str,
+    document_id: str,
+    content_ref: str,
+    content_hash: str,
+    source_type: str,
+    body_ref: str,
+    persistence_fingerprint: str,
+) -> dict[str, Any]:
+    """Read one canonical persisted UUCD for a runtime request.
+
+    This function performs no job submission or worker execution.
+    """
+
+    root = Path(project_root).resolve()
+
+    workspace_id = _require_workspace_id(workspace_id)
+    document_id = _require_document_id(document_id)
+    content_hash = _require_sha256(
+        content_hash,
+        field_name="content_hash",
+    )
+
+    target_path = _resolve_canonical_uucd_path(
+        project_root=root,
+        workspace_id=workspace_id,
+        document_id=document_id,
+        supplied_content_ref=content_ref,
+    )
+
+    record = _load_existing_record(target_path)
+
+    if record.get("workspace_id") != workspace_id:
+        raise UUCDPersistenceVerificationError(
+            "Persisted UUCD workspace identity mismatch."
+        )
+
+    if record.get("document_id") != document_id:
+        raise UUCDPersistenceVerificationError(
+            "Persisted UUCD document identity mismatch."
+        )
+
+    if record.get("content_hash") != content_hash:
+        raise UUCDPersistenceVerificationError(
+            "Persisted UUCD content hash mismatch."
+        )
+
+    if record.get("content_ref") != content_ref:
+        raise UUCDPersistenceVerificationError(
+            "Persisted UUCD content reference mismatch."
+        )
+
+    if record.get("body_status") != "STORED_AND_VERIFIED":
+        raise UUCDPersistenceVerificationError(
+            "Persisted UUCD body is not verified."
+        )
+
+    persistence = record.get("persistence")
+
+    if (
+        not isinstance(persistence, dict)
+        or persistence.get("persistence_status")
+        != "PERSISTED_AND_VERIFIED"
+    ):
+        raise UUCDPersistenceVerificationError(
+            "Persisted UUCD verification evidence is invalid."
+        )
+
+    if "content_body" in record:
+        raise UUCDPersistenceVerificationError(
+            "Persisted UUCD must not contain article body text."
+        )
+
+    source_type = _require_non_empty_string(
+        source_type,
+        field_name="source_type",
+    )
+    body_ref = _require_non_empty_string(
+        body_ref,
+        field_name="body_ref",
+    )
+    persistence_fingerprint = _require_sha256(
+        persistence_fingerprint,
+        field_name="persistence_fingerprint",
+    )
+
+    if record.get("source_type") != source_type:
+        raise UUCDPersistenceVerificationError(
+            "Runtime source_type does not match persisted UUCD."
+        )
+
+    if record.get("body_ref") != body_ref:
+        raise UUCDPersistenceVerificationError(
+            "Runtime body_ref does not match persisted UUCD."
+        )
+
+    if (
+        persistence.get("input_record_sha256")
+        != persistence_fingerprint
+    ):
+        raise UUCDPersistenceVerificationError(
+            "Runtime persistence fingerprint does not match UUCD."
+        )
+
+    verify_persisted_record_integrity_v1(record)
+    return record
+
+CONSUMER: read_semantic_ready_article_v1
+FILE: backend/server/semantic_intelligence/semantic_intelligence_runtime_reader_v1.py
+def read_semantic_ready_article_v1(
+    persisted_uucd_record: Mapping[str, Any],
+    *,
+    project_root: str | Path,
+) -> dict[str, Any]:
+    """Read one semantically eligible canonical article."""
+
+    if not isinstance(persisted_uucd_record, Mapping):
+        raise SemanticIntelligenceRuntimeReaderError(
+            "persisted_uucd_record must be a mapping."
+        )
+
+    if (
+        persisted_uucd_record.get("schema_version")
+        != "universal_unified_content_document_v2"
+    ):
+        raise SemanticIntelligenceRuntimeReaderError(
+            "Unsupported or non-canonical persisted UUCD schema."
+        )
+
+    if persisted_uucd_record.get("body_status") != "STORED_AND_VERIFIED":
+        raise SemanticIntelligenceRuntimeReaderError(
+            "Persisted UUCD body_status must be STORED_AND_VERIFIED."
+        )
+
+    persistence = persisted_uucd_record.get("persistence")
+
+    if not isinstance(persistence, Mapping):
+        raise SemanticIntelligenceRuntimeReaderError(
+            "Persisted UUCD is missing canonical persistence evidence."
+        )
+
+    if (
+        persistence.get("persistence_status")
+        != "PERSISTED_AND_VERIFIED"
+    ):
+        raise SemanticIntelligenceRuntimeReaderError(
+            "Persisted UUCD must be PERSISTED_AND_VERIFIED."
+        )
+
+    if persistence.get("content_body_stored_here") is not False:
+        raise SemanticIntelligenceRuntimeReaderError(
+            "Persisted UUCD violates the bodyless persistence contract."
+        )
+
+    if "content_body" in persisted_uucd_record:
+        raise SemanticIntelligenceRuntimeReaderError(
+            "Persisted UUCD must not contain content_body."
+        )
+
+    workspace_id = _require_text(
+        persisted_uucd_record.get("workspace_id"),
+        field_name="persisted_uucd_record.workspace_id",
+    )
+    source_type = _require_text(
+        persisted_uucd_record.get("source_type"),
+        field_name="persisted_uucd_record.source_type",
+    )
+    source_id = _require_text(
+        persisted_uucd_record.get("source_id"),
+        field_name="persisted_uucd_record.source_id",
+    )
+    document_id = _require_text(
+        persisted_uucd_record.get("document_id"),
+        field_name="persisted_uucd_record.document_id",
+    )
+    content_hash = _require_text(
+        persisted_uucd_record.get("content_hash"),
+        field_name="persisted_uucd_record.content_hash",
+    )
+    body_ref = _require_text(
+        persisted_uucd_record.get("body_ref"),
+        field_name="persisted_uucd_record.body_ref",
+    )
+
+    readiness = evaluate_source_semantic_readiness(
+        workspace_id=workspace_id,
+        source_type=source_type,
+        source_id=source_id,
+        document_id=document_id,
+        content_hash=content_hash,
+    )
+
+    if (
+        readiness.get("eligible") is not True
+        or readiness.get("readiness_status") != "READY"
+    ):
+        reasons = readiness.get("reasons") or []
+        raise SemanticReadinessBlockedError(
+            "Semantic Readiness Gate blocked article: "
+            + ", ".join(str(reason) for reason in reasons)
+        )
+
+    from backend.server.universal_unified_content_document.uucd_persistence_v1 import (
+        verify_persisted_record_integrity_v1,
+        UUCDPersistenceError,
+    )
+
+    try:
+        verify_persisted_record_integrity_v1(persisted_uucd_record)
+    except UUCDPersistenceError as exc:
+        raise SemanticIntelligenceRuntimeReaderError(
+            "Canonical persistence integrity verification failed: " + str(exc)
+        ) from exc
+
+    expected_body_length = persisted_uucd_record.get(
+        "body_length"
+    )
+    expected_body_word_count = persisted_uucd_record.get(
+        "body_word_count"
+    )
+
+    body_verification = verify_body(
+        project_root=project_root,
+        workspace_id=workspace_id,
+        body_ref=body_ref,
+        expected_content_hash=content_hash,
+        expected_body_length=expected_body_length,
+        expected_body_word_count=expected_body_word_count,
+        return_verified_snapshot=True,
+    )
+
+    if body_verification.get("verification_status") != "VERIFIED":
+        raise SemanticBodyVerificationError(
+            "Canonical body did not return VERIFIED status."
+        )
+
+    # Consume the same immutable text that passed verification.
+    # Do not retrieve the physical article a second time.
+    body_verification = dict(body_verification)
+    canonical_body = body_verification.pop(
+        "verified_body_snapshot", None
+    )
+
+    if (
+        not isinstance(canonical_body, str)
+        or body_verification.get("body_returned") is not True
+    ):
+        raise SemanticBodyVerificationError(
+            "Canonical verified body snapshot is unavailable."
+        )
+
+    # Bind the consumed text to the canonical fingerprint.
+    from hashlib import sha256
+
+    if sha256(canonical_body.encode("utf-8")).hexdigest() != content_hash:
+        raise SemanticBodyVerificationError(
+            "Canonical verified body snapshot fingerprint mismatch."
+        )
+
+    # Preserve the historical metadata-only evidence contract.
+    body_verification["body_returned"] = False
+
+    if not canonical_body.strip():
+        raise SemanticBodyVerificationError(
+            "Canonical Body Store returned an empty article body."
+        )
+
+    semantic_reading_model = read_semantic_article_v1(
+        canonical_body,
+        article_id=document_id,
+        source_url=persisted_uucd_record.get("canonical_url"),
+        title=persisted_uucd_record.get("title"),
+        canonical_structure=persisted_uucd_record.get("structure"),
+        canonical_h1=persisted_uucd_record.get("h1"),
+    )
+
+    validation = semantic_reading_model.get("validation")
+
+    if not isinstance(validation, Mapping):
+        raise SemanticIntelligenceRuntimeReaderError(
+            "Semantic Reading Model is missing validation evidence."
+        )
+
+    if validation.get("valid") is not True:
+        raise SemanticIntelligenceRuntimeReaderError(
+            "Semantic Reading Model failed structural validation."
+        )
+
+    preliminary_orientation = (
+        build_preliminary_domain_topic_orientation_v1(
+            title=_require_text(
+                persisted_uucd_record.get("title"),
+                field_name="persisted_uucd_record.title",
+            ),
+            sections=semantic_reading_model.get("sections") or [],
+        )
+    )
+
+    final_orientation = reconcile_final_domain_topic_v1(
+        preliminary_orientation=preliminary_orientation,
+        semantic_reading_model=semantic_reading_model,
+    )
+
+    return {
+        "schema_version":
+            "semantic_intelligence_runtime_reader_result_v1",
+        "reader_version":
+            SEMANTIC_INTELLIGENCE_RUNTIME_READER_VERSION,
+        "phase":
+            "4.6.1",
+        "status":
+            "SEMANTIC_RUNTIME_READING_COMPLETE",
+        "workspace_id":
+            workspace_id,
+        "document_id":
+            document_id,
+        "source_type":
+            source_type,
+        "source_id":
+            source_id,
+        "content_hash":
+            content_hash,
+        "body_ref":
+            body_ref,
+        "semantic_readiness":
+            readiness,
+        "body_verification":
+            body_verification,
+        "semantic_reading_model":
+            semantic_reading_model,
+        "preliminary_domain_topic_orientation":
+            preliminary_orientation,
+        "final_domain_topic_reconciliation":
+            final_orientation,
+        "canonical_body_source":
+            "universal_article_body_store",
+        "raw_uucd_body_used":
+            False,
+        "semantic_processing_started":
+            True,
+        "entity_concept_intelligence_performed":
+            False,
+        "phrase_neighborhood_intelligence_performed":
+            False,
+        "reasoning_performed":
+            False,
+        "learning_performed":
+            False,
+        "memory_written":
+            False,
+        "next_stage":
+            "entity_and_concept_intelligence",
+    }
+
+CONSUMER: govern_persisted_uucd_source_v1
+FILE: backend/server/stores/persisted_uucd_source_governance_v1.py
+def govern_persisted_uucd_source_v1(persisted_uucd_record: Mapping[str, Any], *, authorized_by: str='system') -> dict[str, Any]:
+    """
+    Register and authorize one PERSISTED_AND_VERIFIED UUCD source.
+
+    Repeated processing of the same document_id + content_hash reuses
+    the existing source version instead of appending a duplicate version.
+    """
+    if not isinstance(persisted_uucd_record, Mapping):
+        raise PersistedUUCDSourceGovernanceError('persisted_uucd_record must be a mapping.')
+    if persisted_uucd_record.get('schema_version') != 'universal_unified_content_document_v2':
+        raise PersistedUUCDSourceGovernanceError('Unsupported persisted UUCD schema.')
+    if persisted_uucd_record.get('body_status') != 'STORED_AND_VERIFIED':
+        raise PersistedUUCDSourceGovernanceError('UUCD body is not STORED_AND_VERIFIED.')
+    persistence = persisted_uucd_record.get('persistence')
+    if not isinstance(persistence, Mapping):
+        raise PersistedUUCDSourceGovernanceError('UUCD persistence evidence is missing.')
+    if persistence.get('persistence_status') != 'PERSISTED_AND_VERIFIED':
+        raise PersistedUUCDSourceGovernanceError('UUCD is not PERSISTED_AND_VERIFIED.')
+    if persistence.get('content_body_stored_here') is not False:
+        raise PersistedUUCDSourceGovernanceError('Persisted UUCD must remain bodyless.')
+    handoff = persisted_uucd_record.get('handoff')
+    if not isinstance(handoff, Mapping) or handoff.get('uucd_persisted') is not True or handoff.get('body_store_verified') is not True:
+        raise PersistedUUCDSourceGovernanceError('Persisted UUCD handoff evidence is incomplete.')
+    workspace_id = _require_string(persisted_uucd_record, 'workspace_id')
+    source_type = _require_string(persisted_uucd_record, 'source_type')
+    source_id = _require_string(persisted_uucd_record, 'source_id')
+    document_id = _require_string(persisted_uucd_record, 'document_id')
+    content_hash = _require_string(persisted_uucd_record, 'content_hash')
+    content_ref = _require_string(persisted_uucd_record, 'content_ref')
+    body_ref = _require_string(persisted_uucd_record, 'body_ref')
+    source_name = str(persisted_uucd_record.get('source_name') or persisted_uucd_record.get('title') or source_id).strip()
+    key = _source_key(source_type, source_id)
+    desired_metadata = {'content_ref': content_ref, 'body_ref': body_ref, 'content_hash': content_hash, 'registration_basis': 'persisted_and_verified_uucd'}
+    registry = load_lifecycle_control(workspace_id)
+    existing = registry.get('sources', {}).get(key)
+    if existing is not None:
+        if not isinstance(existing, Mapping):
+            raise PersistedUUCDSourceGovernanceError('Invalid existing lifecycle record.')
+        if existing.get('status') != 'active' or existing.get('physical_delete_pending_explicit_purge') is True:
+            raise PersistedUUCDSourceGovernanceError('Individual governance cannot reactivate inactive source.')
+        established = bool(existing.get('versions') or existing.get('latest_snapshot_id') or existing.get('latest_asset_version_id') or (existing.get('version_status') == 'VERSION_REGISTRY_ALIGNED'))
+        initial_semantic_resume = (
+            _verified_initial_semantic_continuation_v1(
+                registry, existing,
+                persisted_uucd_record, desired_metadata
+            )
+        )
+        for permission in ('workspace_authorized', 'semantic_processing_authorized', 'active_semantic_processing'):
+            if (
+                (permission in existing or established)
+                and existing.get(permission) is not True
+                and not (
+                    initial_semantic_resume
+                    and permission in (
+                        'semantic_processing_authorized',
+                        'active_semantic_processing',
+                    )
+                    and permission not in existing
+                )
+            ):
+                raise PersistedUUCDSourceGovernanceError('Individual governance cannot override permission: ' + permission)
+        for permission in ('authorization_status', 'semantic_authorization_status'):
+            if (
+                (permission in existing or established)
+                and existing.get(permission) != 'AUTHORIZED'
+                and not (
+                    initial_semantic_resume
+                    and permission == 'semantic_authorization_status'
+                    and permission not in existing
+                )
+            ):
+                raise PersistedUUCDSourceGovernanceError('Individual governance cannot override status: ' + permission)
+        existing_version = _matching_version(existing, document_id=document_id, content_hash=content_hash)
+        if existing_version is None:
+            if ('sync_allowed' in existing or established) and existing.get('sync_allowed') is not True:
+                raise PersistedUUCDSourceGovernanceError('Individual governance cannot override synchronization denial.')
+    from backend.server.stores.source_lifecycle_control import _plan_source_version_registration_v1
+    try:
+        version_plan = _plan_source_version_registration_v1(registry=registry, source_type=source_type, source_id=source_id, document_ids=[document_id], content_hash=content_hash)
+    except ValueError as exc:
+        raise PersistedUUCDSourceGovernanceError(str(exc)) from exc
+    historical_reuse = version_plan['action'] == 'REUSED' and version_plan['version_role'] == 'HISTORICAL'
+    registration_action = 'REUSED'
+    registration_needed = not historical_reuse and (not isinstance(existing, Mapping) or existing.get('status') != 'active' or document_id not in (existing.get('document_ids') if isinstance(existing.get('document_ids'), list) else []) or any(((existing.get('metadata') if isinstance(existing.get('metadata'), Mapping) else {}).get(metadata_key) != metadata_value for metadata_key, metadata_value in desired_metadata.items())))
+    if registration_needed:
+        register_or_update_source(workspace_id=workspace_id, source_type=source_type, source_id=source_id, source_name=source_name, document_ids=[document_id], metadata=desired_metadata)
+        registration_action = 'REGISTERED_OR_UPDATED'
+    registry = load_lifecycle_control(workspace_id)
+    source = registry.get('sources', {}).get(key)
+    if not isinstance(source, Mapping):
+        raise PersistedUUCDSourceGovernanceError('Source registration did not produce a lifecycle record.')
+    authorization_action = 'REUSED'
+    if source.get('authorization_status') != 'AUTHORIZED' or source.get('workspace_authorized') is not True:
+        authorize_source(workspace_id=workspace_id, source_type=source_type, source_id=source_id, authorization_basis='persisted_uucd_workspace_identity_verified', authorized_by=authorized_by, reason='Canonical persisted UUCD source governance handoff.')
+        authorization_action = 'AUTHORIZED'
+    registry = load_lifecycle_control(workspace_id)
+    source = registry.get('sources', {}).get(key)
+    if not isinstance(source, Mapping):
+        raise PersistedUUCDSourceGovernanceError('Authorized source record is unavailable.')
+    matching_version = _matching_version(source, document_id=document_id, content_hash=content_hash)
+    version_action = 'REUSED'
+    if matching_version is None:
+        version_result = update_source_version(workspace_id=workspace_id, source_type=source_type, source_id=source_id, document_ids=[document_id], content_hash=content_hash, reason='Canonical persisted UUCD version alignment.')
+        matching_version = version_result.get('version')
+        version_action = 'VERSION_REGISTERED'
+    registry = load_lifecycle_control(workspace_id)
+    source = registry.get('sources', {}).get(key)
+    if not isinstance(source, Mapping):
+        raise PersistedUUCDSourceGovernanceError('Version-aligned source record is unavailable.')
+    semantic_action = 'REUSED'
+    if source.get('semantic_processing_authorized') is not True or source.get('semantic_authorization_status') != 'AUTHORIZED' or source.get('active_semantic_processing') is not True:
+        authorize_semantic_processing(workspace_id=workspace_id, source_type=source_type, source_id=source_id, authorized_by=authorized_by, reason='Canonical persisted UUCD semantic authorization.')
+        semantic_action = 'SEMANTIC_PROCESSING_AUTHORIZED'
+    registry = load_lifecycle_control(workspace_id)
+    source = registry.get('sources', {}).get(key)
+    if not isinstance(source, Mapping):
+        raise PersistedUUCDSourceGovernanceError('Final governed source record is unavailable.')
+    from backend.server.stores.source_lifecycle_control import resolve_source_version_v1
+    try:
+        resolved_version = resolve_source_version_v1(dict(source), document_id=document_id, content_hash=content_hash)
+    except ValueError as exc:
+        raise PersistedUUCDSourceGovernanceError(str(exc)) from exc
+    if resolved_version['matched'] is not True:
+        raise PersistedUUCDSourceGovernanceError('Final governed document version unavailable.')
+    matching_version = resolved_version['version']
+    return {'schema_version': 'persisted_uucd_source_governance_result_v1', 'governance_version': PERSISTED_UUCD_SOURCE_GOVERNANCE_VERSION, 'status': 'SOURCE_GOVERNANCE_COMPLETE', 'workspace_id': workspace_id, 'source_key': key, 'source_type': source_type, 'source_id': source_id, 'document_id': document_id, 'content_hash': content_hash, 'registration_action': registration_action, 'authorization_action': authorization_action, 'version_action': version_action, 'semantic_authorization_action': semantic_action, 'snapshot_id': matching_version['snapshot_id'], 'asset_version_id': matching_version['asset_version_id'], 'version_status': source.get('version_status'), 'workspace_authorized': source.get('workspace_authorized'), 'semantic_processing_authorized': source.get('semantic_processing_authorized'), 'next_stage': 'semantic_readiness_gate', 'version_role': resolved_version['version_role'], 'is_current_version': resolved_version['version_role'] == 'CURRENT'}
+
+CONSUMER: evaluate_source_semantic_readiness
+FILE: backend/server/stores/source_lifecycle_control.py
+def evaluate_source_semantic_readiness(*, workspace_id: str, source_type: str, source_id: str, document_id: str='', content_hash: str='') -> Dict[str, Any]:
+    _, registry = _load_validated_lifecycle_registry_v1(
+        workspace_id=workspace_id,
+    )
+    if registry is None:
+        registry = {"sources": {}}
+    return _evaluate_source_semantic_readiness_from_registry_v1(
+        registry=registry, workspace_id=workspace_id,
+        source_type=source_type, source_id=source_id,
+        document_id=document_id, content_hash=content_hash,
+    )
+TARGETED CONSUMERS FOUND: 4
+
+C. READ-ONLY WORKSPACE CORPUS RECONCILIATION
+
+WORKSPACE: ws_whattoexpect_com
+  workspace_id : ws_whattoexpect_com
+  physical_uucd_records : 2312
+  verified_records : 2312
+  invalid_records : 0
+  source_counts : {'website': 2219, 'uploaded_document': 93}
+  unique_content_groups : 2258
+  duplicate_content_groups : 18
+  cross_source_duplicate_groups : 0
+  same_type_distinct_source_groups : 18
+  repeated_source_version_groups : 0
+  redundant_content_instances : 54
+DUPLICATE GROUP SAMPLE: {"content_hash": "0546b11ef712acfc2b18ea3cbf41d481a3719c23489ff8b2cd136e22ba9ee202", "record_count": 5, "source_types": ["uploaded_document"], "distinct_source_identities": 5, "records": [{"document_id": "uucd_044d32b751e56bdc0ac7591e1026730a", "source_id": "566adf5409944abb9e3962930eb0829a", "source_type": "uploaded_document", "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_044d32b751e56bdc0ac7591e1026730a.json", "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/type-2-diabetes-and-insulin-resistance-what-happens-in-the-body_591e1026730a.txt", "canonical_url": "", "title": "Type 2 Diabetes and Insulin Resistance: What Happens in the Body?", "versioning": {"source_snapshot_reference": "", "version_asset_reference": "", "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"}, "lifecycle": {"authorization_status": "PENDING_SOURCE_AUTHORIZATION", "disconnect_behavior": "PENDING_LIFECYCLE_POLICY", "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT", "purge_status": "NOT_REQUESTED"}}, {"document_id": "uucd_86d34a8305f67fea769820dbc7f67e98", "source_id": "cc33c6f246484ddf85108a4fb4c1be83", "source_type": "uploaded_document", "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_86d34a8305f67fea769820dbc7f67e98.json", "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/type-2-diabetes-and-insulin-resistance-what-happens-in-the-body_20dbc7f67e98.txt", "canonical_url": "", "title": "Type 2 Diabetes and Insulin Resistance: What Happens in the Body?", "versioning": {"source_snapshot_reference": "", "version_asset_reference": "", "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"}, "lifecycle": {"authorization_status": "PENDING_SOURCE_AUTHORIZATION", "disconnect_behavior": "PENDING_LIFECYCLE_POLICY", "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT", "purge_status": "NOT_REQUESTED"}}, {"document_id": "uucd_88c0e15f0cdb6e3f77d332d724b2f83e", "source_id": "66dcc09b4c0949829bd63ddfb17aa261", "source_type": "uploaded_document", "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_88c0e15f0cdb6e3f77d332d724b2f83e.json", "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/type-2-diabetes-and-insulin-resistance-what-happens-in-the-body_32d724b2f83e.txt", "canonical_url": "", "title": "Type 2 Diabetes and Insulin Resistance: What Happens in the Body?", "versioning": {"source_snapshot_reference": "", "version_asset_reference": "", "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"}, "lifecycle": {"authorization_status": "PENDING_SOURCE_AUTHORIZATION", "disconnect_behavior": "PENDING_LIFECYCLE_POLICY", "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT", "purge_status": "NOT_REQUESTED"}}, {"document_id": "uucd_cacf45ec67cb34a575c7ed35a394ab5b", "source_id": "0801c3c7956b43ce9cc4e3d7da3bec80", "source_type": "uploaded_document", "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_cacf45ec67cb34a575c7ed35a394ab5b.json", "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/type-2-diabetes-and-insulin-resistance-what-happens-in-the-body_ed35a394ab5b.txt", "canonical_url": "", "title": "Type 2 Diabetes and Insulin Resistance: What Happens in the Body?", "versioning": {"source_snapshot_reference": "", "version_asset_reference": "", "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"}, "lifecycle": {"authorization_status": "PENDING_SOURCE_AUTHORIZATION", "disconnect_behavior": "PENDING_LIFECYCLE_POLICY", "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT", "purge_status": "NOT_REQUESTED"}}, {"document_id": "uucd_eb6d045de76783d963c41c2eae9cdfe1", "source_id": "6b256a674ccc45b09e59f55247831119", "source_type": "uploaded_document", "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_eb6d045de76783d963c41c2eae9cdfe1.json", "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/type-2-diabetes-and-insulin-resistance-what-happens-in-the-body_1c2eae9cdfe1.txt", "canonical_url": "", "title": "Type 2 Diabetes and Insulin Resistance: What Happens in the Body?", "versioning": {"source_snapshot_reference": "", "version_asset_reference": "", "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"}, "lifecycle": {"authorization_status": "PENDING_SOURCE_AUTHORIZATION", "disconnect_behavior": "PENDING_LIFECYCLE_POLICY", "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT", "purge_status": "NOT_REQUESTED"}}]}
+DUPLICATE GROUP SAMPLE: {"content_hash": "755051c3dea49653079c04534a4bec62cfe717e4cb1194023413d3e524c123c9", "record_count": 5, "source_types": ["uploaded_document"], "distinct_source_identities": 5, "records": [{"document_id": "uucd_050a18ea01bc54b6a1ecffe91421b7de", "source_id": "21610edf0f5e4ee9871adf1317bfc1f4", "source_type": "uploaded_document", "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_050a18ea01bc54b6a1ecffe91421b7de.json", "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/understanding-high-blood-pressure-causes-risks-and-practical-management_ffe91421b7de.txt", "canonical_url": "", "title": "Understanding High Blood Pressure: Causes, Risks, and Practical Management", "versioning": {"source_snapshot_reference": "", "version_asset_reference": "", "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"}, "lifecycle": {"authorization_status": "PENDING_SOURCE_AUTHORIZATION", "disconnect_behavior": "PENDING_LIFECYCLE_POLICY", "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT", "purge_status": "NOT_REQUESTED"}}, {"document_id": "uucd_0a7f5c099705cb6547727709c346db03", "source_id": "536f826368bf4c48b42cbca307eb0b2d", "source_type": "uploaded_document", "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_0a7f5c099705cb6547727709c346db03.json", "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/understanding-high-blood-pressure-causes-risks-and-practical-management_7709c346db03.txt", "canonical_url": "", "title": "Understanding High Blood Pressure: Causes, Risks, and Practical Management", "versioning": {"source_snapshot_reference": "", "version_asset_reference": "", "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"}, "lifecycle": {"authorization_status": "PENDING_SOURCE_AUTHORIZATION", "disconnect_behavior": "PENDING_LIFECYCLE_POLICY", "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT", "purge_status": "NOT_REQUESTED"}}, {"document_id": "uucd_3af623ae22ad8e64de82862bad3fe6f7", "source_id": "35471d63165d4d87a2ecbf9cf017acd7", "source_type": "uploaded_document", "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_3af623ae22ad8e64de82862bad3fe6f7.json", "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/understanding-high-blood-pressure-causes-risks-and-practical-management_862bad3fe6f7.txt", "canonical_url": "", "title": "Understanding High Blood Pressure: Causes, Risks, and Practical Management", "versioning": {"source_snapshot_reference": "", "version_asset_reference": "", "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"}, "lifecycle": {"authorization_status": "PENDING_SOURCE_AUTHORIZATION", "disconnect_behavior": "PENDING_LIFECYCLE_POLICY", "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT", "purge_status": "NOT_REQUESTED"}}, {"document_id": "uucd_89efeb916e1ca0c06abda5333e40daa4", "source_id": "546d000be91b42059fd04c93eb6d3910", "source_type": "uploaded_document", "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_89efeb916e1ca0c06abda5333e40daa4.json", "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/understanding-high-blood-pressure-causes-risks-and-practical-management_a5333e40daa4.txt", "canonical_url": "", "title": "Understanding High Blood Pressure: Causes, Risks, and Practical Management", "versioning": {"source_snapshot_reference": "", "version_asset_reference": "", "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"}, "lifecycle": {"authorization_status": "PENDING_SOURCE_AUTHORIZATION", "disconnect_behavior": "PENDING_LIFECYCLE_POLICY", "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT", "purge_status": "NOT_REQUESTED"}}, {"document_id": "uucd_b5fe79f24b79591ff0c0c4d9cdc6cc12", "source_id": "c9ac99b2c90943e09b1da8d59d289676", "source_type": "uploaded_document", "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_b5fe79f24b79591ff0c0c4d9cdc6cc12.json", "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/understanding-high-blood-pressure-causes-risks-and-practical-management_c4d9cdc6cc12.txt", "canonical_url": "", "title": "Understanding High Blood Pressure: Causes, Risks, and Practical Management", "versioning": {"source_snapshot_reference": "", "version_asset_reference": "", "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"}, "lifecycle": {"authorization_status": "PENDING_SOURCE_AUTHORIZATION", "disconnect_behavior": "PENDING_LIFECYCLE_POLICY", "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT", "purge_status": "NOT_REQUESTED"}}]}
+DUPLICATE GROUP SAMPLE: {"content_hash": "c72cad31027601a2e6d46c2a40afb66a2a48d0cf020457f1381ea8d6eae206b3", "record_count": 15, "source_types": ["uploaded_document"], "distinct_source_identities": 15, "records": [{"document_id": "uucd_091891d5afb92a9292dd7ebed2c472f2", "source_id": "9a36679ec85844028435b09b88b4de96", "source_type": "uploaded_document", "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_091891d5afb92a9292dd7ebed2c472f2.json", "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/understanding-the-cycle-so-the-math-makes-sense_7ebed2c472f2.txt", "canonical_url": "", "title": "Understanding the cycle so the math makes sense", "versioning": {"source_snapshot_reference": "", "version_asset_reference": "", "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"}, "lifecycle": {"authorization_status": "PENDING_SOURCE_AUTHORIZATION", "disconnect_behavior": "PENDING_LIFECYCLE_POLICY", "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT", "purge_status": "NOT_REQUESTED"}}, {"document_id": "uucd_266e32de0f39a9925a727b8e39780433", "source_id": "d7a3938d4265407b81cb6a3f377d9395", "source_type": "uploaded_document", "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_266e32de0f39a9925a727b8e39780433.json", "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/understanding-the-cycle-so-the-math-makes-sense_7b8e39780433.txt", "canonical_url": "", "title": "Understanding the cycle so the math makes sense", "versioning": {"source_snapshot_reference": "", "version_asset_reference": "", "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"}, "lifecycle": {"authorization_status": "PENDING_SOURCE_AUTHORIZATION", "disconnect_behavior": "PENDING_LIFECYCLE_POLICY", "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT", "purge_status": "NOT_REQUESTED"}}, {"document_id": "uucd_3667f788040a2e620d870b16f398abaa", "source_id": "50ec2944210e4ff984cdd3843cb42b1c", "source_type": "uploaded_document", "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_3667f788040a2e620d870b16f398abaa.json", "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/understanding-the-cycle-so-the-math-makes-sense_0b16f398abaa.txt", "canonical_url": "", "title": "Understanding the cycle so the math makes sense", "versioning": {"source_snapshot_reference": "", "version_asset_reference": "", "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"}, "lifecycle": {"authorization_status": "PENDING_SOURCE_AUTHORIZATION", "disconnect_behavior": "PENDING_LIFECYCLE_POLICY", "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT", "purge_status": "NOT_REQUESTED"}}, {"document_id": "uucd_4dfe50ed303f6d284d490f455a743983", "source_id": "bd44376a019e40bdb25a2346b0fbdca4", "source_type": "uploaded_document", "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_4dfe50ed303f6d284d490f455a743983.json", "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/understanding-the-cycle-so-the-math-makes-sense_0f455a743983.txt", "canonical_url": "", "title": "Understanding the cycle so the math makes sense", "versioning": {"source_snapshot_reference": "", "version_asset_reference": "", "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"}, "lifecycle": {"authorization_status": "PENDING_SOURCE_AUTHORIZATION", "disconnect_behavior": "PENDING_LIFECYCLE_POLICY", "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT", "purge_status": "NOT_REQUESTED"}}, {"document_id": "uucd_5978a1407da9f20ced5cf3405cf06b19", "source_id": "56b8dfd6a08a4999929cd7183a5dfa31", "source_type": "uploaded_document", "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_5978a1407da9f20ced5cf3405cf06b19.json", "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/understanding-the-cycle-so-the-math-makes-sense_f3405cf06b19.txt", "canonical_url": "", "title": "Understanding the cycle so the math makes sense", "versioning": {"source_snapshot_reference": "", "version_asset_reference": "", "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"}, "lifecycle": {"authorization_status": "PENDING_SOURCE_AUTHORIZATION", "disconnect_behavior": "PENDING_LIFECYCLE_POLICY", "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT", "purge_status": "NOT_REQUESTED"}}, {"document_id": "uucd_74e1c58d18114d56303dc92deefa5f89", "source_id": "5de88b33b11345908056c20f6a228a20", "source_type": "uploaded_document", "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_74e1c58d18114d56303dc92deefa5f89.json", "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/understanding-the-cycle-so-the-math-makes-sense_c92deefa5f89.txt", "canonical_url": "", "title": "Understanding the cycle so the math makes sense", "versioning": {"source_snapshot_reference": "", "version_asset_reference": "", "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"}, "lifecycle": {"authorization_status": "PENDING_SOURCE_AUTHORIZATION", "disconnect_behavior": "PENDING_LIFECYCLE_POLICY", "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT", "purge_status": "NOT_REQUESTED"}}, {"document_id": "uucd_76ff847499ffc2d1295ee7ad61e1ca59", "source_id": "7560618751d64693b3b69134ab9cd171", "source_type": "uploaded_document", "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_76ff847499ffc2d1295ee7ad61e1ca59.json", "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/understanding-the-cycle-so-the-math-makes-sense_e7ad61e1ca59.txt", "canonical_url": "", "title": "Understanding the cycle so the math makes sense", "versioning": {"source_snapshot_reference": "", "version_asset_reference": "", "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"}, "lifecycle": {"authorization_status": "PENDING_SOURCE_AUTHORIZATION", "disconnect_behavior": "PENDING_LIFECYCLE_POLICY", "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT", "purge_status": "NOT_REQUESTED"}}, {"document_id": "uucd_8d1371bd37b6ff25fb3e675829b232d9", "source_id": "9280ea1b616e43c1a7a6b3b929769726", "source_type": "uploaded_document", "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_8d1371bd37b6ff25fb3e675829b232d9.json", "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/understanding-the-cycle-so-the-math-makes-sense_675829b232d9.txt", "canonical_url": "", "title": "Understanding the cycle so the math makes sense", "versioning": {"source_snapshot_reference": "", "version_asset_reference": "", "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"}, "lifecycle": {"authorization_status": "PENDING_SOURCE_AUTHORIZATION", "disconnect_behavior": "PENDING_LIFECYCLE_POLICY", "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT", "purge_status": "NOT_REQUESTED"}}, {"document_id": "uucd_acb47cfa342f8c7babd2d9c5e75f7ea7", "source_id": "bd79a72b85d749408c1dfea88fca03d9", "source_type": "uploaded_document", "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_acb47cfa342f8c7babd2d9c5e75f7ea7.json", "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/understanding-the-cycle-so-the-math-makes-sense_d9c5e75f7ea7.txt", "canonical_url": "", "title": "Understanding the cycle so the math makes sense", "versioning": {"source_snapshot_reference": "", "version_asset_reference": "", "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"}, "lifecycle": {"authorization_status": "PENDING_SOURCE_AUTHORIZATION", "disconnect_behavior": "PENDING_LIFECYCLE_POLICY", "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT", "purge_status": "NOT_REQUESTED"}}, {"document_id": "uucd_c3c1365b64fc2c31660ef059769c221c", "source_id": "d128454e05e1459c9f6091000b2f3acf", "source_type": "uploaded_document", "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_c3c1365b64fc2c31660ef059769c221c.json", "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/understanding-the-cycle-so-the-math-makes-sense_f059769c221c.txt", "canonical_url": "", "title": "Understanding the cycle so the math makes sense", "versioning": {"source_snapshot_reference": "", "version_asset_reference": "", "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"}, "lifecycle": {"authorization_status": "PENDING_SOURCE_AUTHORIZATION", "disconnect_behavior": "PENDING_LIFECYCLE_POLICY", "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT", "purge_status": "NOT_REQUESTED"}}, {"document_id": "uucd_d01c047898b15077bd9fd06179643cd9", "source_id": "5d9c3fb6480844e0b93223d89bac12d2", "source_type": "uploaded_document", "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_d01c047898b15077bd9fd06179643cd9.json", "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/understanding-the-cycle-so-the-math-makes-sense_d06179643cd9.txt", "canonical_url": "", "title": "Understanding the cycle so the math makes sense", "versioning": {"source_snapshot_reference": "", "version_asset_reference": "", "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"}, "lifecycle": {"authorization_status": "PENDING_SOURCE_AUTHORIZATION", "disconnect_behavior": "PENDING_LIFECYCLE_POLICY", "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT", "purge_status": "NOT_REQUESTED"}}, {"document_id": "uucd_d71a895233a09715bcc9923817ed5fac", "source_id": "625c5855da554372ba7e34c6ce59cdf7", "source_type": "uploaded_document", "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_d71a895233a09715bcc9923817ed5fac.json", "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/understanding-the-cycle-so-the-math-makes-sense_923817ed5fac.txt", "canonical_url": "", "title": "Understanding the cycle so the math makes sense", "versioning": {"source_snapshot_reference": "", "version_asset_reference": "", "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"}, "lifecycle": {"authorization_status": "PENDING_SOURCE_AUTHORIZATION", "disconnect_behavior": "PENDING_LIFECYCLE_POLICY", "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT", "purge_status": "NOT_REQUESTED"}}, {"document_id": "uucd_daae32843b7d9e040554091f4d09db59", "source_id": "e5ad8e1815784d49bf5f1aab9f80e27d", "source_type": "uploaded_document", "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_daae32843b7d9e040554091f4d09db59.json", "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/understanding-the-cycle-so-the-math-makes-sense_091f4d09db59.txt", "canonical_url": "", "title": "Understanding the cycle so the math makes sense", "versioning": {"source_snapshot_reference": "", "version_asset_reference": "", "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"}, "lifecycle": {"authorization_status": "PENDING_SOURCE_AUTHORIZATION", "disconnect_behavior": "PENDING_LIFECYCLE_POLICY", "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT", "purge_status": "NOT_REQUESTED"}}, {"document_id": "uucd_f0d4cc83f7d93cef667b1c98bd5c671a", "source_id": "17b833fc961d431fb7b6fa075e35598c", "source_type": "uploaded_document", "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_f0d4cc83f7d93cef667b1c98bd5c671a.json", "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/understanding-the-cycle-so-the-math-makes-sense_1c98bd5c671a.txt", "canonical_url": "", "title": "Understanding the cycle so the math makes sense", "versioning": {"source_snapshot_reference": "", "version_asset_reference": "", "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"}, "lifecycle": {"authorization_status": "PENDING_SOURCE_AUTHORIZATION", "disconnect_behavior": "PENDING_LIFECYCLE_POLICY", "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT", "purge_status": "NOT_REQUESTED"}}, {"document_id": "uucd_f388c7b845a1b744fd1d687d5b81670c", "source_id": "28d95fa83d704fbfb3c5f7330e556df5", "source_type": "uploaded_document", "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_f388c7b845a1b744fd1d687d5b81670c.json", "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/understanding-the-cycle-so-the-math-makes-sense_687d5b81670c.txt", "canonical_url": "", "title": "Understanding the cycle so the math makes sense", "versioning": {"source_snapshot_reference": "", "version_asset_reference": "", "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"}, "lifecycle": {"authorization_status": "PENDING_SOURCE_AUTHORIZATION", "disconnect_behavior": "PENDING_LIFECYCLE_POLICY", "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT", "purge_status": "NOT_REQUESTED"}}]}
+DUPLICATE GROUP SAMPLE: {"content_hash": "826005dfb85436086a84aaa3b59017254a31995172e3b6bc39ac61bfcce8c9e6", "record_count": 2, "source_types": ["uploaded_document"], "distinct_source_identities": 2, "records": [{"document_id": "uucd_0e02f335d272ccc2e239bbbb1e3276d9", "source_id": "bd037de2152b46f4861c4acc57c4b28c", "source_type": "uploaded_document", "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_0e02f335d272ccc2e239bbbb1e3276d9.json", "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/before-we-start-let-s-talk-about-what-amlodipine-is_bbbb1e3276d9.txt", "canonical_url": "", "title": "Before we start, let's talk about what amlodipine is", "versioning": {"source_snapshot_reference": "", "version_asset_reference": "", "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"}, "lifecycle": {"authorization_status": "PENDING_SOURCE_AUTHORIZATION", "disconnect_behavior": "PENDING_LIFECYCLE_POLICY", "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT", "purge_status": "NOT_REQUESTED"}}, {"document_id": "uucd_e7435d2d088bed006732edf2b4b43b07", "source_id": "78e95a1e3b174f649b7b7112f6cd8fec", "source_type": "uploaded_document", "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_e7435d2d088bed006732edf2b4b43b07.json", "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/before-we-start-let-s-talk-about-what-amlodipine-is_edf2b4b43b07.txt", "canonical_url": "", "title": "Before we start, let's talk about what amlodipine is", "versioning": {"source_snapshot_reference": "", "version_asset_reference": "", "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"}, "lifecycle": {"authorization_status": "PENDING_SOURCE_AUTHORIZATION", "disconnect_behavior": "PENDING_LIFECYCLE_POLICY", "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT", "purge_status": "NOT_REQUESTED"}}]}
+DUPLICATE GROUP SAMPLE: {"content_hash": "4ce597c23bb4371903ce013da22f5767b4c4ec2c37608ff0c62340523c0fd0f4", "record_count": 4, "source_types": ["uploaded_document"], "distinct_source_identities": 4, "records": [{"document_id": "uucd_10b8376a74be6d65a71c0f5fa7967303", "source_id": "2cb7585f836844c0ad2efb5e21253d0c", "source_type": "uploaded_document", "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_10b8376a74be6d65a71c0f5fa7967303.json", "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/why-modern-technology-systems-become-difficult-to-scale-over-time_0f5fa7967303.txt", "canonical_url": "", "title": "Why Modern Technology Systems Become Difficult to Scale Over Time", "versioning": {"source_snapshot_reference": "", "version_asset_reference": "", "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"}, "lifecycle": {"authorization_status": "PENDING_SOURCE_AUTHORIZATION", "disconnect_behavior": "PENDING_LIFECYCLE_POLICY", "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT", "purge_status": "NOT_REQUESTED"}}, {"document_id": "uucd_10d00470ad139eaa3b49065578cc9741", "source_id": "89b7554e4f72422681c9f8cef89eaae0", "source_type": "uploaded_document", "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_10d00470ad139eaa3b49065578cc9741.json", "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/why-modern-technology-systems-become-difficult-to-scale-over-time_065578cc9741.txt", "canonical_url": "", "title": "Why Modern Technology Systems Become Difficult to Scale Over Time", "versioning": {"source_snapshot_reference": "", "version_asset_reference": "", "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"}, "lifecycle": {"authorization_status": "PENDING_SOURCE_AUTHORIZATION", "disconnect_behavior": "PENDING_LIFECYCLE_POLICY", "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT", "purge_status": "NOT_REQUESTED"}}, {"document_id": "uucd_6c898145a75fffe8bd6f8900051f5257", "source_id": "626fe32c15ea4e0099c592347f4f446a", "source_type": "uploaded_document", "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_6c898145a75fffe8bd6f8900051f5257.json", "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/why-modern-technology-systems-become-difficult-to-scale-over-time_8900051f5257.txt", "canonical_url": "", "title": "Why Modern Technology Systems Become Difficult to Scale Over Time", "versioning": {"source_snapshot_reference": "", "version_asset_reference": "", "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"}, "lifecycle": {"authorization_status": "PENDING_SOURCE_AUTHORIZATION", "disconnect_behavior": "PENDING_LIFECYCLE_POLICY", "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT", "purge_status": "NOT_REQUESTED"}}, {"document_id": "uucd_8beb1a1ff27cb74c3f542e8a1888e061", "source_id": "64057eda4d244c30a5a9f9934211cc8f", "source_type": "uploaded_document", "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_8beb1a1ff27cb74c3f542e8a1888e061.json", "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/why-modern-technology-systems-become-difficult-to-scale-over-time_2e8a1888e061.txt", "canonical_url": "", "title": "Why Modern Technology Systems Become Difficult to Scale Over Time", "versioning": {"source_snapshot_reference": "", "version_asset_reference": "", "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"}, "lifecycle": {"authorization_status": "PENDING_SOURCE_AUTHORIZATION", "disconnect_behavior": "PENDING_LIFECYCLE_POLICY", "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT", "purge_status": "NOT_REQUESTED"}}]}
+
+D. CORPUS ACCOUNTING
+{
+  "workspaces": 1,
+  "physical_uucd_records": 2312,
+  "verified_records": 2312,
+  "invalid_records": 0,
+  "unique_content_groups": 2258,
+  "redundant_content_instances": 54,
+  "cross_source_duplicate_groups": 0
+}
+[PASS] Permanent and unique-content populations reconcile
+[PASS] Application source fingerprints unchanged
+[PASS] Live permanent storage unchanged
+
+===========================================================================
+CORRECTION A1 RESULTS
+===========================================================================
+PASS: 9
+FAIL: 0
+RECORD INTEGRITY ERRORS: 0
+NATIVE IDENTITY CONTRACTS: 6
+CORPUS CONSUMERS: 4
+
+ACTUAL CORPUS POPULATION:
+workspaces : 1
+physical_uucd_records : 2312
+verified_records : 2312
+invalid_records : 0
+unique_content_groups : 2258
+redundant_content_instances : 54
+cross_source_duplicate_groups : 0
+
+DEDUPLICATION CORRECTION: NOT YET INSTALLED
+3.5.7 CERTIFICATION: PENDING
+3.11 KNOWLEDGE HANDOFF: BLOCKED
+APPLICATION SOURCE PATCHES: NONE
+PRODUCTION ACTIVATION: NO-GO
+DECISION: DEDUPLICATION_CORRECTION_EVIDENCE_READY
+REPORT: C:\Users\HP\Documents\LinkCraftor\qualification_evidence\part3\LC_PART3_CORRECTION_A1_DEDUPLICATION_20261215_000213_206252.txt
+EVIDENCE: C:\Users\HP\Documents\LinkCraftor\qualification_evidence\part3\LC_PART3_CORRECTION_A1_EVIDENCE_20261215_000213_206252.json
+===========================================================================

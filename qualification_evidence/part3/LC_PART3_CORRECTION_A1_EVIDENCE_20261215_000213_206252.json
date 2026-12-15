@@ -1,0 +1,1808 @@
+{
+  "part": "PART3_UUCD_CONVERGENCE",
+  "batch": "CORRECTION_A1",
+  "substep": "3.5.7",
+  "decision": "DEDUPLICATION_CORRECTION_EVIDENCE_READY",
+  "summary": {
+    "PASS": 9,
+    "FAIL": 0,
+    "REVIEW": 0
+  },
+  "results": [
+    {
+      "label": "Capture: resolve_canonical_version_identity_v1",
+      "status": "PASS",
+      "detail": "resolve_canonical_version_identity_v1"
+    },
+    {
+      "label": "Capture: resolve_physical_canonical_identity_v1",
+      "status": "PASS",
+      "detail": "resolve_physical_canonical_identity_v1"
+    },
+    {
+      "label": "Capture: prepare_version_aware_uucd_envelope_v1",
+      "status": "PASS",
+      "detail": "prepare_version_aware_uucd_envelope_v1"
+    },
+    {
+      "label": "Capture: persist_version_aware_envelope_v1",
+      "status": "PASS",
+      "detail": "persist_version_aware_envelope_v1"
+    },
+    {
+      "label": "Capture: persist_finalized_uucd_v1",
+      "status": "PASS",
+      "detail": "persist_finalized_uucd_v1"
+    },
+    {
+      "label": "Capture: verify_persisted_record_integrity_v1",
+      "status": "PASS",
+      "detail": "verify_persisted_record_integrity_v1"
+    },
+    {
+      "label": "Permanent and unique-content populations reconcile",
+      "status": "PASS",
+      "detail": {
+        "workspaces": 1,
+        "physical_uucd_records": 2312,
+        "verified_records": 2312,
+        "invalid_records": 0,
+        "unique_content_groups": 2258,
+        "redundant_content_instances": 54,
+        "cross_source_duplicate_groups": 0
+      }
+    },
+    {
+      "label": "Application source fingerprints unchanged",
+      "status": "PASS",
+      "detail": 5
+    },
+    {
+      "label": "Live permanent storage unchanged",
+      "status": "PASS",
+      "detail": true
+    }
+  ],
+  "native_identity_contracts": [
+    {
+      "file": "backend/server/universal_unified_content_document/uucd_engine_v1.py",
+      "function": "resolve_canonical_version_identity_v1",
+      "signature": "(*, workspace_id, source_type, source_record_id, content_hash, registered_source)",
+      "source": "def resolve_canonical_version_identity_v1(\n    *,\n    workspace_id,\n    source_type,\n    source_record_id,\n    content_hash,\n    registered_source,\n):\n    \"\"\"Resolve registered identity or propose a new version identity.\n\n    The caller must supply authoritative workspace-scoped registry\n    evidence. This function does not verify physical artifacts,\n    reserve identities, authorize processing, or write storage.\n    \"\"\"\n    import re\n\n    from backend.server.stores.source_lifecycle_control import (\n        _inspect_source_version_registry_v1,\n    )\n\n    proposed_id = _stable_version_document_id_v1(\n        workspace_id=workspace_id,\n        source_type=source_type,\n        source_record_id=source_record_id,\n        content_hash=content_hash,\n    )\n\n    if registered_source is None:\n        return {\n            \"document_id\": proposed_id,\n            \"disposition\": \"NEW_VERSION_CANDIDATE\",\n            \"content_hash\": content_hash,\n        }\n\n    if not isinstance(registered_source, dict):\n        raise ValueError(\"INVALID_REGISTERED_SOURCE\")\n\n    if (\n        registered_source.get(\"source_type\") != source_type\n        or registered_source.get(\"source_id\") != source_record_id\n        or registered_source.get(\n            \"workspace_id\", workspace_id\n        ) != workspace_id\n    ):\n        raise ValueError(\"CANONICAL_SOURCE_IDENTITY_CONFLICT\")\n\n    inspected = _inspect_source_version_registry_v1(\n        registered_source\n    )\n\n    matches = [\n        version\n        for version in inspected[\"versions\"]\n        if version[\"content_hash\"] == content_hash\n    ]\n\n    if len(matches) > 1:\n        raise ValueError(\"AMBIGUOUS_CANONICAL_VERSION\")\n\n    if matches:\n        version = matches[0]\n        document_ids = version[\"document_ids\"]\n\n        if len(document_ids) != 1:\n            raise ValueError(\"AMBIGUOUS_CANONICAL_DOCUMENT_ID\")\n\n        document_id = document_ids[0]\n\n        if not re.fullmatch(\n            r\"uucd_[0-9a-f]{32}\", document_id\n        ):\n            raise ValueError(\"INVALID_REGISTERED_CANONICAL_ID\")\n\n        return {\n            \"document_id\": document_id,\n            \"disposition\": \"REGISTERED_VERSION_REUSED\",\n            \"content_hash\": content_hash,\n            \"version_role\": (\n                \"CURRENT\"\n                if version is inspected[\"latest\"]\n                else \"HISTORICAL\"\n            ),\n        }\n\n    if proposed_id in registered_source.get(\n        \"document_ids\", []\n    ):\n        raise ValueError(\"CANONICAL_DOCUMENT_ID_CONFLICT\")\n\n    return {\n        \"document_id\": proposed_id,\n        \"disposition\": \"NEW_VERSION_CANDIDATE\",\n        \"content_hash\": content_hash,\n    }\n",
+      "sha256": "f3cb71b0e367dce5543fcd0ddd888d499fb0fed0f8c04b1d720935671fe386d8"
+    },
+    {
+      "file": "backend/server/universal_unified_content_document/uucd_engine_v1.py",
+      "function": "resolve_physical_canonical_identity_v1",
+      "signature": "(*, project_root, workspace_id, source_type, source_record_id, content_hash)",
+      "source": "def resolve_physical_canonical_identity_v1(\n    *,\n    project_root,\n    workspace_id,\n    source_type,\n    source_record_id,\n    content_hash,\n):\n    \"\"\"Resolve canonical identity using registry and physical evidence.\n\n    Read-only authority. The operational caller must hold the\n    applicable transaction lock through resolution and convergence.\n    This function does not grant authorization or commit versions.\n    \"\"\"\n    from pathlib import Path\n\n    from backend.server.stores import (\n        source_lifecycle_control as lifecycle,\n    )\n\n    from backend.server.universal_unified_content_document import (\n        uucd_persistence_v1 as persistence,\n    )\n\n    from backend.server.pipelines.upload_document.upload_recovery_journal_store import (\n        _require_safe_recovery_journal_path_v1,\n    )\n\n    root = _require_safe_recovery_journal_path_v1(\n        Path(project_root),\n        directory=True,\n    )\n\n    if not (root / \"backend/server/main.py\").is_file():\n        raise ValueError(\"INVALID_CANONICAL_PROJECT_ROOT\")\n\n    workspace_id = persistence._require_workspace_id(\n        workspace_id\n    )\n\n    expected_registry_path = (\n        root\n        / \"backend/server/data/source_lifecycle_controls\"\n        / workspace_id\n        / (\"source_lifecycle_control_\" + workspace_id + \".json\")\n    )\n\n    registry_path = lifecycle.lifecycle_control_path(\n        workspace_id\n    ).absolute()\n\n    if registry_path != expected_registry_path:\n        raise ValueError(\"CANONICAL_REGISTRY_ROOT_CONFLICT\")\n\n    _require_safe_recovery_journal_path_v1(\n        registry_path,\n        allow_missing=True,\n    )\n\n    registry = lifecycle.load_lifecycle_control(\n        workspace_id\n    )\n\n    if registry.get(\"workspace_id\") != workspace_id:\n        raise ValueError(\"CANONICAL_REGISTRY_WORKSPACE_CONFLICT\")\n\n    sources = registry.get(\"sources\")\n\n    if not isinstance(sources, dict):\n        raise ValueError(\"INVALID_CANONICAL_SOURCE_REGISTRY\")\n\n    key = lifecycle._source_key(\n        source_type,\n        source_record_id,\n    )\n\n    source = sources.get(key)\n\n    if key in sources and not isinstance(source, dict):\n        raise ValueError(\"INVALID_REGISTERED_SOURCE\")\n\n    if source is not None:\n        if source.get(\"source_key\") != key:\n            raise ValueError(\"CANONICAL_SOURCE_KEY_CONFLICT\")\n\n    identity = {\n        \"workspace_id\": workspace_id,\n        \"source_type\": source_type,\n        \"source_record_id\": source_record_id,\n    }\n\n    resolved = resolve_canonical_version_identity_v1(\n        **identity,\n        content_hash=content_hash,\n        registered_source=source,\n    )\n\n    proposed_id = resolved[\"document_id\"]\n    legacy_id = _stable_document_id(**identity)\n\n    def inspect_physical(document_id):\n\n        ref = _stable_content_ref(\n            workspace_id=workspace_id,\n            document_id=document_id,\n        )\n\n        target = persistence._resolve_canonical_uucd_path(\n            project_root=root,\n            workspace_id=workspace_id,\n            document_id=document_id,\n            supplied_content_ref=ref,\n        )\n\n        if not target.exists():\n            return None\n\n        record = persistence._load_existing_record(target)\n\n        if not isinstance(record, dict):\n            raise ValueError(\"INVALID_PHYSICAL_CANONICAL_RECORD\")\n\n        expected = {\n            \"workspace_id\": workspace_id,\n            \"source_type\": source_type,\n            \"source_id\": source_record_id,\n            \"document_id\": document_id,\n            \"content_ref\": ref,\n        }\n\n        if any(\n            record.get(field) != value\n            for field, value in expected.items()\n        ):\n            raise ValueError(\"PHYSICAL_CANONICAL_IDENTITY_CONFLICT\")\n\n        stored_hash = lifecycle._validate_version_content_hash_v1(\n            record.get(\"content_hash\")\n        )\n\n        if record.get(\"schema_version\") != \"universal_unified_content_document_v2\":\n            raise ValueError(\"INVALID_PHYSICAL_CANONICAL_SCHEMA\")\n\n        if record.get(\"body_status\") != \"STORED_AND_VERIFIED\":\n            raise ValueError(\"PHYSICAL_CANONICAL_BODY_UNVERIFIED\")\n\n        information = record.get(\"persistence\")\n\n        if (\n            not isinstance(information, dict)\n            or information.get(\"persistence_status\")\n            != \"PERSISTED_AND_VERIFIED\"\n            or information.get(\"content_body_stored_here\")\n            is not False\n            or \"content_body\" in record\n        ):\n            raise ValueError(\"PHYSICAL_CANONICAL_PERSISTENCE_UNVERIFIED\")\n\n        handoff = record.get(\"handoff\")\n\n        if (\n            not isinstance(handoff, dict)\n            or handoff.get(\"uucd_persisted\") is not True\n            or handoff.get(\"body_store_verified\") is not True\n        ):\n            raise ValueError(\"PHYSICAL_CANONICAL_HANDOFF_UNVERIFIED\")\n\n        body_ref = record.get(\"body_ref\")\n\n        if not isinstance(body_ref, str) or not body_ref.strip():\n            raise ValueError(\"PHYSICAL_CANONICAL_BODY_REFERENCE_MISSING\")\n\n        relative = Path(body_ref)\n\n        if (\n            relative.is_absolute()\n            or \"..\" in relative.parts\n            or \":\" in body_ref\n            or \"\\\\\" in body_ref\n        ):\n            raise ValueError(\"UNSAFE_PHYSICAL_CANONICAL_BODY_REFERENCE\")\n\n        expected_parent = (\n            root\n            / \"backend/server/data/universal_article_body_store\"\n            / workspace_id\n            / \"bodies\"\n        )\n\n        body_path = root / relative\n\n        if (\n            body_path.parent != expected_parent\n            or not body_path.name.endswith(\n                \"_\" + document_id[-12:] + \".txt\"\n            )\n        ):\n            raise ValueError(\"PHYSICAL_CANONICAL_BODY_IDENTITY_CONFLICT\")\n\n        body_path = _require_safe_recovery_journal_path_v1(\n            body_path\n        )\n\n        body_bytes = body_path.read_bytes()\n        body = body_bytes.decode(\"utf-8\")\n\n        if compute_canonical_content_hash_v1(body) != stored_hash:\n            raise ValueError(\"PHYSICAL_CANONICAL_BODY_HASH_CONFLICT\")\n\n        if (\n            len(body) != record.get(\"body_length\")\n            or len(body.split()) != record.get(\"body_word_count\")\n        ):\n            raise ValueError(\"PHYSICAL_CANONICAL_BODY_LENGTH_CONFLICT\")\n\n        return record\n\n    def verify_candidate_ownership(document_id):\n\n        for owner_key, owner in sources.items():\n\n            if not isinstance(owner, dict):\n                raise ValueError(\"INVALID_CANONICAL_SOURCE_OWNER\")\n\n            if owner_key == key:\n                continue\n\n            if document_id in owner.get(\"document_ids\", []):\n                raise ValueError(\"CANONICAL_DOCUMENT_ALREADY_OWNED\")\n\n            for version in owner.get(\"versions\", []):\n\n                if document_id in version.get(\"document_ids\", []):\n                    raise ValueError(\"CANONICAL_DOCUMENT_ALREADY_OWNED\")\n\n    if resolved[\"disposition\"] == \"REGISTERED_VERSION_REUSED\":\n\n        verify_candidate_ownership(proposed_id)\n\n        record = inspect_physical(proposed_id)\n\n        if record is None:\n            raise ValueError(\"REGISTERED_CANONICAL_RECORD_MISSING\")\n\n        if record[\"content_hash\"] != content_hash:\n            raise ValueError(\"REGISTERED_CANONICAL_HASH_CONFLICT\")\n\n        alternate_id = _stable_version_document_id_v1(\n            **identity,\n            content_hash=content_hash,\n        )\n\n        for candidate_id in {legacy_id, alternate_id} - {proposed_id}:\n\n            alternate = inspect_physical(candidate_id)\n\n            if (\n                alternate is not None\n                and alternate[\"content_hash\"] == content_hash\n            ):\n                raise ValueError(\"AMBIGUOUS_PHYSICAL_CANONICAL_VERSION\")\n\n        return {\n            **resolved,\n            \"content_ref\": record[\"content_ref\"],\n            \"body_ref\": record[\"body_ref\"],\n            \"physical_record\": record,\n            \"physical_verified\": True,\n        }\n\n    matches = []\n\n    for document_id in dict.fromkeys(\n        (legacy_id, proposed_id)\n    ):\n\n        record = inspect_physical(document_id)\n\n        if record is None:\n            continue\n\n        if record[\"content_hash\"] == content_hash:\n\n            verify_candidate_ownership(document_id)\n            matches.append(record)\n\n        elif document_id == proposed_id:\n            raise ValueError(\"PHYSICAL_VERSION_IDENTITY_CONFLICT\")\n\n    if len(matches) > 1:\n        raise ValueError(\"AMBIGUOUS_PHYSICAL_CANONICAL_VERSION\")\n\n    if matches:\n\n        record = matches[0]\n\n        lifecycle._plan_source_version_registration_v1(\n            registry=registry,\n            source_type=source_type,\n            source_id=source_record_id,\n            document_ids=[record[\"document_id\"]],\n            content_hash=content_hash,\n        )\n\n        return {\n            \"document_id\": record[\"document_id\"],\n            \"content_hash\": content_hash,\n            \"disposition\": \"PHYSICAL_VERSION_RECONCILIATION_REQUIRED\",\n            \"content_ref\": record[\"content_ref\"],\n            \"body_ref\": record[\"body_ref\"],\n            \"physical_record\": record,\n            \"physical_verified\": True,\n        }\n\n    verify_candidate_ownership(proposed_id)\n\n    lifecycle._plan_source_version_registration_v1(\n        registry=registry,\n        source_type=source_type,\n        source_id=source_record_id,\n        document_ids=[proposed_id],\n        content_hash=content_hash,\n    )\n\n    return {\n        **resolved,\n        \"content_ref\": _stable_content_ref(\n            workspace_id=workspace_id,\n            document_id=proposed_id,\n        ),\n        \"body_ref\": None,\n        \"physical_record\": None,\n        \"physical_verified\": False,\n    }\n",
+      "sha256": "f3cb71b0e367dce5543fcd0ddd888d499fb0fed0f8c04b1d720935671fe386d8"
+    },
+    {
+      "file": "backend/server/universal_unified_content_document/uucd_engine_v1.py",
+      "function": "prepare_version_aware_uucd_envelope_v1",
+      "signature": "(envelope, *, project_root)",
+      "source": "def prepare_version_aware_uucd_envelope_v1(\n    envelope,\n    *,\n    project_root,\n):\n    \"\"\"Prepare a version-aware envelope without writing storage.\n\n    Caller must hold the applicable transaction lock through\n    identity resolution, persistence and governance.\n\n    Existing verified permanent records are returned separately\n    for authorized reuse or reconciliation.\n    \"\"\"\n    from copy import deepcopy\n\n    validate_universal_handoff_envelope_v1(envelope)\n\n    prepared = deepcopy(dict(envelope))\n    record = prepared[\"uucd_record\"]\n    payload = prepared[\"body_payload\"]\n\n    workspace_id = record[\"workspace_id\"]\n    content_hash = record[\"content_hash\"]\n\n    resolved = resolve_physical_canonical_identity_v1(\n        project_root=project_root,\n        workspace_id=workspace_id,\n        source_type=record[\"source_type\"],\n        source_record_id=record[\"source_id\"],\n        content_hash=content_hash,\n    )\n\n    document_id = resolved[\"document_id\"]\n    content_ref = resolved[\"content_ref\"]\n    body_ref = resolved[\"body_ref\"]\n\n    if body_ref is None:\n        body_ref = _stable_body_ref(\n            workspace_id=workspace_id,\n            document_id=document_id,\n            title=document_id,\n        )\n\n    record.update({\n        \"document_id\": document_id,\n        \"content_ref\": content_ref,\n        \"body_ref\": body_ref,\n    })\n\n    payload.update({\n        \"document_id\": document_id,\n        \"body_ref\": body_ref,\n    })\n\n    record[\"handoff\"].update({\n        \"content_ref\": content_ref,\n        \"body_ref\": body_ref,\n    })\n\n    binding_values = {\n        field: record[field]\n        for field in BINDING_FIELD_NAMES\n    }\n\n    prepared[\"binding\"] = {\n        **binding_values,\n        \"binding_hash\": _binding_hash(binding_values),\n        \"binding_status\": \"BOUND_AND_VERIFIED\",\n    }\n\n    validate_universal_handoff_envelope_v1(prepared)\n\n    if compute_canonical_content_hash_v1(\n        payload[\"content_body\"]\n    ) != content_hash:\n        raise ValueError(\"VERSION_ENVELOPE_CONTENT_HASH_CONFLICT\")\n\n    return {\n        \"envelope\": prepared,\n        \"identity_resolution\": resolved,\n        \"existing_persisted_record\": resolved[\"physical_record\"],\n        \"physical_verified\": resolved[\"physical_verified\"],\n        \"persistence_required\": (\n            resolved[\"physical_record\"] is None\n        ),\n    }\n",
+      "sha256": "f3cb71b0e367dce5543fcd0ddd888d499fb0fed0f8c04b1d720935671fe386d8"
+    },
+    {
+      "file": "backend/server/universal_unified_content_document/uucd_persistence_v1.py",
+      "function": "persist_version_aware_envelope_v1",
+      "signature": "(envelope, *, project_root, require_existing=False)",
+      "source": "def persist_version_aware_envelope_v1(\n    envelope,\n    *,\n    project_root,\n    require_existing=False,\n):\n    \"\"\"Persist or reuse one verified canonical content version.\n\n    The operational caller must hold the existing workspace\n    lifecycle transaction lock through this operation and any\n    subsequent governance or committed-state verification.\n\n    This authority does not authorize sources, register versions,\n    submit runtime jobs or perform semantic processing.\n    \"\"\"\n    from copy import deepcopy\n\n    from backend.server.universal_unified_content_document import (\n        uucd_engine_v1 as engine,\n    )\n\n    from backend.server.universal_article_body_store import (\n        body_store_writer_v1 as writer,\n    )\n\n    if not isinstance(require_existing, bool):\n        raise UUCDPersistenceContractError(\n            \"require_existing must be boolean.\"\n        )\n\n    root = _project_root(project_root)\n\n    prepared = engine.prepare_version_aware_uucd_envelope_v1(\n        envelope,\n        project_root=root,\n    )\n\n    canonical = prepared[\"envelope\"]\n    incoming = canonical[\"uucd_record\"]\n    existing = prepared[\"existing_persisted_record\"]\n\n    if require_existing and existing is None:\n        raise UUCDPersistenceConflictError(\n            \"Required committed canonical record is missing.\"\n        )\n\n    if existing is not None:\n\n        if prepared[\"physical_verified\"] is not True:\n            raise UUCDPersistenceVerificationError(\n                \"Existing canonical evidence is not verified.\"\n            )\n\n        fields = (\n            \"workspace_id\",\n            \"source_type\",\n            \"source_id\",\n            \"document_id\",\n            \"content_hash\",\n            \"content_ref\",\n            \"body_ref\",\n            \"body_length\",\n            \"body_word_count\",\n        )\n\n        if any(\n            existing.get(field) != incoming.get(field)\n            for field in fields\n        ):\n            raise UUCDPersistenceConflictError(\n                \"Existing canonical version identity conflict.\"\n            )\n\n        # Recover the exact original finalized record\n        # from the verified permanent representation.\n        #\n        # Preserve existing metadata rather than replacing\n        # it with transient or retitled incoming metadata.\n\n        finalized = verify_persisted_record_integrity_v1(existing)\n\n        # Body Store independently verifies exact incoming\n        # body bytes against the existing canonical body.\n\n        body_result = writer.write_verified_body_from_envelope_v1(\n            canonical,\n            project_root=root,\n            overwrite=False,\n        )\n\n        if (\n            body_result.get(\"write_status\")\n            != \"STORED_AND_VERIFIED\"\n            or body_result[\"write_certificate\"].get(\n                \"existing_file_action\"\n            )\n            != \"EXISTING_IDENTICAL_REUSED\"\n        ):\n            raise UUCDPersistenceVerificationError(\n                \"Existing verified body was not reused.\"\n            )\n\n        body_result = deepcopy(body_result)\n        body_result[\"finalized_uucd_record\"] = finalized\n\n        persisted = persist_finalized_uucd_v1(\n            finalized,\n            project_root=root,\n            overwrite=False,\n        )\n\n        if (\n            persisted.get(\"persistence_action\")\n            != \"EXISTING_IDENTICAL_REUSED\"\n            or persisted.get(\"persisted_uucd_record\")\n            != existing\n        ):\n            raise UUCDPersistenceVerificationError(\n                \"Existing permanent canonical record was not reused.\"\n            )\n\n        disposition = \"REUSED_VERIFIED\"\n\n    else:\n\n        body_result = writer.write_verified_body_from_envelope_v1(\n            canonical,\n            project_root=root,\n            overwrite=False,\n        )\n\n        if (\n            body_result.get(\"write_status\")\n            != \"STORED_AND_VERIFIED\"\n        ):\n            raise UUCDPersistenceVerificationError(\n                \"Canonical Body Store verification failed.\"\n            )\n\n        persisted = persist_finalized_uucd_v1(\n            body_result[\"finalized_uucd_record\"],\n            project_root=root,\n            overwrite=False,\n        )\n\n        body_action = body_result[\n            \"write_certificate\"\n        ][\"existing_file_action\"]\n\n        if body_action == \"EXISTING_IDENTICAL_REUSED\":\n            disposition = \"RECOVERED_VERIFIED_BODY\"\n\n        elif body_action == \"CREATED\":\n            disposition = \"CREATED_VERIFIED\"\n\n        else:\n            raise UUCDPersistenceVerificationError(\n                \"Unexpected physical body disposition.\"\n            )\n\n    if (\n        persisted.get(\"persistence_status\")\n        != \"PERSISTED_AND_VERIFIED\"\n    ):\n        raise UUCDPersistenceVerificationError(\n            \"Canonical permanent persistence failed.\"\n        )\n\n    record = persisted[\"persisted_uucd_record\"]\n\n    for field in (\n        \"workspace_id\",\n        \"source_type\",\n        \"source_id\",\n        \"document_id\",\n        \"content_hash\",\n        \"content_ref\",\n        \"body_ref\",\n    ):\n        if record.get(field) != incoming.get(field):\n            raise UUCDPersistenceVerificationError(\n                \"Canonical persistence identity mismatch: \"\n                + field\n            )\n\n    return {\n        \"status\": \"VERSION_AWARE_PERSISTENCE_COMPLETE\",\n        \"disposition\": disposition,\n        \"identity_resolution\": prepared[\"identity_resolution\"],\n        \"body_store_result\": body_result,\n        \"persistence_result\": persisted,\n        \"persisted_uucd_record\": record,\n        \"governance_performed\": False,\n        \"runtime_executed\": False,\n        \"queue_job_created\": False,\n        \"semantic_processing_performed\": False,\n    }\n",
+      "sha256": "4ff962799aa61c886a73676b48f7f3f1917587982af27a4bda980a06e3a98bc9"
+    },
+    {
+      "file": "backend/server/universal_unified_content_document/uucd_persistence_v1.py",
+      "function": "persist_finalized_uucd_v1",
+      "signature": "(finalized_uucd_record: 'Mapping[str, Any]', *, project_root: 'str | Path', overwrite: 'bool' = False) -> 'dict[str, Any]'",
+      "source": "def persist_finalized_uucd_v1(finalized_uucd_record: Mapping[str, Any], *, project_root: str | Path, overwrite: bool=False) -> dict[str, Any]:\n    \"\"\"Persist one finalized UUCD Record to its canonical per-document JSON.\"\"\"\n    if not isinstance(finalized_uucd_record, Mapping):\n        raise UUCDPersistenceContractError('finalized_uucd_record must be a mapping.')\n    if not isinstance(overwrite, bool):\n        raise UUCDPersistenceContractError('overwrite must be boolean.')\n    root = _project_root(project_root)\n    validated = _validate_finalized_record(finalized_uucd_record)\n    target_path = _resolve_canonical_uucd_path(project_root=root, workspace_id=validated['workspace_id'], document_id=validated['document_id'], supplied_content_ref=validated['content_ref'])\n    body_verification = _verify_body_prerequisite(project_root=root, validated=validated)\n    action = 'CREATED'\n    persisted_record: dict[str, Any]\n    previous_bytes: bytes | None = None\n    if target_path.exists():\n        existing = _load_existing_record(target_path)\n        existing_persistence = existing.get('persistence')\n        if isinstance(existing_persistence, Mapping) and (_exact_persisted_retry_matches_v1(existing, validated) or _timestamp_only_retry_matches(existing, validated['record'])):\n            persisted_record = existing\n            action = 'EXISTING_IDENTICAL_REUSED'\n        elif not overwrite:\n            raise UUCDPersistenceConflictError('A different canonical UUCD Record already exists for this document_id.')\n        else:\n            previous_bytes = target_path.read_bytes()\n            persisted_record = _build_persisted_record(validated=validated, persisted_at=_utc_now_iso())\n            action = 'OVERWRITTEN'\n    else:\n        persisted_record = _build_persisted_record(validated=validated, persisted_at=_utc_now_iso())\n    if action != 'EXISTING_IDENTICAL_REUSED':\n        serialized = _canonical_json_bytes(persisted_record)\n        try:\n            _atomic_write(target_path=target_path, payload=serialized, overwrite=action == 'OVERWRITTEN')\n            persistence_verification = _verify_persisted_record(target_path=target_path, expected_record=persisted_record)\n        except Exception:\n            if action == 'OVERWRITTEN':\n                if previous_bytes is not None:\n                    _atomic_write(target_path=target_path, payload=previous_bytes, overwrite=True)\n            raise\n    else:\n        persistence_verification = _verify_persisted_record(target_path=target_path, expected_record=persisted_record)\n    if persistence_verification.get('content_body_present'):\n        raise UUCDPersistenceVerificationError('Persisted UUCD unexpectedly contains content_body.')\n    certificate = {'certificate_schema_version': UUCD_PERSISTENCE_CERTIFICATE_SCHEMA_VERSION, 'persistence_version': UUCD_PERSISTENCE_VERSION, 'certificate_status': 'CERTIFIED', 'workspace_id': validated['workspace_id'], 'document_id': validated['document_id'], 'content_ref': validated['content_ref'], 'body_ref': validated['body_ref'], 'content_hash': validated['content_hash'], 'body_length': validated['body_length'], 'body_word_count': validated['body_word_count'], 'body_verification': body_verification, 'persistence_verification': persistence_verification, 'persistence_action': action, 'uucd_record_persisted': True, 'content_body_persisted_in_uucd': False, 'runtime_executed': False, 'queue_job_created': False, 'semantic_processing_performed': False, 'certified_at': _utc_now_iso()}\n    return {'persistence_status': 'PERSISTED_AND_VERIFIED', 'persistence_action': action, 'uucd_path': str(target_path), 'persisted_uucd_record': persisted_record, 'persistence_certificate': certificate, 'next_stage': 'runtime_queue_handoff'}\n",
+      "sha256": "4ff962799aa61c886a73676b48f7f3f1917587982af27a4bda980a06e3a98bc9"
+    },
+    {
+      "file": "backend/server/universal_unified_content_document/uucd_persistence_v1.py",
+      "function": "verify_persisted_record_integrity_v1",
+      "signature": "(existing: 'Mapping[str, Any]') -> 'dict[str, Any]'",
+      "source": "def verify_persisted_record_integrity_v1(existing: Mapping[str, Any]) -> dict[str, Any]:\n    \"\"\"Verify a permanent record using its original canonical fingerprint.\n\n    Return the reconstructed finalized record. Never modify the input,\n    regenerate stored evidence, write files or authorize runtime work.\n    \"\"\"\n    if not isinstance(existing, Mapping):\n        raise UUCDPersistenceVerificationError(\n            \"Canonical record integrity requires a mapping.\"\n        )\n\n    for field in (\"metadata\", \"handoff\", \"persistence\"):\n        if not isinstance(existing.get(field), dict):\n            raise UUCDPersistenceVerificationError(\n                \"Canonical record integrity evidence invalid: \" + field\n            )\n\n    fingerprint = existing[\"persistence\"].get(\"input_record_sha256\")\n    if not isinstance(fingerprint, str) or not SHA256_PATTERN.fullmatch(fingerprint):\n        raise UUCDPersistenceVerificationError(\n            \"Canonical persistence fingerprint is invalid.\"\n        )\n\n    finalized = deepcopy(existing)\n\n    stored_persistence = finalized.pop(\"persistence\")\n\n    finalized[\"metadata\"].pop(\n        \"uucd_persistence_version\", None\n    )\n\n    finalized[\"metadata\"].pop(\n        \"uucd_persisted_at\", None\n    )\n\n    finalized[\"metadata\"][\"persistence_status\"] = (\n        \"READY_FOR_UUCD_PERSISTENCE\"\n    )\n\n    finalized[\"handoff\"].pop(\n        \"uucd_persisted\", None\n    )\n\n    finalized[\"handoff\"].update({\n        \"eligible_for_uucd_persistence\": True,\n        \"next_stage\": \"uucd_persistence\",\n    })\n\n    validated = _validate_finalized_record(finalized)\n\n    if (\n        validated[\"input_record_sha256\"]\n        != stored_persistence[\"input_record_sha256\"]\n    ):\n        raise UUCDPersistenceVerificationError(\n            \"Original finalized record fingerprint mismatch.\"\n        )\n\n    if not _exact_persisted_retry_matches_v1(\n        existing,\n        validated,\n    ):\n        raise UUCDPersistenceVerificationError(\n            \"Existing permanent record reconstruction failed.\"\n        )\n\n    return finalized\n",
+      "sha256": "4ff962799aa61c886a73676b48f7f3f1917587982af27a4bda980a06e3a98bc9"
+    }
+  ],
+  "corpus_consumers": [
+    {
+      "file": "backend/server/universal_unified_content_document/uucd_persistence_v1.py",
+      "function": "load_persisted_uucd_for_runtime_v1",
+      "signature": "*, project_root: str | Path, workspace_id: str, document_id: str, content_ref: str, content_hash: str, source_type: str, body_ref: str, persistence_fingerprint: str",
+      "line": 945,
+      "source": "def load_persisted_uucd_for_runtime_v1(\n    *,\n    project_root: str | Path,\n    workspace_id: str,\n    document_id: str,\n    content_ref: str,\n    content_hash: str,\n    source_type: str,\n    body_ref: str,\n    persistence_fingerprint: str,\n) -> dict[str, Any]:\n    \"\"\"Read one canonical persisted UUCD for a runtime request.\n\n    This function performs no job submission or worker execution.\n    \"\"\"\n\n    root = Path(project_root).resolve()\n\n    workspace_id = _require_workspace_id(workspace_id)\n    document_id = _require_document_id(document_id)\n    content_hash = _require_sha256(\n        content_hash,\n        field_name=\"content_hash\",\n    )\n\n    target_path = _resolve_canonical_uucd_path(\n        project_root=root,\n        workspace_id=workspace_id,\n        document_id=document_id,\n        supplied_content_ref=content_ref,\n    )\n\n    record = _load_existing_record(target_path)\n\n    if record.get(\"workspace_id\") != workspace_id:\n        raise UUCDPersistenceVerificationError(\n            \"Persisted UUCD workspace identity mismatch.\"\n        )\n\n    if record.get(\"document_id\") != document_id:\n        raise UUCDPersistenceVerificationError(\n            \"Persisted UUCD document identity mismatch.\"\n        )\n\n    if record.get(\"content_hash\") != content_hash:\n        raise UUCDPersistenceVerificationError(\n            \"Persisted UUCD content hash mismatch.\"\n        )\n\n    if record.get(\"content_ref\") != content_ref:\n        raise UUCDPersistenceVerificationError(\n            \"Persisted UUCD content reference mismatch.\"\n        )\n\n    if record.get(\"body_status\") != \"STORED_AND_VERIFIED\":\n        raise UUCDPersistenceVerificationError(\n            \"Persisted UUCD body is not verified.\"\n        )\n\n    persistence = record.get(\"persistence\")\n\n    if (\n        not isinstance(persistence, dict)\n        or persistence.get(\"persistence_status\")\n        != \"PERSISTED_AND_VERIFIED\"\n    ):\n        raise UUCDPersistenceVerificationError(\n            \"Persisted UUCD verification evidence is invalid.\"\n        )\n\n    if \"content_body\" in record:\n        raise UUCDPersistenceVerificationError(\n            \"Persisted UUCD must not contain article body text.\"\n        )\n\n    source_type = _require_non_empty_string(\n        source_type,\n        field_name=\"source_type\",\n    )\n    body_ref = _require_non_empty_string(\n        body_ref,\n        field_name=\"body_ref\",\n    )\n    persistence_fingerprint = _require_sha256(\n        persistence_fingerprint,\n        field_name=\"persistence_fingerprint\",\n    )\n\n    if record.get(\"source_type\") != source_type:\n        raise UUCDPersistenceVerificationError(\n            \"Runtime source_type does not match persisted UUCD.\"\n        )\n\n    if record.get(\"body_ref\") != body_ref:\n        raise UUCDPersistenceVerificationError(\n            \"Runtime body_ref does not match persisted UUCD.\"\n        )\n\n    if (\n        persistence.get(\"input_record_sha256\")\n        != persistence_fingerprint\n    ):\n        raise UUCDPersistenceVerificationError(\n            \"Runtime persistence fingerprint does not match UUCD.\"\n        )\n\n    verify_persisted_record_integrity_v1(record)\n    return record",
+      "sha256": "4ff962799aa61c886a73676b48f7f3f1917587982af27a4bda980a06e3a98bc9"
+    },
+    {
+      "file": "backend/server/semantic_intelligence/semantic_intelligence_runtime_reader_v1.py",
+      "function": "read_semantic_ready_article_v1",
+      "signature": "persisted_uucd_record: Mapping[str, Any], *, project_root: str | Path",
+      "line": 82,
+      "source": "def read_semantic_ready_article_v1(\n    persisted_uucd_record: Mapping[str, Any],\n    *,\n    project_root: str | Path,\n) -> dict[str, Any]:\n    \"\"\"Read one semantically eligible canonical article.\"\"\"\n\n    if not isinstance(persisted_uucd_record, Mapping):\n        raise SemanticIntelligenceRuntimeReaderError(\n            \"persisted_uucd_record must be a mapping.\"\n        )\n\n    if (\n        persisted_uucd_record.get(\"schema_version\")\n        != \"universal_unified_content_document_v2\"\n    ):\n        raise SemanticIntelligenceRuntimeReaderError(\n            \"Unsupported or non-canonical persisted UUCD schema.\"\n        )\n\n    if persisted_uucd_record.get(\"body_status\") != \"STORED_AND_VERIFIED\":\n        raise SemanticIntelligenceRuntimeReaderError(\n            \"Persisted UUCD body_status must be STORED_AND_VERIFIED.\"\n        )\n\n    persistence = persisted_uucd_record.get(\"persistence\")\n\n    if not isinstance(persistence, Mapping):\n        raise SemanticIntelligenceRuntimeReaderError(\n            \"Persisted UUCD is missing canonical persistence evidence.\"\n        )\n\n    if (\n        persistence.get(\"persistence_status\")\n        != \"PERSISTED_AND_VERIFIED\"\n    ):\n        raise SemanticIntelligenceRuntimeReaderError(\n            \"Persisted UUCD must be PERSISTED_AND_VERIFIED.\"\n        )\n\n    if persistence.get(\"content_body_stored_here\") is not False:\n        raise SemanticIntelligenceRuntimeReaderError(\n            \"Persisted UUCD violates the bodyless persistence contract.\"\n        )\n\n    if \"content_body\" in persisted_uucd_record:\n        raise SemanticIntelligenceRuntimeReaderError(\n            \"Persisted UUCD must not contain content_body.\"\n        )\n\n    workspace_id = _require_text(\n        persisted_uucd_record.get(\"workspace_id\"),\n        field_name=\"persisted_uucd_record.workspace_id\",\n    )\n    source_type = _require_text(\n        persisted_uucd_record.get(\"source_type\"),\n        field_name=\"persisted_uucd_record.source_type\",\n    )\n    source_id = _require_text(\n        persisted_uucd_record.get(\"source_id\"),\n        field_name=\"persisted_uucd_record.source_id\",\n    )\n    document_id = _require_text(\n        persisted_uucd_record.get(\"document_id\"),\n        field_name=\"persisted_uucd_record.document_id\",\n    )\n    content_hash = _require_text(\n        persisted_uucd_record.get(\"content_hash\"),\n        field_name=\"persisted_uucd_record.content_hash\",\n    )\n    body_ref = _require_text(\n        persisted_uucd_record.get(\"body_ref\"),\n        field_name=\"persisted_uucd_record.body_ref\",\n    )\n\n    readiness = evaluate_source_semantic_readiness(\n        workspace_id=workspace_id,\n        source_type=source_type,\n        source_id=source_id,\n        document_id=document_id,\n        content_hash=content_hash,\n    )\n\n    if (\n        readiness.get(\"eligible\") is not True\n        or readiness.get(\"readiness_status\") != \"READY\"\n    ):\n        reasons = readiness.get(\"reasons\") or []\n        raise SemanticReadinessBlockedError(\n            \"Semantic Readiness Gate blocked article: \"\n            + \", \".join(str(reason) for reason in reasons)\n        )\n\n    from backend.server.universal_unified_content_document.uucd_persistence_v1 import (\n        verify_persisted_record_integrity_v1,\n        UUCDPersistenceError,\n    )\n\n    try:\n        verify_persisted_record_integrity_v1(persisted_uucd_record)\n    except UUCDPersistenceError as exc:\n        raise SemanticIntelligenceRuntimeReaderError(\n            \"Canonical persistence integrity verification failed: \" + str(exc)\n        ) from exc\n\n    expected_body_length = persisted_uucd_record.get(\n        \"body_length\"\n    )\n    expected_body_word_count = persisted_uucd_record.get(\n        \"body_word_count\"\n    )\n\n    body_verification = verify_body(\n        project_root=project_root,\n        workspace_id=workspace_id,\n        body_ref=body_ref,\n        expected_content_hash=content_hash,\n        expected_body_length=expected_body_length,\n        expected_body_word_count=expected_body_word_count,\n        return_verified_snapshot=True,\n    )\n\n    if body_verification.get(\"verification_status\") != \"VERIFIED\":\n        raise SemanticBodyVerificationError(\n            \"Canonical body did not return VERIFIED status.\"\n        )\n\n    # Consume the same immutable text that passed verification.\n    # Do not retrieve the physical article a second time.\n    body_verification = dict(body_verification)\n    canonical_body = body_verification.pop(\n        \"verified_body_snapshot\", None\n    )\n\n    if (\n        not isinstance(canonical_body, str)\n        or body_verification.get(\"body_returned\") is not True\n    ):\n        raise SemanticBodyVerificationError(\n            \"Canonical verified body snapshot is unavailable.\"\n        )\n\n    # Bind the consumed text to the canonical fingerprint.\n    from hashlib import sha256\n\n    if sha256(canonical_body.encode(\"utf-8\")).hexdigest() != content_hash:\n        raise SemanticBodyVerificationError(\n            \"Canonical verified body snapshot fingerprint mismatch.\"\n        )\n\n    # Preserve the historical metadata-only evidence contract.\n    body_verification[\"body_returned\"] = False\n\n    if not canonical_body.strip():\n        raise SemanticBodyVerificationError(\n            \"Canonical Body Store returned an empty article body.\"\n        )\n\n    semantic_reading_model = read_semantic_article_v1(\n        canonical_body,\n        article_id=document_id,\n        source_url=persisted_uucd_record.get(\"canonical_url\"),\n        title=persisted_uucd_record.get(\"title\"),\n        canonical_structure=persisted_uucd_record.get(\"structure\"),\n        canonical_h1=persisted_uucd_record.get(\"h1\"),\n    )\n\n    validation = semantic_reading_model.get(\"validation\")\n\n    if not isinstance(validation, Mapping):\n        raise SemanticIntelligenceRuntimeReaderError(\n            \"Semantic Reading Model is missing validation evidence.\"\n        )\n\n    if validation.get(\"valid\") is not True:\n        raise SemanticIntelligenceRuntimeReaderError(\n            \"Semantic Reading Model failed structural validation.\"\n        )\n\n    preliminary_orientation = (\n        build_preliminary_domain_topic_orientation_v1(\n            title=_require_text(\n                persisted_uucd_record.get(\"title\"),\n                field_name=\"persisted_uucd_record.title\",\n            ),\n            sections=semantic_reading_model.get(\"sections\") or [],\n        )\n    )\n\n    final_orientation = reconcile_final_domain_topic_v1(\n        preliminary_orientation=preliminary_orientation,\n        semantic_reading_model=semantic_reading_model,\n    )\n\n    return {\n        \"schema_version\":\n            \"semantic_intelligence_runtime_reader_result_v1\",\n        \"reader_version\":\n            SEMANTIC_INTELLIGENCE_RUNTIME_READER_VERSION,\n        \"phase\":\n            \"4.6.1\",\n        \"status\":\n            \"SEMANTIC_RUNTIME_READING_COMPLETE\",\n        \"workspace_id\":\n            workspace_id,\n        \"document_id\":\n            document_id,\n        \"source_type\":\n            source_type,\n        \"source_id\":\n            source_id,\n        \"content_hash\":\n            content_hash,\n        \"body_ref\":\n            body_ref,\n        \"semantic_readiness\":\n            readiness,\n        \"body_verification\":\n            body_verification,\n        \"semantic_reading_model\":\n            semantic_reading_model,\n        \"preliminary_domain_topic_orientation\":\n            preliminary_orientation,\n        \"final_domain_topic_reconciliation\":\n            final_orientation,\n        \"canonical_body_source\":\n            \"universal_article_body_store\",\n        \"raw_uucd_body_used\":\n            False,\n        \"semantic_processing_started\":\n            True,\n        \"entity_concept_intelligence_performed\":\n            False,\n        \"phrase_neighborhood_intelligence_performed\":\n            False,\n        \"reasoning_performed\":\n            False,\n        \"learning_performed\":\n            False,\n        \"memory_written\":\n            False,\n        \"next_stage\":\n            \"entity_and_concept_intelligence\",\n    }",
+      "sha256": "d7e2a7d902b184e4a501cd12ec95551967eb0e6d915352781e5b70a5fb9d6a7c"
+    },
+    {
+      "file": "backend/server/stores/persisted_uucd_source_governance_v1.py",
+      "function": "govern_persisted_uucd_source_v1",
+      "signature": "persisted_uucd_record: Mapping[str, Any], *, authorized_by: str='system'",
+      "line": 100,
+      "source": "def govern_persisted_uucd_source_v1(persisted_uucd_record: Mapping[str, Any], *, authorized_by: str='system') -> dict[str, Any]:\n    \"\"\"\n    Register and authorize one PERSISTED_AND_VERIFIED UUCD source.\n\n    Repeated processing of the same document_id + content_hash reuses\n    the existing source version instead of appending a duplicate version.\n    \"\"\"\n    if not isinstance(persisted_uucd_record, Mapping):\n        raise PersistedUUCDSourceGovernanceError('persisted_uucd_record must be a mapping.')\n    if persisted_uucd_record.get('schema_version') != 'universal_unified_content_document_v2':\n        raise PersistedUUCDSourceGovernanceError('Unsupported persisted UUCD schema.')\n    if persisted_uucd_record.get('body_status') != 'STORED_AND_VERIFIED':\n        raise PersistedUUCDSourceGovernanceError('UUCD body is not STORED_AND_VERIFIED.')\n    persistence = persisted_uucd_record.get('persistence')\n    if not isinstance(persistence, Mapping):\n        raise PersistedUUCDSourceGovernanceError('UUCD persistence evidence is missing.')\n    if persistence.get('persistence_status') != 'PERSISTED_AND_VERIFIED':\n        raise PersistedUUCDSourceGovernanceError('UUCD is not PERSISTED_AND_VERIFIED.')\n    if persistence.get('content_body_stored_here') is not False:\n        raise PersistedUUCDSourceGovernanceError('Persisted UUCD must remain bodyless.')\n    handoff = persisted_uucd_record.get('handoff')\n    if not isinstance(handoff, Mapping) or handoff.get('uucd_persisted') is not True or handoff.get('body_store_verified') is not True:\n        raise PersistedUUCDSourceGovernanceError('Persisted UUCD handoff evidence is incomplete.')\n    workspace_id = _require_string(persisted_uucd_record, 'workspace_id')\n    source_type = _require_string(persisted_uucd_record, 'source_type')\n    source_id = _require_string(persisted_uucd_record, 'source_id')\n    document_id = _require_string(persisted_uucd_record, 'document_id')\n    content_hash = _require_string(persisted_uucd_record, 'content_hash')\n    content_ref = _require_string(persisted_uucd_record, 'content_ref')\n    body_ref = _require_string(persisted_uucd_record, 'body_ref')\n    source_name = str(persisted_uucd_record.get('source_name') or persisted_uucd_record.get('title') or source_id).strip()\n    key = _source_key(source_type, source_id)\n    desired_metadata = {'content_ref': content_ref, 'body_ref': body_ref, 'content_hash': content_hash, 'registration_basis': 'persisted_and_verified_uucd'}\n    registry = load_lifecycle_control(workspace_id)\n    existing = registry.get('sources', {}).get(key)\n    if existing is not None:\n        if not isinstance(existing, Mapping):\n            raise PersistedUUCDSourceGovernanceError('Invalid existing lifecycle record.')\n        if existing.get('status') != 'active' or existing.get('physical_delete_pending_explicit_purge') is True:\n            raise PersistedUUCDSourceGovernanceError('Individual governance cannot reactivate inactive source.')\n        established = bool(existing.get('versions') or existing.get('latest_snapshot_id') or existing.get('latest_asset_version_id') or (existing.get('version_status') == 'VERSION_REGISTRY_ALIGNED'))\n        initial_semantic_resume = (\n            _verified_initial_semantic_continuation_v1(\n                registry, existing,\n                persisted_uucd_record, desired_metadata\n            )\n        )\n        for permission in ('workspace_authorized', 'semantic_processing_authorized', 'active_semantic_processing'):\n            if (\n                (permission in existing or established)\n                and existing.get(permission) is not True\n                and not (\n                    initial_semantic_resume\n                    and permission in (\n                        'semantic_processing_authorized',\n                        'active_semantic_processing',\n                    )\n                    and permission not in existing\n                )\n            ):\n                raise PersistedUUCDSourceGovernanceError('Individual governance cannot override permission: ' + permission)\n        for permission in ('authorization_status', 'semantic_authorization_status'):\n            if (\n                (permission in existing or established)\n                and existing.get(permission) != 'AUTHORIZED'\n                and not (\n                    initial_semantic_resume\n                    and permission == 'semantic_authorization_status'\n                    and permission not in existing\n                )\n            ):\n                raise PersistedUUCDSourceGovernanceError('Individual governance cannot override status: ' + permission)\n        existing_version = _matching_version(existing, document_id=document_id, content_hash=content_hash)\n        if existing_version is None:\n            if ('sync_allowed' in existing or established) and existing.get('sync_allowed') is not True:\n                raise PersistedUUCDSourceGovernanceError('Individual governance cannot override synchronization denial.')\n    from backend.server.stores.source_lifecycle_control import _plan_source_version_registration_v1\n    try:\n        version_plan = _plan_source_version_registration_v1(registry=registry, source_type=source_type, source_id=source_id, document_ids=[document_id], content_hash=content_hash)\n    except ValueError as exc:\n        raise PersistedUUCDSourceGovernanceError(str(exc)) from exc\n    historical_reuse = version_plan['action'] == 'REUSED' and version_plan['version_role'] == 'HISTORICAL'\n    registration_action = 'REUSED'\n    registration_needed = not historical_reuse and (not isinstance(existing, Mapping) or existing.get('status') != 'active' or document_id not in (existing.get('document_ids') if isinstance(existing.get('document_ids'), list) else []) or any(((existing.get('metadata') if isinstance(existing.get('metadata'), Mapping) else {}).get(metadata_key) != metadata_value for metadata_key, metadata_value in desired_metadata.items())))\n    if registration_needed:\n        register_or_update_source(workspace_id=workspace_id, source_type=source_type, source_id=source_id, source_name=source_name, document_ids=[document_id], metadata=desired_metadata)\n        registration_action = 'REGISTERED_OR_UPDATED'\n    registry = load_lifecycle_control(workspace_id)\n    source = registry.get('sources', {}).get(key)\n    if not isinstance(source, Mapping):\n        raise PersistedUUCDSourceGovernanceError('Source registration did not produce a lifecycle record.')\n    authorization_action = 'REUSED'\n    if source.get('authorization_status') != 'AUTHORIZED' or source.get('workspace_authorized') is not True:\n        authorize_source(workspace_id=workspace_id, source_type=source_type, source_id=source_id, authorization_basis='persisted_uucd_workspace_identity_verified', authorized_by=authorized_by, reason='Canonical persisted UUCD source governance handoff.')\n        authorization_action = 'AUTHORIZED'\n    registry = load_lifecycle_control(workspace_id)\n    source = registry.get('sources', {}).get(key)\n    if not isinstance(source, Mapping):\n        raise PersistedUUCDSourceGovernanceError('Authorized source record is unavailable.')\n    matching_version = _matching_version(source, document_id=document_id, content_hash=content_hash)\n    version_action = 'REUSED'\n    if matching_version is None:\n        version_result = update_source_version(workspace_id=workspace_id, source_type=source_type, source_id=source_id, document_ids=[document_id], content_hash=content_hash, reason='Canonical persisted UUCD version alignment.')\n        matching_version = version_result.get('version')\n        version_action = 'VERSION_REGISTERED'\n    registry = load_lifecycle_control(workspace_id)\n    source = registry.get('sources', {}).get(key)\n    if not isinstance(source, Mapping):\n        raise PersistedUUCDSourceGovernanceError('Version-aligned source record is unavailable.')\n    semantic_action = 'REUSED'\n    if source.get('semantic_processing_authorized') is not True or source.get('semantic_authorization_status') != 'AUTHORIZED' or source.get('active_semantic_processing') is not True:\n        authorize_semantic_processing(workspace_id=workspace_id, source_type=source_type, source_id=source_id, authorized_by=authorized_by, reason='Canonical persisted UUCD semantic authorization.')\n        semantic_action = 'SEMANTIC_PROCESSING_AUTHORIZED'\n    registry = load_lifecycle_control(workspace_id)\n    source = registry.get('sources', {}).get(key)\n    if not isinstance(source, Mapping):\n        raise PersistedUUCDSourceGovernanceError('Final governed source record is unavailable.')\n    from backend.server.stores.source_lifecycle_control import resolve_source_version_v1\n    try:\n        resolved_version = resolve_source_version_v1(dict(source), document_id=document_id, content_hash=content_hash)\n    except ValueError as exc:\n        raise PersistedUUCDSourceGovernanceError(str(exc)) from exc\n    if resolved_version['matched'] is not True:\n        raise PersistedUUCDSourceGovernanceError('Final governed document version unavailable.')\n    matching_version = resolved_version['version']\n    return {'schema_version': 'persisted_uucd_source_governance_result_v1', 'governance_version': PERSISTED_UUCD_SOURCE_GOVERNANCE_VERSION, 'status': 'SOURCE_GOVERNANCE_COMPLETE', 'workspace_id': workspace_id, 'source_key': key, 'source_type': source_type, 'source_id': source_id, 'document_id': document_id, 'content_hash': content_hash, 'registration_action': registration_action, 'authorization_action': authorization_action, 'version_action': version_action, 'semantic_authorization_action': semantic_action, 'snapshot_id': matching_version['snapshot_id'], 'asset_version_id': matching_version['asset_version_id'], 'version_status': source.get('version_status'), 'workspace_authorized': source.get('workspace_authorized'), 'semantic_processing_authorized': source.get('semantic_processing_authorized'), 'next_stage': 'semantic_readiness_gate', 'version_role': resolved_version['version_role'], 'is_current_version': resolved_version['version_role'] == 'CURRENT'}",
+      "sha256": "7e47a3dffe0e83ab361ad49fc6965ed2b2a4f77efb167a325f25e18ed0a21130"
+    },
+    {
+      "file": "backend/server/stores/source_lifecycle_control.py",
+      "function": "evaluate_source_semantic_readiness",
+      "signature": "*, workspace_id: str, source_type: str, source_id: str, document_id: str='', content_hash: str=''",
+      "line": 871,
+      "source": "def evaluate_source_semantic_readiness(*, workspace_id: str, source_type: str, source_id: str, document_id: str='', content_hash: str='') -> Dict[str, Any]:\n    _, registry = _load_validated_lifecycle_registry_v1(\n        workspace_id=workspace_id,\n    )\n    if registry is None:\n        registry = {\"sources\": {}}\n    return _evaluate_source_semantic_readiness_from_registry_v1(\n        registry=registry, workspace_id=workspace_id,\n        source_type=source_type, source_id=source_id,\n        document_id=document_id, content_hash=content_hash,\n    )",
+      "sha256": "7f2154ec612ff90989a77b37de6f4834dde2843e36ae94ef53b84c40d466d2d1"
+    }
+  ],
+  "workspace_populations": {
+    "ws_whattoexpect_com": {
+      "workspace_id": "ws_whattoexpect_com",
+      "physical_uucd_records": 2312,
+      "verified_records": 2312,
+      "invalid_records": 0,
+      "source_counts": {
+        "website": 2219,
+        "uploaded_document": 93
+      },
+      "unique_content_groups": 2258,
+      "duplicate_content_groups": 18,
+      "cross_source_duplicate_groups": 0,
+      "same_type_distinct_source_groups": 18,
+      "repeated_source_version_groups": 0,
+      "redundant_content_instances": 54,
+      "duplicate_groups": [
+        {
+          "content_hash": "0546b11ef712acfc2b18ea3cbf41d481a3719c23489ff8b2cd136e22ba9ee202",
+          "record_count": 5,
+          "source_types": [
+            "uploaded_document"
+          ],
+          "distinct_source_identities": 5,
+          "records": [
+            {
+              "document_id": "uucd_044d32b751e56bdc0ac7591e1026730a",
+              "source_id": "566adf5409944abb9e3962930eb0829a",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_044d32b751e56bdc0ac7591e1026730a.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/type-2-diabetes-and-insulin-resistance-what-happens-in-the-body_591e1026730a.txt",
+              "canonical_url": "",
+              "title": "Type 2 Diabetes and Insulin Resistance: What Happens in the Body?",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_86d34a8305f67fea769820dbc7f67e98",
+              "source_id": "cc33c6f246484ddf85108a4fb4c1be83",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_86d34a8305f67fea769820dbc7f67e98.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/type-2-diabetes-and-insulin-resistance-what-happens-in-the-body_20dbc7f67e98.txt",
+              "canonical_url": "",
+              "title": "Type 2 Diabetes and Insulin Resistance: What Happens in the Body?",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_88c0e15f0cdb6e3f77d332d724b2f83e",
+              "source_id": "66dcc09b4c0949829bd63ddfb17aa261",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_88c0e15f0cdb6e3f77d332d724b2f83e.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/type-2-diabetes-and-insulin-resistance-what-happens-in-the-body_32d724b2f83e.txt",
+              "canonical_url": "",
+              "title": "Type 2 Diabetes and Insulin Resistance: What Happens in the Body?",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_cacf45ec67cb34a575c7ed35a394ab5b",
+              "source_id": "0801c3c7956b43ce9cc4e3d7da3bec80",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_cacf45ec67cb34a575c7ed35a394ab5b.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/type-2-diabetes-and-insulin-resistance-what-happens-in-the-body_ed35a394ab5b.txt",
+              "canonical_url": "",
+              "title": "Type 2 Diabetes and Insulin Resistance: What Happens in the Body?",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_eb6d045de76783d963c41c2eae9cdfe1",
+              "source_id": "6b256a674ccc45b09e59f55247831119",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_eb6d045de76783d963c41c2eae9cdfe1.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/type-2-diabetes-and-insulin-resistance-what-happens-in-the-body_1c2eae9cdfe1.txt",
+              "canonical_url": "",
+              "title": "Type 2 Diabetes and Insulin Resistance: What Happens in the Body?",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            }
+          ]
+        },
+        {
+          "content_hash": "755051c3dea49653079c04534a4bec62cfe717e4cb1194023413d3e524c123c9",
+          "record_count": 5,
+          "source_types": [
+            "uploaded_document"
+          ],
+          "distinct_source_identities": 5,
+          "records": [
+            {
+              "document_id": "uucd_050a18ea01bc54b6a1ecffe91421b7de",
+              "source_id": "21610edf0f5e4ee9871adf1317bfc1f4",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_050a18ea01bc54b6a1ecffe91421b7de.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/understanding-high-blood-pressure-causes-risks-and-practical-management_ffe91421b7de.txt",
+              "canonical_url": "",
+              "title": "Understanding High Blood Pressure: Causes, Risks, and Practical Management",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_0a7f5c099705cb6547727709c346db03",
+              "source_id": "536f826368bf4c48b42cbca307eb0b2d",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_0a7f5c099705cb6547727709c346db03.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/understanding-high-blood-pressure-causes-risks-and-practical-management_7709c346db03.txt",
+              "canonical_url": "",
+              "title": "Understanding High Blood Pressure: Causes, Risks, and Practical Management",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_3af623ae22ad8e64de82862bad3fe6f7",
+              "source_id": "35471d63165d4d87a2ecbf9cf017acd7",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_3af623ae22ad8e64de82862bad3fe6f7.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/understanding-high-blood-pressure-causes-risks-and-practical-management_862bad3fe6f7.txt",
+              "canonical_url": "",
+              "title": "Understanding High Blood Pressure: Causes, Risks, and Practical Management",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_89efeb916e1ca0c06abda5333e40daa4",
+              "source_id": "546d000be91b42059fd04c93eb6d3910",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_89efeb916e1ca0c06abda5333e40daa4.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/understanding-high-blood-pressure-causes-risks-and-practical-management_a5333e40daa4.txt",
+              "canonical_url": "",
+              "title": "Understanding High Blood Pressure: Causes, Risks, and Practical Management",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_b5fe79f24b79591ff0c0c4d9cdc6cc12",
+              "source_id": "c9ac99b2c90943e09b1da8d59d289676",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_b5fe79f24b79591ff0c0c4d9cdc6cc12.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/understanding-high-blood-pressure-causes-risks-and-practical-management_c4d9cdc6cc12.txt",
+              "canonical_url": "",
+              "title": "Understanding High Blood Pressure: Causes, Risks, and Practical Management",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            }
+          ]
+        },
+        {
+          "content_hash": "c72cad31027601a2e6d46c2a40afb66a2a48d0cf020457f1381ea8d6eae206b3",
+          "record_count": 15,
+          "source_types": [
+            "uploaded_document"
+          ],
+          "distinct_source_identities": 15,
+          "records": [
+            {
+              "document_id": "uucd_091891d5afb92a9292dd7ebed2c472f2",
+              "source_id": "9a36679ec85844028435b09b88b4de96",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_091891d5afb92a9292dd7ebed2c472f2.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/understanding-the-cycle-so-the-math-makes-sense_7ebed2c472f2.txt",
+              "canonical_url": "",
+              "title": "Understanding the cycle so the math makes sense",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_266e32de0f39a9925a727b8e39780433",
+              "source_id": "d7a3938d4265407b81cb6a3f377d9395",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_266e32de0f39a9925a727b8e39780433.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/understanding-the-cycle-so-the-math-makes-sense_7b8e39780433.txt",
+              "canonical_url": "",
+              "title": "Understanding the cycle so the math makes sense",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_3667f788040a2e620d870b16f398abaa",
+              "source_id": "50ec2944210e4ff984cdd3843cb42b1c",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_3667f788040a2e620d870b16f398abaa.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/understanding-the-cycle-so-the-math-makes-sense_0b16f398abaa.txt",
+              "canonical_url": "",
+              "title": "Understanding the cycle so the math makes sense",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_4dfe50ed303f6d284d490f455a743983",
+              "source_id": "bd44376a019e40bdb25a2346b0fbdca4",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_4dfe50ed303f6d284d490f455a743983.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/understanding-the-cycle-so-the-math-makes-sense_0f455a743983.txt",
+              "canonical_url": "",
+              "title": "Understanding the cycle so the math makes sense",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_5978a1407da9f20ced5cf3405cf06b19",
+              "source_id": "56b8dfd6a08a4999929cd7183a5dfa31",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_5978a1407da9f20ced5cf3405cf06b19.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/understanding-the-cycle-so-the-math-makes-sense_f3405cf06b19.txt",
+              "canonical_url": "",
+              "title": "Understanding the cycle so the math makes sense",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_74e1c58d18114d56303dc92deefa5f89",
+              "source_id": "5de88b33b11345908056c20f6a228a20",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_74e1c58d18114d56303dc92deefa5f89.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/understanding-the-cycle-so-the-math-makes-sense_c92deefa5f89.txt",
+              "canonical_url": "",
+              "title": "Understanding the cycle so the math makes sense",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_76ff847499ffc2d1295ee7ad61e1ca59",
+              "source_id": "7560618751d64693b3b69134ab9cd171",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_76ff847499ffc2d1295ee7ad61e1ca59.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/understanding-the-cycle-so-the-math-makes-sense_e7ad61e1ca59.txt",
+              "canonical_url": "",
+              "title": "Understanding the cycle so the math makes sense",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_8d1371bd37b6ff25fb3e675829b232d9",
+              "source_id": "9280ea1b616e43c1a7a6b3b929769726",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_8d1371bd37b6ff25fb3e675829b232d9.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/understanding-the-cycle-so-the-math-makes-sense_675829b232d9.txt",
+              "canonical_url": "",
+              "title": "Understanding the cycle so the math makes sense",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_acb47cfa342f8c7babd2d9c5e75f7ea7",
+              "source_id": "bd79a72b85d749408c1dfea88fca03d9",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_acb47cfa342f8c7babd2d9c5e75f7ea7.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/understanding-the-cycle-so-the-math-makes-sense_d9c5e75f7ea7.txt",
+              "canonical_url": "",
+              "title": "Understanding the cycle so the math makes sense",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_c3c1365b64fc2c31660ef059769c221c",
+              "source_id": "d128454e05e1459c9f6091000b2f3acf",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_c3c1365b64fc2c31660ef059769c221c.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/understanding-the-cycle-so-the-math-makes-sense_f059769c221c.txt",
+              "canonical_url": "",
+              "title": "Understanding the cycle so the math makes sense",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_d01c047898b15077bd9fd06179643cd9",
+              "source_id": "5d9c3fb6480844e0b93223d89bac12d2",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_d01c047898b15077bd9fd06179643cd9.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/understanding-the-cycle-so-the-math-makes-sense_d06179643cd9.txt",
+              "canonical_url": "",
+              "title": "Understanding the cycle so the math makes sense",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_d71a895233a09715bcc9923817ed5fac",
+              "source_id": "625c5855da554372ba7e34c6ce59cdf7",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_d71a895233a09715bcc9923817ed5fac.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/understanding-the-cycle-so-the-math-makes-sense_923817ed5fac.txt",
+              "canonical_url": "",
+              "title": "Understanding the cycle so the math makes sense",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_daae32843b7d9e040554091f4d09db59",
+              "source_id": "e5ad8e1815784d49bf5f1aab9f80e27d",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_daae32843b7d9e040554091f4d09db59.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/understanding-the-cycle-so-the-math-makes-sense_091f4d09db59.txt",
+              "canonical_url": "",
+              "title": "Understanding the cycle so the math makes sense",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_f0d4cc83f7d93cef667b1c98bd5c671a",
+              "source_id": "17b833fc961d431fb7b6fa075e35598c",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_f0d4cc83f7d93cef667b1c98bd5c671a.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/understanding-the-cycle-so-the-math-makes-sense_1c98bd5c671a.txt",
+              "canonical_url": "",
+              "title": "Understanding the cycle so the math makes sense",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_f388c7b845a1b744fd1d687d5b81670c",
+              "source_id": "28d95fa83d704fbfb3c5f7330e556df5",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_f388c7b845a1b744fd1d687d5b81670c.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/understanding-the-cycle-so-the-math-makes-sense_687d5b81670c.txt",
+              "canonical_url": "",
+              "title": "Understanding the cycle so the math makes sense",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            }
+          ]
+        },
+        {
+          "content_hash": "826005dfb85436086a84aaa3b59017254a31995172e3b6bc39ac61bfcce8c9e6",
+          "record_count": 2,
+          "source_types": [
+            "uploaded_document"
+          ],
+          "distinct_source_identities": 2,
+          "records": [
+            {
+              "document_id": "uucd_0e02f335d272ccc2e239bbbb1e3276d9",
+              "source_id": "bd037de2152b46f4861c4acc57c4b28c",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_0e02f335d272ccc2e239bbbb1e3276d9.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/before-we-start-let-s-talk-about-what-amlodipine-is_bbbb1e3276d9.txt",
+              "canonical_url": "",
+              "title": "Before we start, let's talk about what amlodipine is",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_e7435d2d088bed006732edf2b4b43b07",
+              "source_id": "78e95a1e3b174f649b7b7112f6cd8fec",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_e7435d2d088bed006732edf2b4b43b07.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/before-we-start-let-s-talk-about-what-amlodipine-is_edf2b4b43b07.txt",
+              "canonical_url": "",
+              "title": "Before we start, let's talk about what amlodipine is",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            }
+          ]
+        },
+        {
+          "content_hash": "4ce597c23bb4371903ce013da22f5767b4c4ec2c37608ff0c62340523c0fd0f4",
+          "record_count": 4,
+          "source_types": [
+            "uploaded_document"
+          ],
+          "distinct_source_identities": 4,
+          "records": [
+            {
+              "document_id": "uucd_10b8376a74be6d65a71c0f5fa7967303",
+              "source_id": "2cb7585f836844c0ad2efb5e21253d0c",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_10b8376a74be6d65a71c0f5fa7967303.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/why-modern-technology-systems-become-difficult-to-scale-over-time_0f5fa7967303.txt",
+              "canonical_url": "",
+              "title": "Why Modern Technology Systems Become Difficult to Scale Over Time",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_10d00470ad139eaa3b49065578cc9741",
+              "source_id": "89b7554e4f72422681c9f8cef89eaae0",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_10d00470ad139eaa3b49065578cc9741.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/why-modern-technology-systems-become-difficult-to-scale-over-time_065578cc9741.txt",
+              "canonical_url": "",
+              "title": "Why Modern Technology Systems Become Difficult to Scale Over Time",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_6c898145a75fffe8bd6f8900051f5257",
+              "source_id": "626fe32c15ea4e0099c592347f4f446a",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_6c898145a75fffe8bd6f8900051f5257.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/why-modern-technology-systems-become-difficult-to-scale-over-time_8900051f5257.txt",
+              "canonical_url": "",
+              "title": "Why Modern Technology Systems Become Difficult to Scale Over Time",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_8beb1a1ff27cb74c3f542e8a1888e061",
+              "source_id": "64057eda4d244c30a5a9f9934211cc8f",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_8beb1a1ff27cb74c3f542e8a1888e061.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/why-modern-technology-systems-become-difficult-to-scale-over-time_2e8a1888e061.txt",
+              "canonical_url": "",
+              "title": "Why Modern Technology Systems Become Difficult to Scale Over Time",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            }
+          ]
+        },
+        {
+          "content_hash": "5df7d24ae3ae98e6400eb6ff2da0ebfa0053568e61d3df6ce9f0cb017e9337a0",
+          "record_count": 2,
+          "source_types": [
+            "uploaded_document"
+          ],
+          "distinct_source_identities": 2,
+          "records": [
+            {
+              "document_id": "uucd_1666c7169d92a4d0afbba35e8927ec60",
+              "source_id": "4f904a97d1ec4e7ba12594a6e64fc3bb",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_1666c7169d92a4d0afbba35e8927ec60.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/cash-flow-problems-why-small-businesses-run-out-of-money-even-when-sales-are-growing_a35e8927ec60.txt",
+              "canonical_url": "",
+              "title": "Cash Flow Problems: Why Small Businesses Run Out of Money Even When Sales Are Growing",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_b1f25a31d0eb9ffd4a6e96595609061c",
+              "source_id": "51dcf3b086fe42dfba23da38a3c684d5",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_b1f25a31d0eb9ffd4a6e96595609061c.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/cash-flow-problems-why-small-businesses-run-out-of-money-even-when-sales-are-growing_96595609061c.txt",
+              "canonical_url": "",
+              "title": "Cash Flow Problems: Why Small Businesses Run Out of Money Even When Sales Are Growing",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            }
+          ]
+        },
+        {
+          "content_hash": "6ad28cd6b100e783225f51d7d29742ab78a8fb1bd48ffff0092713ecd9aafc12",
+          "record_count": 5,
+          "source_types": [
+            "uploaded_document"
+          ],
+          "distinct_source_identities": 5,
+          "records": [
+            {
+              "document_id": "uucd_176e8f22ac9c32cc98c9d12e7084e5a1",
+              "source_id": "ddcd4bae2ef84d7c8094fd72df9f6c02",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_176e8f22ac9c32cc98c9d12e7084e5a1.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/asthma-understanding-airway-inflammation-triggers-and-long-term-control_d12e7084e5a1.txt",
+              "canonical_url": "",
+              "title": "Asthma: Understanding Airway Inflammation, Triggers, and Long-Term Control",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_4dfc7296d32160bf12c00f341e63c667",
+              "source_id": "afdc968ed93a4018867056fafce40b3d",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_4dfc7296d32160bf12c00f341e63c667.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/asthma-understanding-airway-inflammation-triggers-and-long-term-control_0f341e63c667.txt",
+              "canonical_url": "",
+              "title": "Asthma: Understanding Airway Inflammation, Triggers, and Long-Term Control",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_626310c086809e2d5a26e7aaaff1041d",
+              "source_id": "6c7dfd5ccd89410387f7d672e2dc3766",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_626310c086809e2d5a26e7aaaff1041d.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/asthma-understanding-airway-inflammation-triggers-and-long-term-control_e7aaaff1041d.txt",
+              "canonical_url": "",
+              "title": "Asthma: Understanding Airway Inflammation, Triggers, and Long-Term Control",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_8ede948abd9495a7ae855f698b0fa57a",
+              "source_id": "199440f0ac5b432d96270f51b32055d1",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_8ede948abd9495a7ae855f698b0fa57a.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/asthma-understanding-airway-inflammation-triggers-and-long-term-control_5f698b0fa57a.txt",
+              "canonical_url": "",
+              "title": "Asthma: Understanding Airway Inflammation, Triggers, and Long-Term Control",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_d75befc008fc25e6adf008a08e8e830c",
+              "source_id": "5ffc1aa43518439d8430fd969aadf4c5",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_d75befc008fc25e6adf008a08e8e830c.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/asthma-understanding-airway-inflammation-triggers-and-long-term-control_08a08e8e830c.txt",
+              "canonical_url": "",
+              "title": "Asthma: Understanding Airway Inflammation, Triggers, and Long-Term Control",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            }
+          ]
+        },
+        {
+          "content_hash": "d8b1de37ca0b811bbcaf75628dc7cb1b02b563fc84811c832f8d367c4e1a50b5",
+          "record_count": 3,
+          "source_types": [
+            "uploaded_document"
+          ],
+          "distinct_source_identities": 3,
+          "records": [
+            {
+              "document_id": "uucd_1b25639cafa2c22dfb04b0a04b97b71e",
+              "source_id": "1acc212b5c914e6d9187b2757762d695",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_1b25639cafa2c22dfb04b0a04b97b71e.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/1acc212b5c914e6d9187b2757762d695-8-vitamin-b12-deficiency-symptoms-and-why-they-occur_b0a04b97b71e.txt",
+              "canonical_url": "",
+              "title": "1acc212b5c914e6d9187b2757762d695__8 Vitamin B12 Deficiency Symptoms and Why They Occur",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_6e7b401637afeb594415b4572d964d25",
+              "source_id": "2db6b25c59ce4b53831ac5611d6f25b1",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_6e7b401637afeb594415b4572d964d25.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/2db6b25c59ce4b53831ac5611d6f25b1-8-vitamin-b12-deficiency-symptoms-and-why-they-occur_b4572d964d25.txt",
+              "canonical_url": "",
+              "title": "2db6b25c59ce4b53831ac5611d6f25b1__8 Vitamin B12 Deficiency Symptoms and Why They Occur",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_ee712e8ea097f83ff3292b8eaa89f00b",
+              "source_id": "58e6a25d379643d1a3b4638be2710fc4",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_ee712e8ea097f83ff3292b8eaa89f00b.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/58e6a25d379643d1a3b4638be2710fc4-8-vitamin-b12-deficiency-symptoms-and-why-they-occur_2b8eaa89f00b.txt",
+              "canonical_url": "",
+              "title": "58e6a25d379643d1a3b4638be2710fc4__8 Vitamin B12 Deficiency Symptoms and Why They Occur",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            }
+          ]
+        },
+        {
+          "content_hash": "74b1a20f9aaa026ec1842d3f5dc4ab4305d39531836609733796b6a141611c24",
+          "record_count": 5,
+          "source_types": [
+            "uploaded_document"
+          ],
+          "distinct_source_identities": 5,
+          "records": [
+            {
+              "document_id": "uucd_27863731befce4fd8be69694db41f03b",
+              "source_id": "1e9df4fba3e740178be54bb0347ddf4a",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_27863731befce4fd8be69694db41f03b.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/chronic-kidney-disease-how-kidney-function-declines-and-why-early-detection-matters_9694db41f03b.txt",
+              "canonical_url": "",
+              "title": "Chronic Kidney Disease: How Kidney Function Declines and Why Early Detection Matters",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_52d92e2d881d0aadd770a3b356f7a782",
+              "source_id": "91a1f434663f47f6adbea12147b00824",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_52d92e2d881d0aadd770a3b356f7a782.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/chronic-kidney-disease-how-kidney-function-declines-and-why-early-detection-matters_a3b356f7a782.txt",
+              "canonical_url": "",
+              "title": "Chronic Kidney Disease: How Kidney Function Declines and Why Early Detection Matters",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_d3e14f20fa11bfa4bf188424ba5d5955",
+              "source_id": "b2c0a551767947adbc5b0a7a12df5b57",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_d3e14f20fa11bfa4bf188424ba5d5955.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/chronic-kidney-disease-how-kidney-function-declines-and-why-early-detection-matters_8424ba5d5955.txt",
+              "canonical_url": "",
+              "title": "Chronic Kidney Disease: How Kidney Function Declines and Why Early Detection Matters",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_d4b205a073a766d03a388ebd798e4e3b",
+              "source_id": "fe847a9cd1da492ca360fac509a7c500",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_d4b205a073a766d03a388ebd798e4e3b.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/chronic-kidney-disease-how-kidney-function-declines-and-why-early-detection-matters_8ebd798e4e3b.txt",
+              "canonical_url": "",
+              "title": "Chronic Kidney Disease: How Kidney Function Declines and Why Early Detection Matters",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_e7c2ee00ce1dfb9fcaeb27e273742e6b",
+              "source_id": "b425ca28272f49d5a6e1ff40fc6897c5",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_e7c2ee00ce1dfb9fcaeb27e273742e6b.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/chronic-kidney-disease-how-kidney-function-declines-and-why-early-detection-matters_27e273742e6b.txt",
+              "canonical_url": "",
+              "title": "Chronic Kidney Disease: How Kidney Function Declines and Why Early Detection Matters",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            }
+          ]
+        },
+        {
+          "content_hash": "41b72fdffd83762b32e2ccdf4ed5242451139355fa89704065b0429164ed3ec2",
+          "record_count": 5,
+          "source_types": [
+            "uploaded_document"
+          ],
+          "distinct_source_identities": 5,
+          "records": [
+            {
+              "document_id": "uucd_3167c9720178167517aec4ebd1612970",
+              "source_id": "09e6b393923546d19d13120292e08f05",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_3167c9720178167517aec4ebd1612970.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/why-many-ecommerce-stores-fail-even-after-getting-traffic-and-sales_c4ebd1612970.txt",
+              "canonical_url": "",
+              "title": "Why Many Ecommerce Stores Fail Even After Getting Traffic and Sales",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_6dc3eb6c6d7fba3137e34db01ac31a66",
+              "source_id": "6281e6184a784a92ae9efcd206937271",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_6dc3eb6c6d7fba3137e34db01ac31a66.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/why-many-ecommerce-stores-fail-even-after-getting-traffic-and-sales_4db01ac31a66.txt",
+              "canonical_url": "",
+              "title": "Why Many Ecommerce Stores Fail Even After Getting Traffic and Sales",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_6e95f94f62dcac947b05f7a74b9b6665",
+              "source_id": "9097e327b23942b9b380a3e6d6f37f63",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_6e95f94f62dcac947b05f7a74b9b6665.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/why-many-ecommerce-stores-fail-even-after-getting-traffic-and-sales_f7a74b9b6665.txt",
+              "canonical_url": "",
+              "title": "Why Many Ecommerce Stores Fail Even After Getting Traffic and Sales",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_a8f64a03b1fe81175e5411dba9fec791",
+              "source_id": "64ae6d62cf7c44ce90d84ce017cafc64",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_a8f64a03b1fe81175e5411dba9fec791.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/why-many-ecommerce-stores-fail-even-after-getting-traffic-and-sales_11dba9fec791.txt",
+              "canonical_url": "",
+              "title": "Why Many Ecommerce Stores Fail Even After Getting Traffic and Sales",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_ba59905e4db3958d6c41556b3606a459",
+              "source_id": "be6e438209994bbda1d7886622a938a3",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_ba59905e4db3958d6c41556b3606a459.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/why-many-ecommerce-stores-fail-even-after-getting-traffic-and-sales_556b3606a459.txt",
+              "canonical_url": "",
+              "title": "Why Many Ecommerce Stores Fail Even After Getting Traffic and Sales",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            }
+          ]
+        },
+        {
+          "content_hash": "009ab0b103c36a85f247696541a93ef4eeb9869c057b099f7f5f0f16726cf4e5",
+          "record_count": 2,
+          "source_types": [
+            "uploaded_document"
+          ],
+          "distinct_source_identities": 2,
+          "records": [
+            {
+              "document_id": "uucd_4940940a334e6cf6eb5a3199bb3fea68",
+              "source_id": "01f332814bb44085b0a446a283e15f34",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_4940940a334e6cf6eb5a3199bb3fea68.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/the-most-common-method-last-menstrual-period-lmp_3199bb3fea68.txt",
+              "canonical_url": "",
+              "title": "The Most Common Method: Last Menstrual Period (LMP)",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_8798a8efd30991c50991d11da1baf6e4",
+              "source_id": "0e1c10658f00413da31f0a70270ec150",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_8798a8efd30991c50991d11da1baf6e4.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/the-most-common-method-last-menstrual-period-lmp_d11da1baf6e4.txt",
+              "canonical_url": "",
+              "title": "The Most Common Method: Last Menstrual Period (LMP)",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            }
+          ]
+        },
+        {
+          "content_hash": "6e61112ba92134836e9709eaeab7dc8f5700ed350d4e2554d1758f45b349829b",
+          "record_count": 4,
+          "source_types": [
+            "uploaded_document"
+          ],
+          "distinct_source_identities": 4,
+          "records": [
+            {
+              "document_id": "uucd_5500059972d8449e31d512ee2ac62b75",
+              "source_id": "820f705e7ac64426bfeb4efb3f6a924a",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_5500059972d8449e31d512ee2ac62b75.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/with-that-said-let-s-jump-in_12ee2ac62b75.txt",
+              "canonical_url": "",
+              "title": "With that said let's jump in!",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_578e6c2c716c7e41e5a47cb04f550e04",
+              "source_id": "9f16b0aba0cf4e6697cfaf8a7043aff3",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_578e6c2c716c7e41e5a47cb04f550e04.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/with-that-said-let-s-jump-in_7cb04f550e04.txt",
+              "canonical_url": "",
+              "title": "With that said let's jump in!",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_ab05b358bfdf6551fb1fa3c99186256a",
+              "source_id": "fe28db2b3bd64c4ea65d91bfbddbdcb9",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_ab05b358bfdf6551fb1fa3c99186256a.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/with-that-said-let-s-jump-in_a3c99186256a.txt",
+              "canonical_url": "",
+              "title": "With that said let's jump in!",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_e9bae3d7f30d1d39ca376feec7dd885b",
+              "source_id": "137cd33da5e740ecb01c7edbd4599ee3",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_e9bae3d7f30d1d39ca376feec7dd885b.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/with-that-said-let-s-jump-in_6feec7dd885b.txt",
+              "canonical_url": "",
+              "title": "With that said let's jump in!",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            }
+          ]
+        },
+        {
+          "content_hash": "ce08e33259330dcb86e9072d89b7cb22d7b26bf48e02dc473b55c90273edec27",
+          "record_count": 3,
+          "source_types": [
+            "uploaded_document"
+          ],
+          "distinct_source_identities": 3,
+          "records": [
+            {
+              "document_id": "uucd_671623746049b140393c0ec333931399",
+              "source_id": "a2079de5645742d1834cb3f2405b4849",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_671623746049b140393c0ec333931399.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/number-2-diuretics_0ec333931399.txt",
+              "canonical_url": "",
+              "title": "Number 2: Diuretics",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_809a9d47047466135e159a6955d77886",
+              "source_id": "e8c44428152846bdb5bafaf9a22d5890",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_809a9d47047466135e159a6955d77886.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/number-2-diuretics_9a6955d77886.txt",
+              "canonical_url": "",
+              "title": "Number 2: Diuretics",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_dd1a64bd2a32cca8e246ee58aba1382b",
+              "source_id": "f02f6e755104489fb7449dbd9e10be6a",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_dd1a64bd2a32cca8e246ee58aba1382b.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/number-2-diuretics_ee58aba1382b.txt",
+              "canonical_url": "",
+              "title": "Number 2: Diuretics",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            }
+          ]
+        },
+        {
+          "content_hash": "bd2d69ea21842b9e6970114e170adff5bb09f8a6f5f2fc5e3df5759b36912779",
+          "record_count": 3,
+          "source_types": [
+            "uploaded_document"
+          ],
+          "distinct_source_identities": 3,
+          "records": [
+            {
+              "document_id": "uucd_69af95dd14e0dd51173f8f4a39a815e6",
+              "source_id": "dee1ded8d886431fba259d55dac84f4a",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_69af95dd14e0dd51173f8f4a39a815e6.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/with-that-said-let-s-jump-in_8f4a39a815e6.txt",
+              "canonical_url": "",
+              "title": "With that said let's jump in!",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_94b331ffbf425fa6c960bcbe1f876805",
+              "source_id": "d1d7dc69d2d14e50949d00d4eedb8513",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_94b331ffbf425fa6c960bcbe1f876805.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/with-that-said-let-s-jump-in_bcbe1f876805.txt",
+              "canonical_url": "",
+              "title": "With that said let's jump in!",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_c3c55f95e2066d730c759bf802534431",
+              "source_id": "936e2a7d698c40a1a34017d127259855",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_c3c55f95e2066d730c759bf802534431.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/with-that-said-let-s-jump-in_9bf802534431.txt",
+              "canonical_url": "",
+              "title": "With that said let's jump in!",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            }
+          ]
+        },
+        {
+          "content_hash": "5a10394be79c1eff4e20fe6f6feb8a9031f8876d30529bc5a5e118356afa1e4e",
+          "record_count": 2,
+          "source_types": [
+            "uploaded_document"
+          ],
+          "distinct_source_identities": 2,
+          "records": [
+            {
+              "document_id": "uucd_75625459c53eebf3a298b252d30adf64",
+              "source_id": "d09264e5558547e2bba1ab4a97dd7251",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_75625459c53eebf3a298b252d30adf64.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/what-is-ozempic_b252d30adf64.txt",
+              "canonical_url": "",
+              "title": "What is Ozempic?",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_d6454901c4da34737f2593ecb4dcbc5b",
+              "source_id": "74761bd6e16247fba837c9364f2c374d",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_d6454901c4da34737f2593ecb4dcbc5b.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/what-is-ozempic_93ecb4dcbc5b.txt",
+              "canonical_url": "",
+              "title": "What is Ozempic?",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            }
+          ]
+        },
+        {
+          "content_hash": "fd8a55ea4ec6961f6f0b4959166989bfd3eb4417107ba96d9d1422213c3c745f",
+          "record_count": 3,
+          "source_types": [
+            "uploaded_document"
+          ],
+          "distinct_source_identities": 3,
+          "records": [
+            {
+              "document_id": "uucd_80d4ef3a2bd4bae5a717c4a19235f9f7",
+              "source_id": "30484993389c4579870d173c58a9a9be",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_80d4ef3a2bd4bae5a717c4a19235f9f7.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/why-most-websites-fail-to-rank-on-google-even-after-publishing-hundreds-of-articles_c4a19235f9f7.txt",
+              "canonical_url": "",
+              "title": "Why Most Websites Fail to Rank on Google Even After Publishing Hundreds of Articles",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_823a7768996221af753f805c9aa45d23",
+              "source_id": "21fd34351d7a4b11a47f455340962ec6",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_823a7768996221af753f805c9aa45d23.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/why-most-websites-fail-to-rank-on-google-even-after-publishing-hundreds-of-articles_805c9aa45d23.txt",
+              "canonical_url": "",
+              "title": "Why Most Websites Fail to Rank on Google Even After Publishing Hundreds of Articles",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_950f433cb35c43f285ee444c2f68ec56",
+              "source_id": "f31b7881f5594cc7aa11f230542d71f2",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_950f433cb35c43f285ee444c2f68ec56.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/why-most-websites-fail-to-rank-on-google-even-after-publishing-hundreds-of-articles_444c2f68ec56.txt",
+              "canonical_url": "",
+              "title": "Why Most Websites Fail to Rank on Google Even After Publishing Hundreds of Articles",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            }
+          ]
+        },
+        {
+          "content_hash": "ee23302be5739d87e96574ef14df9a835f7dd9a932a3e61a14ead347e62092dd",
+          "record_count": 2,
+          "source_types": [
+            "uploaded_document"
+          ],
+          "distinct_source_identities": 2,
+          "records": [
+            {
+              "document_id": "uucd_c57f8e51b6ef8b031b08fe7c0b6e6919",
+              "source_id": "b26a71a4b8f84908993ef94134b3dbe6",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_c57f8e51b6ef8b031b08fe7c0b6e6919.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/why-small-businesses-get-into-legal-trouble-without-realizing-it_fe7c0b6e6919.txt",
+              "canonical_url": "",
+              "title": "Why Small Businesses Get Into Legal Trouble Without Realizing It",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_ec3ad0ee777e29f3ad88a0c28bd82d53",
+              "source_id": "6f4bb58a65244778895899c6a2714d0d",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_ec3ad0ee777e29f3ad88a0c28bd82d53.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/why-small-businesses-get-into-legal-trouble-without-realizing-it_a0c28bd82d53.txt",
+              "canonical_url": "",
+              "title": "Why Small Businesses Get Into Legal Trouble Without Realizing It",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            }
+          ]
+        },
+        {
+          "content_hash": "76a7ddbb8fe5f1ffb3ef88fdd11f49cc519a161d0bae03a4a692a6dd5c4fa1ad",
+          "record_count": 2,
+          "source_types": [
+            "uploaded_document"
+          ],
+          "distinct_source_identities": 2,
+          "records": [
+            {
+              "document_id": "uucd_d82f2cca51d0eba56aea7e8b43974411",
+              "source_id": "b24e4a8ea2cb46509eb7ed4adbba3c20",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_d82f2cca51d0eba56aea7e8b43974411.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/now-let-s-begin-with-the-first-side-effect-sleepiness-and-tiredness_7e8b43974411.txt",
+              "canonical_url": "",
+              "title": "Now, Let's begin with the first Side effect: Sleepiness and Tiredness",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            },
+            {
+              "document_id": "uucd_eecc89ac1f762259fb498f99adb74244",
+              "source_id": "6b2a76127db64f2eadb0ee358a04c7b8",
+              "source_type": "uploaded_document",
+              "content_ref": "backend/server/data/universal_unified_content_documents/ws_whattoexpect_com/documents/uucd_eecc89ac1f762259fb498f99adb74244.json",
+              "body_ref": "backend/server/data/universal_article_body_store/ws_whattoexpect_com/bodies/now-let-s-begin-with-the-first-side-effect-sleepiness-and-tiredness_8f99adb74244.txt",
+              "canonical_url": "",
+              "title": "Now, Let's begin with the first Side effect: Sleepiness and Tiredness",
+              "versioning": {
+                "source_snapshot_reference": "",
+                "version_asset_reference": "",
+                "version_status": "PENDING_VERSION_REGISTRY_ALIGNMENT"
+              },
+              "lifecycle": {
+                "authorization_status": "PENDING_SOURCE_AUTHORIZATION",
+                "disconnect_behavior": "PENDING_LIFECYCLE_POLICY",
+                "lifecycle_status": "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+                "purge_status": "NOT_REQUESTED"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "corpus_totals": {
+    "workspaces": 1,
+    "physical_uucd_records": 2312,
+    "verified_records": 2312,
+    "invalid_records": 0,
+    "unique_content_groups": 2258,
+    "redundant_content_instances": 54,
+    "cross_source_duplicate_groups": 0
+  },
+  "record_integrity_errors": [],
+  "source_fingerprints": {
+    "C:\\Users\\HP\\Documents\\LinkCraftor\\backend\\server\\universal_unified_content_document\\uucd_engine_v1.py": "f3cb71b0e367dce5543fcd0ddd888d499fb0fed0f8c04b1d720935671fe386d8",
+    "C:\\Users\\HP\\Documents\\LinkCraftor\\backend\\server\\universal_unified_content_document\\uucd_persistence_v1.py": "4ff962799aa61c886a73676b48f7f3f1917587982af27a4bda980a06e3a98bc9",
+    "C:\\Users\\HP\\Documents\\LinkCraftor\\backend\\server\\semantic_intelligence\\semantic_intelligence_runtime_reader_v1.py": "d7e2a7d902b184e4a501cd12ec95551967eb0e6d915352781e5b70a5fb9d6a7c",
+    "C:\\Users\\HP\\Documents\\LinkCraftor\\backend\\server\\stores\\persisted_uucd_source_governance_v1.py": "7e47a3dffe0e83ab361ad49fc6965ed2b2a4f77efb167a325f25e18ed0a21130",
+    "C:\\Users\\HP\\Documents\\LinkCraftor\\backend\\server\\stores\\source_lifecycle_control.py": "7f2154ec612ff90989a77b37de6f4834dde2843e36ae94ef53b84c40d466d2d1"
+  },
+  "deduplication_correction_installed": false,
+  "deduplication_certified": false,
+  "application_source_modified": false,
+  "runtime_registration_performed": false,
+  "runtime_integration_performed": false,
+  "section_3_11_authorized": false,
+  "production_activation_authorized": false
+}

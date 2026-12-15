@@ -1,4 +1,4 @@
-﻿"""Read-only Universal Article Body Store Management Layer.
+"""Read-only Universal Article Body Store Management Layer.
 
 This module locates, reads, lists, and verifies bodies already written
 to the Universal Article Body Store.
@@ -968,3 +968,326 @@ def list_workspace_bodies(
             False,
     }
 
+# LC_PHYSICAL_BODY_RECONCILIATION_V1
+
+def reconcile_workspace_physical_bodies_v1(
+    *,
+    workspace_id,
+    project_root,
+):
+    import json
+    import re
+
+    from pathlib import Path
+    from collections import Counter
+
+    from backend.server.universal_unified_content_document.uucd_persistence_v1 import (
+        verify_persisted_record_integrity_v1,
+    )
+
+    if (
+        not isinstance(workspace_id, str)
+        or not re.fullmatch(
+            r"ws_[A-Za-z0-9_-]+", workspace_id
+        )
+    ):
+        raise ValueError("Invalid workspace identity.")
+
+    root = Path(project_root).resolve()
+    data = root / "backend/server/data"
+
+    document_directory = (
+        data
+        / "universal_unified_content_documents"
+        / workspace_id
+        / "documents"
+    )
+
+    body_directory = (
+        data
+        / "universal_article_body_store"
+        / workspace_id
+        / "bodies"
+    )
+
+    for directory in (
+        document_directory,
+        body_directory,
+    ):
+        if directory.resolve() != directory:
+            raise ValueError(
+                "Unsafe workspace storage directory."
+            )
+
+    if not document_directory.is_dir():
+        raise ValueError(
+            "Permanent workspace UUCD inventory unavailable."
+        )
+
+    findings = []
+    references = {}
+    verified = []
+    physical = set()
+    observed_documents = set()
+    observed_paths = set()
+    inventory_complete = True
+
+    def finding(code, **details):
+        findings.append({
+            "code": code,
+            **details,
+        })
+
+    for path in sorted(
+        document_directory.glob("*.json")
+    ):
+
+        try:
+            if (
+                path.is_symlink()
+                or path.resolve().parent
+                != document_directory
+            ):
+                raise ValueError(
+                    "Unsafe permanent record path."
+                )
+
+            record = json.loads(
+                path.read_text(encoding="utf-8-sig")
+            )
+
+            if not isinstance(record, dict):
+                raise ValueError(
+                    "Invalid permanent record."
+                )
+
+            document_id = record["document_id"]
+
+            if (
+                record.get("workspace_id")
+                != workspace_id
+                or path.stem != document_id
+            ):
+                raise ValueError(
+                    "Permanent record identity mismatch."
+                )
+
+            if document_id in observed_documents:
+                raise ValueError(
+                    "Repeated permanent document identity."
+                )
+
+            observed_documents.add(document_id)
+
+            expected_content_ref = (
+                path.relative_to(root).as_posix()
+            )
+
+            if (
+                record.get("content_ref")
+                != expected_content_ref
+            ):
+                raise ValueError(
+                    "Permanent content reference mismatch."
+                )
+
+            body_ref = record["body_ref"]
+
+            if not isinstance(body_ref, str):
+                raise ValueError(
+                    "Invalid body reference."
+                )
+
+            reference_path = Path(body_ref)
+
+            if (
+                reference_path.is_absolute()
+                or ".." in reference_path.parts
+                or "\\" in body_ref
+            ):
+                finding(
+                    "INVALID_BODY_REFERENCE",
+                    document_id=document_id,
+                    body_ref=body_ref,
+                )
+                inventory_complete = False
+                continue
+
+            body_path = root / reference_path
+
+            if (
+                body_path.parent != body_directory
+                or body_path.resolve().parent
+                != body_directory
+                or body_path.is_symlink()
+                or body_path.suffix != ".txt"
+            ):
+                finding(
+                    "INVALID_BODY_REFERENCE",
+                    document_id=document_id,
+                    body_ref=body_ref,
+                )
+                inventory_complete = False
+                continue
+
+            references.setdefault(
+                body_ref, []
+            ).append(document_id)
+
+            verify_persisted_record_integrity_v1(
+                record
+            )
+
+            if not body_path.is_file():
+                finding(
+                    "MISSING_ARTICLE_BODY",
+                    document_id=document_id,
+                    body_ref=body_ref,
+                )
+                continue
+
+            try:
+                verification = verify_stored_body(
+                    project_root=root,
+                    workspace_id=workspace_id,
+                    body_ref=body_ref,
+                    expected_content_hash=
+                        record["content_hash"],
+                    expected_body_length=
+                        record["body_length"],
+                    expected_body_word_count=
+                        record["body_word_count"],
+                )
+
+                if (
+                    verification.get(
+                        "verification_status"
+                    ) != "VERIFIED"
+                ):
+                    raise ValueError(
+                        "Body verification unsuccessful."
+                    )
+
+            except Exception as exc:
+
+                finding(
+                    "BODY_VERIFICATION_FAILED",
+                    document_id=document_id,
+                    body_ref=body_ref,
+                    error_type=type(exc).__name__,
+                    detail=str(exc),
+                )
+                continue
+
+            verified.append({
+                "document_id": document_id,
+                "body_ref": body_ref,
+                "content_hash":
+                    record["content_hash"],
+            })
+
+        except Exception as exc:
+
+            inventory_complete = False
+
+            finding(
+                "INVALID_PERMANENT_RECORD",
+                record_path=path.relative_to(
+                    root
+                ).as_posix(),
+                error_type=type(exc).__name__,
+                detail=str(exc),
+            )
+
+    for body_ref, document_ids in references.items():
+
+        if len(document_ids) > 1:
+            finding(
+                "MULTIPLE_DOCUMENT_BODY_REFERENCE",
+                body_ref=body_ref,
+                document_ids=sorted(document_ids),
+            )
+
+    if body_directory.is_dir():
+
+        for path in sorted(
+            body_directory.rglob("*.txt")
+        ):
+
+            if (
+                path.is_symlink()
+                or path.resolve().parent
+                != body_directory
+                or not path.is_file()
+            ):
+                finding(
+                    "UNSAFE_PHYSICAL_BODY_PATH",
+                    path=str(path),
+                )
+                inventory_complete = False
+                continue
+
+            reference = path.relative_to(
+                root
+            ).as_posix()
+
+            physical.add(reference)
+
+    unreferenced = sorted(
+        physical - set(references)
+    )
+
+    # A malformed record may conceal a valid body reference.
+    # Never classify such bodies as confirmed orphans.
+
+    if inventory_complete:
+
+        for reference in unreferenced:
+
+            finding(
+                "ORPHANED_PHYSICAL_BODY",
+                body_ref=reference,
+            )
+
+    else:
+
+        for reference in unreferenced:
+
+            finding(
+                "UNRESOLVED_BODY_REFERENCE",
+                body_ref=reference,
+            )
+
+    counts = dict(
+        Counter(
+            item["code"]
+            for item in findings
+        )
+    )
+
+    return {
+        "schema_version":
+            "physical_body_reconciliation_v1",
+        "workspace_id": workspace_id,
+        "status": (
+            "PHYSICAL_RECONCILIATION_PASS"
+            if not findings
+            else "PHYSICAL_RECONCILIATION_FINDINGS"
+        ),
+        "reference_inventory_complete":
+            inventory_complete,
+        "document_count":
+            len(observed_documents),
+        "physical_body_count":
+            len(physical),
+        "referenced_body_count":
+            len(references),
+        "verified_document_count":
+            len(verified),
+        "finding_counts": counts,
+        "findings": findings,
+        "verified_documents": verified,
+        "records_deleted": False,
+        "bodies_deleted": False,
+        "automatic_repair_performed": False,
+    }

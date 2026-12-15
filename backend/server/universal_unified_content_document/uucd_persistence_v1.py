@@ -1386,3 +1386,387 @@ def persist_version_aware_envelope_v1(
         "queue_job_created": False,
         "semantic_processing_performed": False,
     }
+
+# LC_CANONICAL_CONVERGENCE_CORPUS_OUTPUT_V1
+
+def load_verified_uucd_convergence_output_v1(
+    *,
+    workspace_id,
+    project_root,
+):
+    # Explicit workspace-level output boundary.
+    # No article persistence, governance mutation,
+    # runtime registration or job execution.
+
+    from backend.server.universal_unified_content_document import (
+        uucd_corpus_deduplication_v1 as deduplication,
+    )
+
+    selection = (
+        deduplication
+        .load_canonical_uucd_corpus_selection_v1(
+            workspace_id=workspace_id,
+            project_root=project_root,
+        )
+    )
+
+    if (
+        selection.get("status")
+        != "CANONICAL_CORPUS_SELECTION_COMPLETE"
+    ):
+        raise UUCDPersistenceVerificationError(
+            "Canonical corpus selection incomplete."
+        )
+
+    if selection.get("workspace_id") != workspace_id:
+        raise UUCDPersistenceVerificationError(
+            "Canonical corpus workspace mismatch."
+        )
+
+    eligible = selection["eligible_sources"]
+    blocked = selection["blocked_sources"]
+    groups = selection["selected_content_groups"]
+
+    eligible_ids = {
+        item["document_id"]
+        for item in eligible
+    }
+
+    blocked_ids = {
+        item["document_id"]
+        for item in blocked
+    }
+
+    if eligible_ids & blocked_ids:
+        raise UUCDPersistenceVerificationError(
+            "Conflicting source eligibility."
+        )
+
+    if (
+        len(eligible_ids) != len(eligible)
+        or len(blocked_ids) != len(blocked)
+        or len(eligible_ids | blocked_ids)
+        != selection["source_record_count"]
+    ):
+        raise UUCDPersistenceVerificationError(
+            "Canonical source population mismatch."
+        )
+
+    grouped_ids = set()
+    group_hashes = set()
+    group_ids = set()
+    unique_content = []
+
+    for group in groups:
+
+        content_hash = group["content_hash"]
+        group_id = group["content_group_id"]
+
+        if (
+            content_hash in group_hashes
+            or group_id in group_ids
+        ):
+            raise UUCDPersistenceVerificationError(
+                "Repeated unique content group."
+            )
+
+        members = group["eligible_document_ids"]
+
+        if (
+            not members
+            or len(members) != len(set(members))
+            or len(members)
+            != group["eligible_member_count"]
+        ):
+            raise UUCDPersistenceVerificationError(
+                "Invalid content group membership."
+            )
+
+        if (
+            not set(members).issubset(eligible_ids)
+            or grouped_ids.intersection(members)
+        ):
+            raise UUCDPersistenceVerificationError(
+                "Invalid eligible group coverage."
+            )
+
+        representative = group[
+            "representative_document_id"
+        ]
+
+        if representative not in members:
+            raise UUCDPersistenceVerificationError(
+                "Invalid content representative."
+            )
+
+        grouped_ids.update(members)
+        group_hashes.add(content_hash)
+        group_ids.add(group_id)
+
+        unique_content.append({
+            "content_group_id": group_id,
+            "content_hash": content_hash,
+            "representative_document_id":
+                representative,
+            "representative_body_ref":
+                group["representative_body_ref"],
+            "source_document_ids": list(members),
+            "source_count": len(members),
+            "processing_authority_granted": False,
+        })
+
+    if grouped_ids != eligible_ids:
+        raise UUCDPersistenceVerificationError(
+            "Incomplete eligible content coverage."
+        )
+
+    if (
+        len(unique_content)
+        != selection["eligible_unique_content_count"]
+    ):
+        raise UUCDPersistenceVerificationError(
+            "Unique content population mismatch."
+        )
+
+    return {
+        "schema_version":
+            "verified_uucd_convergence_output_v1",
+
+        "status":
+            "VERIFIED_UUCD_CONVERGENCE_OUTPUT_COMPLETE",
+
+        "workspace_id": workspace_id,
+
+        "source_record_count":
+            selection["source_record_count"],
+
+        "verified_unique_body_count":
+            selection["unique_verified_content_count"],
+
+        "eligible_source_count": len(eligible),
+
+        "blocked_source_count": len(blocked),
+
+        "unique_content_count": len(unique_content),
+
+        "redundant_body_count":
+            len(eligible) - len(unique_content),
+
+        "semantic_context_group_count":
+            selection["semantic_input_group_count"],
+
+        "unique_content_output": unique_content,
+
+        "eligible_source_records": eligible,
+
+        "blocked_source_records": blocked,
+
+        "semantic_context_groups":
+            selection["semantic_input_groups"],
+
+        "source_records_deleted": False,
+
+        "semantic_result_reuse_performed": False,
+
+        "processing_authority_granted": False,
+
+        "runtime_job_submitted": False,
+
+        "runtime_executed": False,
+    }
+
+# LC_UUCD_CORPUS_COMPLETION_CONTRACT_V1
+
+def complete_verified_uucd_corpus_v1(
+    *,
+    workspace_id,
+    project_root,
+):
+    from hashlib import sha256
+    import json
+
+    output = load_verified_uucd_convergence_output_v1(
+        workspace_id=workspace_id,
+        project_root=project_root,
+    )
+
+    if (
+        output.get("status")
+        != "VERIFIED_UUCD_CONVERGENCE_OUTPUT_COMPLETE"
+    ):
+        raise UUCDPersistenceVerificationError(
+            "Verified convergence output unavailable."
+        )
+
+    if output.get("workspace_id") != workspace_id:
+        raise UUCDPersistenceVerificationError(
+            "Corpus completion workspace mismatch."
+        )
+
+    eligible = {
+        item["document_id"]: item
+        for item in output["eligible_source_records"]
+    }
+
+    references = []
+    seen_hashes = set()
+    seen_documents = set()
+
+    for group in output["unique_content_output"]:
+
+        digest = group["content_hash"]
+
+        if digest in seen_hashes:
+            raise UUCDPersistenceVerificationError(
+                "Repeated content in completion manifest."
+            )
+
+        document_ids = group["source_document_ids"]
+
+        representative = group[
+            "representative_document_id"
+        ]
+
+        if (
+            representative not in eligible
+            or representative not in document_ids
+        ):
+            raise UUCDPersistenceVerificationError(
+                "Invalid completion representative."
+            )
+
+        members = []
+
+        for document_id in sorted(document_ids):
+
+            if (
+                document_id not in eligible
+                or document_id in seen_documents
+            ):
+                raise UUCDPersistenceVerificationError(
+                    "Invalid completion source membership."
+                )
+
+            item = eligible[document_id]
+
+            if (
+                item["content_hash"] != digest
+                or item["workspace_id"] != workspace_id
+                or item["source_readiness"].get(
+                    "eligible"
+                ) is not True
+                or item["source_readiness"].get(
+                    "readiness_status"
+                ) != "READY"
+            ):
+                raise UUCDPersistenceVerificationError(
+                    "Ineligible or conflicting source member."
+                )
+
+            members.append({
+                "document_id": document_id,
+                "source_id": item["source_id"],
+                "source_type": item["source_type"],
+                "content_ref": item["content_ref"],
+                "body_ref": item["body_ref"],
+                "semantic_input_fingerprint":
+                    item["semantic_input_fingerprint"],
+            })
+
+            seen_documents.add(document_id)
+
+        reference = eligible[representative]
+
+        if (
+            reference["body_ref"]
+            != group["representative_body_ref"]
+            or reference["content_hash"] != digest
+        ):
+            raise UUCDPersistenceVerificationError(
+                "Completion body reference mismatch."
+            )
+
+        references.append({
+            "content_group_id":
+                group["content_group_id"],
+            "content_hash": digest,
+            "representative_document_id":
+                representative,
+            "representative_body_ref":
+                group["representative_body_ref"],
+            "source_members": members,
+        })
+
+        seen_hashes.add(digest)
+
+    if seen_documents != set(eligible):
+        raise UUCDPersistenceVerificationError(
+            "Completion source coverage incomplete."
+        )
+
+    if len(references) != output["unique_content_count"]:
+        raise UUCDPersistenceVerificationError(
+            "Completion content population differs."
+        )
+
+    references.sort(
+        key=lambda item: item["content_group_id"]
+    )
+
+    manifest = {
+        "schema_version":
+            "verified_uucd_corpus_manifest_v1",
+
+        "workspace_id": workspace_id,
+
+        "source_record_count":
+            output["source_record_count"],
+
+        "eligible_source_count":
+            len(eligible),
+
+        "blocked_source_count":
+            output["blocked_source_count"],
+
+        "unique_body_count":
+            len(references),
+
+        "redundant_body_count":
+            len(eligible) - len(references),
+
+        "semantic_context_group_count":
+            output["semantic_context_group_count"],
+
+        "content_references":
+            references,
+
+        "blocked_document_ids": sorted(
+            item["document_id"]
+            for item in output["blocked_source_records"]
+        ),
+
+        "semantic_context_groups":
+            output["semantic_context_groups"],
+
+        "processing_authority_granted": False,
+        "semantic_result_reuse_performed": False,
+        "runtime_job_submitted": False,
+        "runtime_executed": False,
+    }
+
+    fingerprint = sha256(
+        json.dumps(
+            manifest,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+    ).hexdigest()
+
+    return {
+        "status":
+            "VERIFIED_UUCD_CORPUS_COMPLETION_COMPLETE",
+        "manifest": manifest,
+        "manifest_sha256": fingerprint,
+    }

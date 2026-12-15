@@ -40,6 +40,7 @@ class UniversalRuntimeWorkerService:
             run_one_universal_runtime_job_v1
         ),
         authorization_check: Callable[..., bool] | None = None,
+        metric_sink: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         if not isinstance(kernel, UniversalRuntimeKernel):
             raise TypeError("Canonical runtime kernel required.")
@@ -55,6 +56,9 @@ class UniversalRuntimeWorkerService:
 
         if not callable(runner):
             raise TypeError("Worker runner must be callable.")
+
+        if metric_sink is not None and not callable(metric_sink):
+            raise TypeError("metric_sink must be callable or None.")
 
         if allowed_job_ids is not None:
             if (
@@ -83,6 +87,8 @@ class UniversalRuntimeWorkerService:
         self.runner = runner
         self.allowed_job_ids = allowed_job_ids
         self.authorization_check = authorization_check
+        self.metric_sink = metric_sink
+        self.last_metric_error: str | None = None
 
         self._task: asyncio.Task | None = None
         self._stop_event = asyncio.Event()
@@ -138,7 +144,9 @@ class UniversalRuntimeWorkerService:
         from backend.server.orchestration.job_store import (
             reconcile_completed_job_events_v1,
         )
-        reconcile_completed_job_events_v1()
+        reconcile_completed_job_events_v1(
+            allowed_job_ids=self.allowed_job_ids,
+        )
 
         self._stop_event.clear()
         self.last_error = None
@@ -178,6 +186,128 @@ class UniversalRuntimeWorkerService:
                 "decision was not an explicit True."
             )
 
+    # LC_C09_W1_CANONICAL_RUNNER_METRIC
+    def _emit_runner_result_metric(self) -> None:
+        """Optional observability; never controls worker execution."""
+        if self.metric_sink is None:
+            return
+
+        try:
+            from backend.server.runtime.observability.runtime_metrics import (
+                RuntimeMetric,
+                RuntimeMetricCategory,
+                RuntimeMetricIdentity,
+                RuntimeMetricType,
+                emit_runtime_metric,
+            )
+
+            metric = RuntimeMetric(
+                name="runtime.worker.runner_results",
+                metric_type=RuntimeMetricType.COUNTER,
+                category=RuntimeMetricCategory.WORKER,
+                value=float(self.executions),
+                unit="count",
+                identity=RuntimeMetricIdentity(
+                    worker_id=self.worker_id,
+                ),
+            )
+
+            emission = emit_runtime_metric(
+                metric=metric,
+                sink=self.metric_sink,
+                sink_reference="universal_runtime_worker_service",
+            )
+
+            self.last_metric_error = (
+                None if emission.emitted else emission.reason_code
+            )
+
+        except Exception as exc:
+            self.last_metric_error = (
+                "runtime_metric_integration_failure:"
+                + type(exc).__name__
+            )
+
+    # LC_C09_W2_SCOPED_JOB_RUNTIME_METRIC_V1
+    def _emit_job_result_metric(self, result: dict[str, Any]) -> None:
+        """Optional, scoped and read-only persisted Job Metrics."""
+        if self.metric_sink is None:
+            return
+
+        try:
+            if not isinstance(result, dict):
+                return
+            if result.get("job_claimed") is not True:
+                return
+
+            job_id = result.get("job_id")
+            scope = self.allowed_job_ids
+
+            if not isinstance(job_id, str) or not job_id.strip():
+                return
+            if not isinstance(scope, frozenset) or job_id not in scope:
+                return
+
+            from datetime import datetime, timezone
+            from backend.server.orchestration.job_store import get_job
+            from backend.server.runtime.observability.job_metrics import (
+                JobMetricSnapshot,
+                emit_job_metrics,
+            )
+
+            # Only the authorized result's exact ID may be looked up.
+            job = get_job(job_id)
+            if job is None or getattr(job, "job_id", None) != job_id:
+                return
+
+            workspace_id = getattr(job, "workspace_id", None)
+            state = getattr(job, "status", None)
+            created_at = getattr(job, "created_at", None)
+
+            if not isinstance(workspace_id, str) or not workspace_id.strip():
+                return
+            if not isinstance(state, str) or not state.strip():
+                return
+            if not isinstance(created_at, datetime):
+                return
+            if created_at.tzinfo is None or created_at.utcoffset() is None:
+                return
+
+            age = (
+                datetime.now(timezone.utc) -
+                created_at.astimezone(timezone.utc)
+            ).total_seconds()
+            if age < 0:
+                return
+
+            snapshot = JobMetricSnapshot(
+                job_id=job_id,
+                workspace_id=workspace_id,
+                state=state,
+                attempt_count=None,
+                retry_count=None,
+                age_seconds=age,
+                queue_wait_seconds=None,
+                execution_duration_ms=None,
+            )
+
+            outcomes = emit_job_metrics(
+                snapshot=snapshot,
+                sink=self.metric_sink,
+                sink_reference="universal_runtime_worker_service",
+            )
+            for outcome in outcomes:
+                if not outcome.emitted:
+                    self.last_metric_error = outcome.reason_code
+                    return
+
+        except Exception as exc:
+            self.last_metric_error = (
+                "job_metric_integration_failure:"
+                + type(exc).__name__
+            )
+
+
     async def _poll_loop(self) -> None:
         """Use the existing worker and queue-claim authorization."""
         while not self._stop_event.is_set():
@@ -212,6 +342,8 @@ class UniversalRuntimeWorkerService:
 
                     self.last_result = result
                     self.executions += 1
+                    self._emit_runner_result_metric()
+                    self._emit_job_result_metric(result)
 
                     if result.get("worker_status") == "FAILED":
                         self.last_error = (

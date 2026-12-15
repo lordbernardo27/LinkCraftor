@@ -30,8 +30,10 @@ class JobMetricSnapshot:
     workspace_id: Optional[str]
     state: str
 
-    attempt_count: int
-    retry_count: int
+    # LC_C09_W2_OPTIONAL_JOB_COUNTS_V1
+    # None means not authoritatively measured.
+    attempt_count: Optional[int]
+    retry_count: Optional[int]
 
     age_seconds: float
 
@@ -47,10 +49,20 @@ class JobMetricSnapshot:
         if not self.job_id.strip():
             raise ValueError("job_id is required.")
 
-        if self.attempt_count < 0 or self.retry_count < 0:
-            raise ValueError(
-                "Job attempt/retry counts cannot be negative."
-            )
+        for name, value in (
+            ("attempt_count", self.attempt_count),
+            ("retry_count", self.retry_count),
+        ):
+            if value is None:
+                continue
+            if (
+                not isinstance(value, int)
+                or isinstance(value, bool)
+                or value < 0
+            ):
+                raise ValueError(
+                    name + " must be a nonnegative integer or None."
+                )
 
         if self.age_seconds < 0:
             raise ValueError(
@@ -81,25 +93,34 @@ def build_job_metrics(
             identity=identity,
             labels=labels,
         ),
-        RuntimeMetric(
-            name="runtime.job.attempts",
-            metric_type=RuntimeMetricType.GAUGE,
-            category=RuntimeMetricCategory.JOB,
-            value=snapshot.attempt_count,
-            unit="count",
-            identity=identity,
-            labels=labels,
-        ),
-        RuntimeMetric(
-            name="runtime.job.retries",
-            metric_type=RuntimeMetricType.GAUGE,
-            category=RuntimeMetricCategory.JOB,
-            value=snapshot.retry_count,
-            unit="count",
-            identity=identity,
-            labels=labels,
-        ),
     ]
+
+    if snapshot.attempt_count is not None:
+        metrics.append(
+            RuntimeMetric(
+                name="runtime.job.attempts",
+                metric_type=RuntimeMetricType.GAUGE,
+                category=RuntimeMetricCategory.JOB,
+                value=snapshot.attempt_count,
+                unit="count",
+                identity=identity,
+                labels=labels,
+            )
+        )
+
+    if snapshot.retry_count is not None:
+        metrics.append(
+            RuntimeMetric(
+                name="runtime.job.retries",
+                metric_type=RuntimeMetricType.GAUGE,
+                category=RuntimeMetricCategory.JOB,
+                value=snapshot.retry_count,
+                unit="count",
+                identity=identity,
+                labels=labels,
+            )
+        )
+
 
     if snapshot.queue_wait_seconds is not None:
         metrics.append(

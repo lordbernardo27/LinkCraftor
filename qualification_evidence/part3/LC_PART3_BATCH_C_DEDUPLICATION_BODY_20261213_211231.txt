@@ -1,0 +1,2040 @@
+===========================================================================
+PART 3 - BATCH C
+CORPUS DEDUPLICATION AND ARTICLE BODY CONSTRUCTION
+===========================================================================
+Mode: ISOLATED SYNTHETIC STORAGE
+Live customer data: EXCLUDED
+Runtime registration: EXCLUDED
+Runtime integration: EXCLUDED
+Production activation: NO-GO
+
+A. NATIVE IDENTITY AND BODY AUTHORITIES
+
+NATIVE AUTHORITY: resolve_canonical_version_identity_v1
+FILE: C:\Users\HP\Documents\LinkCraftor\backend\server\universal_unified_content_document\uucd_engine_v1.py
+SIGNATURE: (*, workspace_id, source_type, source_record_id, content_hash, registered_source)
+def resolve_canonical_version_identity_v1(
+    *,
+    workspace_id,
+    source_type,
+    source_record_id,
+    content_hash,
+    registered_source,
+):
+    """Resolve registered identity or propose a new version identity.
+
+    The caller must supply authoritative workspace-scoped registry
+    evidence. This function does not verify physical artifacts,
+    reserve identities, authorize processing, or write storage.
+    """
+    import re
+
+    from backend.server.stores.source_lifecycle_control import (
+        _inspect_source_version_registry_v1,
+    )
+
+    proposed_id = _stable_version_document_id_v1(
+        workspace_id=workspace_id,
+        source_type=source_type,
+        source_record_id=source_record_id,
+        content_hash=content_hash,
+    )
+
+    if registered_source is None:
+        return {
+            "document_id": proposed_id,
+            "disposition": "NEW_VERSION_CANDIDATE",
+            "content_hash": content_hash,
+        }
+
+    if not isinstance(registered_source, dict):
+        raise ValueError("INVALID_REGISTERED_SOURCE")
+
+    if (
+        registered_source.get("source_type") != source_type
+        or registered_source.get("source_id") != source_record_id
+        or registered_source.get(
+            "workspace_id", workspace_id
+        ) != workspace_id
+    ):
+        raise ValueError("CANONICAL_SOURCE_IDENTITY_CONFLICT")
+
+    inspected = _inspect_source_version_registry_v1(
+        registered_source
+    )
+
+    matches = [
+        version
+        for version in inspected["versions"]
+        if version["content_hash"] == content_hash
+    ]
+
+    if len(matches) > 1:
+        raise ValueError("AMBIGUOUS_CANONICAL_VERSION")
+
+    if matches:
+        version = matches[0]
+        document_ids = version["document_ids"]
+
+        if len(document_ids) != 1:
+            raise ValueError("AMBIGUOUS_CANONICAL_DOCUMENT_ID")
+
+        document_id = document_ids[0]
+
+        if not re.fullmatch(
+            r"uucd_[0-9a-f]{32}", document_id
+        ):
+            raise ValueError("INVALID_REGISTERED_CANONICAL_ID")
+
+        return {
+            "document_id": document_id,
+            "disposition": "REGISTERED_VERSION_REUSED",
+            "content_hash": content_hash,
+            "version_role": (
+                "CURRENT"
+                if version is inspected["latest"]
+                else "HISTORICAL"
+            ),
+        }
+
+    if proposed_id in registered_source.get(
+        "document_ids", []
+    ):
+        raise ValueError("CANONICAL_DOCUMENT_ID_CONFLICT")
+
+    return {
+        "document_id": proposed_id,
+        "disposition": "NEW_VERSION_CANDIDATE",
+        "content_hash": content_hash,
+    }
+
+[PASS] 3.5.1 | Native authority: resolve_canonical_version_identity_v1
+        {'file': 'backend/server/universal_unified_content_document/uucd_engine_v1.py', 'function': 'resolve_canonical_version_identity_v1', 'signature': '(*, workspace_id, source_type, source_record_id, content_hash, registered_source)', 'sha256': 'f3cb71b0e367dce5543fcd0ddd888d499fb0fed0f8c04b1d720935671fe386d8'}
+
+NATIVE AUTHORITY: resolve_physical_canonical_identity_v1
+FILE: C:\Users\HP\Documents\LinkCraftor\backend\server\universal_unified_content_document\uucd_engine_v1.py
+SIGNATURE: (*, project_root, workspace_id, source_type, source_record_id, content_hash)
+def resolve_physical_canonical_identity_v1(
+    *,
+    project_root,
+    workspace_id,
+    source_type,
+    source_record_id,
+    content_hash,
+):
+    """Resolve canonical identity using registry and physical evidence.
+
+    Read-only authority. The operational caller must hold the
+    applicable transaction lock through resolution and convergence.
+    This function does not grant authorization or commit versions.
+    """
+    from pathlib import Path
+
+    from backend.server.stores import (
+        source_lifecycle_control as lifecycle,
+    )
+
+    from backend.server.universal_unified_content_document import (
+        uucd_persistence_v1 as persistence,
+    )
+
+    from backend.server.pipelines.upload_document.upload_recovery_journal_store import (
+        _require_safe_recovery_journal_path_v1,
+    )
+
+    root = _require_safe_recovery_journal_path_v1(
+        Path(project_root),
+        directory=True,
+    )
+
+    if not (root / "backend/server/main.py").is_file():
+        raise ValueError("INVALID_CANONICAL_PROJECT_ROOT")
+
+    workspace_id = persistence._require_workspace_id(
+        workspace_id
+    )
+
+    expected_registry_path = (
+        root
+        / "backend/server/data/source_lifecycle_controls"
+        / workspace_id
+        / ("source_lifecycle_control_" + workspace_id + ".json")
+    )
+
+    registry_path = lifecycle.lifecycle_control_path(
+        workspace_id
+    ).absolute()
+
+    if registry_path != expected_registry_path:
+        raise ValueError("CANONICAL_REGISTRY_ROOT_CONFLICT")
+
+    _require_safe_recovery_journal_path_v1(
+        registry_path,
+        allow_missing=True,
+    )
+
+    registry = lifecycle.load_lifecycle_control(
+        workspace_id
+    )
+
+    if registry.get("workspace_id") != workspace_id:
+        raise ValueError("CANONICAL_REGISTRY_WORKSPACE_CONFLICT")
+
+    sources = registry.get("sources")
+
+    if not isinstance(sources, dict):
+        raise ValueError("INVALID_CANONICAL_SOURCE_REGISTRY")
+
+    key = lifecycle._source_key(
+        source_type,
+        source_record_id,
+    )
+
+    source = sources.get(key)
+
+    if key in sources and not isinstance(source, dict):
+        raise ValueError("INVALID_REGISTERED_SOURCE")
+
+    if source is not None:
+        if source.get("source_key") != key:
+            raise ValueError("CANONICAL_SOURCE_KEY_CONFLICT")
+
+    identity = {
+        "workspace_id": workspace_id,
+        "source_type": source_type,
+        "source_record_id": source_record_id,
+    }
+
+    resolved = resolve_canonical_version_identity_v1(
+        **identity,
+        content_hash=content_hash,
+        registered_source=source,
+    )
+
+    proposed_id = resolved["document_id"]
+    legacy_id = _stable_document_id(**identity)
+
+    def inspect_physical(document_id):
+
+        ref = _stable_content_ref(
+            workspace_id=workspace_id,
+            document_id=document_id,
+        )
+
+        target = persistence._resolve_canonical_uucd_path(
+            project_root=root,
+            workspace_id=workspace_id,
+            document_id=document_id,
+            supplied_content_ref=ref,
+        )
+
+        if not target.exists():
+            return None
+
+        record = persistence._load_existing_record(target)
+
+        if not isinstance(record, dict):
+            raise ValueError("INVALID_PHYSICAL_CANONICAL_RECORD")
+
+        expected = {
+            "workspace_id": workspace_id,
+            "source_type": source_type,
+            "source_id": source_record_id,
+            "document_id": document_id,
+            "content_ref": ref,
+        }
+
+        if any(
+            record.get(field) != value
+            for field, value in expected.items()
+        ):
+            raise ValueError("PHYSICAL_CANONICAL_IDENTITY_CONFLICT")
+
+        stored_hash = lifecycle._validate_version_content_hash_v1(
+            record.get("content_hash")
+        )
+
+        if record.get("schema_version") != "universal_unified_content_document_v2":
+            raise ValueError("INVALID_PHYSICAL_CANONICAL_SCHEMA")
+
+        if record.get("body_status") != "STORED_AND_VERIFIED":
+            raise ValueError("PHYSICAL_CANONICAL_BODY_UNVERIFIED")
+
+        information = record.get("persistence")
+
+        if (
+            not isinstance(information, dict)
+            or information.get("persistence_status")
+            != "PERSISTED_AND_VERIFIED"
+            or information.get("content_body_stored_here")
+            is not False
+            or "content_body" in record
+        ):
+            raise ValueError("PHYSICAL_CANONICAL_PERSISTENCE_UNVERIFIED")
+
+        handoff = record.get("handoff")
+
+        if (
+            not isinstance(handoff, dict)
+            or handoff.get("uucd_persisted") is not True
+            or handoff.get("body_store_verified") is not True
+        ):
+            raise ValueError("PHYSICAL_CANONICAL_HANDOFF_UNVERIFIED")
+
+        body_ref = record.get("body_ref")
+
+        if not isinstance(body_ref, str) or not body_ref.strip():
+            raise ValueError("PHYSICAL_CANONICAL_BODY_REFERENCE_MISSING")
+
+        relative = Path(body_ref)
+
+        if (
+            relative.is_absolute()
+            or ".." in relative.parts
+            or ":" in body_ref
+            or "\\" in body_ref
+        ):
+            raise ValueError("UNSAFE_PHYSICAL_CANONICAL_BODY_REFERENCE")
+
+        expected_parent = (
+            root
+            / "backend/server/data/universal_article_body_store"
+            / workspace_id
+            / "bodies"
+        )
+
+        body_path = root / relative
+
+        if (
+            body_path.parent != expected_parent
+            or not body_path.name.endswith(
+                "_" + document_id[-12:] + ".txt"
+            )
+        ):
+            raise ValueError("PHYSICAL_CANONICAL_BODY_IDENTITY_CONFLICT")
+
+        body_path = _require_safe_recovery_journal_path_v1(
+            body_path
+        )
+
+        body_bytes = body_path.read_bytes()
+        body = body_bytes.decode("utf-8")
+
+        if compute_canonical_content_hash_v1(body) != stored_hash:
+            raise ValueError("PHYSICAL_CANONICAL_BODY_HASH_CONFLICT")
+
+        if (
+            len(body) != record.get("body_length")
+            or len(body.split()) != record.get("body_word_count")
+        ):
+            raise ValueError("PHYSICAL_CANONICAL_BODY_LENGTH_CONFLICT")
+
+        return record
+
+    def verify_candidate_ownership(document_id):
+
+        for owner_key, owner in sources.items():
+
+            if not isinstance(owner, dict):
+                raise ValueError("INVALID_CANONICAL_SOURCE_OWNER")
+
+            if owner_key == key:
+                continue
+
+            if document_id in owner.get("document_ids", []):
+                raise ValueError("CANONICAL_DOCUMENT_ALREADY_OWNED")
+
+            for version in owner.get("versions", []):
+
+                if document_id in version.get("document_ids", []):
+                    raise ValueError("CANONICAL_DOCUMENT_ALREADY_OWNED")
+
+    if resolved["disposition"] == "REGISTERED_VERSION_REUSED":
+
+        verify_candidate_ownership(proposed_id)
+
+        record = inspect_physical(proposed_id)
+
+        if record is None:
+            raise ValueError("REGISTERED_CANONICAL_RECORD_MISSING")
+
+        if record["content_hash"] != content_hash:
+            raise ValueError("REGISTERED_CANONICAL_HASH_CONFLICT")
+
+        alternate_id = _stable_version_document_id_v1(
+            **identity,
+            content_hash=content_hash,
+        )
+
+        for candidate_id in {legacy_id, alternate_id} - {proposed_id}:
+
+            alternate = inspect_physical(candidate_id)
+
+            if (
+                alternate is not None
+                and alternate["content_hash"] == content_hash
+            ):
+                raise ValueError("AMBIGUOUS_PHYSICAL_CANONICAL_VERSION")
+
+        return {
+            **resolved,
+            "content_ref": record["content_ref"],
+            "body_ref": record["body_ref"],
+            "physical_record": record,
+            "physical_verified": True,
+        }
+
+    matches = []
+
+    for document_id in dict.fromkeys(
+        (legacy_id, proposed_id)
+    ):
+
+        record = inspect_physical(document_id)
+
+        if record is None:
+            continue
+
+        if record["content_hash"] == content_hash:
+
+            verify_candidate_ownership(document_id)
+            matches.append(record)
+
+        elif document_id == proposed_id:
+            raise ValueError("PHYSICAL_VERSION_IDENTITY_CONFLICT")
+
+    if len(matches) > 1:
+        raise ValueError("AMBIGUOUS_PHYSICAL_CANONICAL_VERSION")
+
+    if matches:
+
+        record = matches[0]
+
+        lifecycle._plan_source_version_registration_v1(
+            registry=registry,
+            source_type=source_type,
+            source_id=source_record_id,
+            document_ids=[record["document_id"]],
+            content_hash=content_hash,
+        )
+
+        return {
+            "document_id": record["document_id"],
+            "content_hash": content_hash,
+            "disposition": "PHYSICAL_VERSION_RECONCILIATION_REQUIRED",
+            "content_ref": record["content_ref"],
+            "body_ref": record["body_ref"],
+            "physical_record": record,
+            "physical_verified": True,
+        }
+
+    verify_candidate_ownership(proposed_id)
+
+    lifecycle._plan_source_version_registration_v1(
+        registry=registry,
+        source_type=source_type,
+        source_id=source_record_id,
+        document_ids=[proposed_id],
+        content_hash=content_hash,
+    )
+
+    return {
+        **resolved,
+        "content_ref": _stable_content_ref(
+            workspace_id=workspace_id,
+            document_id=proposed_id,
+        ),
+        "body_ref": None,
+        "physical_record": None,
+        "physical_verified": False,
+    }
+
+[PASS] 3.5.2 | Native authority: resolve_physical_canonical_identity_v1
+        {'file': 'backend/server/universal_unified_content_document/uucd_engine_v1.py', 'function': 'resolve_physical_canonical_identity_v1', 'signature': '(*, project_root, workspace_id, source_type, source_record_id, content_hash)', 'sha256': 'f3cb71b0e367dce5543fcd0ddd888d499fb0fed0f8c04b1d720935671fe386d8'}
+
+NATIVE AUTHORITY: prepare_version_aware_uucd_envelope_v1
+FILE: C:\Users\HP\Documents\LinkCraftor\backend\server\universal_unified_content_document\uucd_engine_v1.py
+SIGNATURE: (envelope, *, project_root)
+def prepare_version_aware_uucd_envelope_v1(
+    envelope,
+    *,
+    project_root,
+):
+    """Prepare a version-aware envelope without writing storage.
+
+    Caller must hold the applicable transaction lock through
+    identity resolution, persistence and governance.
+
+    Existing verified permanent records are returned separately
+    for authorized reuse or reconciliation.
+    """
+    from copy import deepcopy
+
+    validate_universal_handoff_envelope_v1(envelope)
+
+    prepared = deepcopy(dict(envelope))
+    record = prepared["uucd_record"]
+    payload = prepared["body_payload"]
+
+    workspace_id = record["workspace_id"]
+    content_hash = record["content_hash"]
+
+    resolved = resolve_physical_canonical_identity_v1(
+        project_root=project_root,
+        workspace_id=workspace_id,
+        source_type=record["source_type"],
+        source_record_id=record["source_id"],
+        content_hash=content_hash,
+    )
+
+    document_id = resolved["document_id"]
+    content_ref = resolved["content_ref"]
+    body_ref = resolved["body_ref"]
+
+    if body_ref is None:
+        body_ref = _stable_body_ref(
+            workspace_id=workspace_id,
+            document_id=document_id,
+            title=document_id,
+        )
+
+    record.update({
+        "document_id": document_id,
+        "content_ref": content_ref,
+        "body_ref": body_ref,
+    })
+
+    payload.update({
+        "document_id": document_id,
+        "body_ref": body_ref,
+    })
+
+    record["handoff"].update({
+        "content_ref": content_ref,
+        "body_ref": body_ref,
+    })
+
+    binding_values = {
+        field: record[field]
+        for field in BINDING_FIELD_NAMES
+    }
+
+    prepared["binding"] = {
+        **binding_values,
+        "binding_hash": _binding_hash(binding_values),
+        "binding_status": "BOUND_AND_VERIFIED",
+    }
+
+    validate_universal_handoff_envelope_v1(prepared)
+
+    if compute_canonical_content_hash_v1(
+        payload["content_body"]
+    ) != content_hash:
+        raise ValueError("VERSION_ENVELOPE_CONTENT_HASH_CONFLICT")
+
+    return {
+        "envelope": prepared,
+        "identity_resolution": resolved,
+        "existing_persisted_record": resolved["physical_record"],
+        "physical_verified": resolved["physical_verified"],
+        "persistence_required": (
+            resolved["physical_record"] is None
+        ),
+    }
+
+[PASS] 3.5.2 | Native authority: prepare_version_aware_uucd_envelope_v1
+        {'file': 'backend/server/universal_unified_content_document/uucd_engine_v1.py', 'function': 'prepare_version_aware_uucd_envelope_v1', 'signature': '(envelope, *, project_root)', 'sha256': 'f3cb71b0e367dce5543fcd0ddd888d499fb0fed0f8c04b1d720935671fe386d8'}
+
+NATIVE AUTHORITY: persist_version_aware_envelope_v1
+FILE: C:\Users\HP\Documents\LinkCraftor\backend\server\universal_unified_content_document\uucd_persistence_v1.py
+SIGNATURE: (envelope, *, project_root, require_existing=False)
+def persist_version_aware_envelope_v1(
+    envelope,
+    *,
+    project_root,
+    require_existing=False,
+):
+    """Persist or reuse one verified canonical content version.
+
+    The operational caller must hold the existing workspace
+    lifecycle transaction lock through this operation and any
+    subsequent governance or committed-state verification.
+
+    This authority does not authorize sources, register versions,
+    submit runtime jobs or perform semantic processing.
+    """
+    from copy import deepcopy
+
+    from backend.server.universal_unified_content_document import (
+        uucd_engine_v1 as engine,
+    )
+
+    from backend.server.universal_article_body_store import (
+        body_store_writer_v1 as writer,
+    )
+
+    if not isinstance(require_existing, bool):
+        raise UUCDPersistenceContractError(
+            "require_existing must be boolean."
+        )
+
+    root = _project_root(project_root)
+
+    prepared = engine.prepare_version_aware_uucd_envelope_v1(
+        envelope,
+        project_root=root,
+    )
+
+    canonical = prepared["envelope"]
+    incoming = canonical["uucd_record"]
+    existing = prepared["existing_persisted_record"]
+
+    if require_existing and existing is None:
+        raise UUCDPersistenceConflictError(
+            "Required committed canonical record is missing."
+        )
+
+    if existing is not None:
+
+        if prepared["physical_verified"] is not True:
+            raise UUCDPersistenceVerificationError(
+                "Existing canonical evidence is not verified."
+            )
+
+        fields = (
+            "workspace_id",
+            "source_type",
+            "source_id",
+            "document_id",
+            "content_hash",
+            "content_ref",
+            "body_ref",
+            "body_length",
+            "body_word_count",
+        )
+
+        if any(
+            existing.get(field) != incoming.get(field)
+            for field in fields
+        ):
+            raise UUCDPersistenceConflictError(
+                "Existing canonical version identity conflict."
+            )
+
+        # Recover the exact original finalized record
+        # from the verified permanent representation.
+        #
+        # Preserve existing metadata rather than replacing
+        # it with transient or retitled incoming metadata.
+
+        finalized = verify_persisted_record_integrity_v1(existing)
+
+        # Body Store independently verifies exact incoming
+        # body bytes against the existing canonical body.
+
+        body_result = writer.write_verified_body_from_envelope_v1(
+            canonical,
+            project_root=root,
+            overwrite=False,
+        )
+
+        if (
+            body_result.get("write_status")
+            != "STORED_AND_VERIFIED"
+            or body_result["write_certificate"].get(
+                "existing_file_action"
+            )
+            != "EXISTING_IDENTICAL_REUSED"
+        ):
+            raise UUCDPersistenceVerificationError(
+                "Existing verified body was not reused."
+            )
+
+        body_result = deepcopy(body_result)
+        body_result["finalized_uucd_record"] = finalized
+
+        persisted = persist_finalized_uucd_v1(
+            finalized,
+            project_root=root,
+            overwrite=False,
+        )
+
+        if (
+            persisted.get("persistence_action")
+            != "EXISTING_IDENTICAL_REUSED"
+            or persisted.get("persisted_uucd_record")
+            != existing
+        ):
+            raise UUCDPersistenceVerificationError(
+                "Existing permanent canonical record was not reused."
+            )
+
+        disposition = "REUSED_VERIFIED"
+
+    else:
+
+        body_result = writer.write_verified_body_from_envelope_v1(
+            canonical,
+            project_root=root,
+            overwrite=False,
+        )
+
+        if (
+            body_result.get("write_status")
+            != "STORED_AND_VERIFIED"
+        ):
+            raise UUCDPersistenceVerificationError(
+                "Canonical Body Store verification failed."
+            )
+
+        persisted = persist_finalized_uucd_v1(
+            body_result["finalized_uucd_record"],
+            project_root=root,
+            overwrite=False,
+        )
+
+        body_action = body_result[
+            "write_certificate"
+        ]["existing_file_action"]
+
+        if body_action == "EXISTING_IDENTICAL_REUSED":
+            disposition = "RECOVERED_VERIFIED_BODY"
+
+        elif body_action == "CREATED":
+            disposition = "CREATED_VERIFIED"
+
+        else:
+            raise UUCDPersistenceVerificationError(
+                "Unexpected physical body disposition."
+            )
+
+    if (
+        persisted.get("persistence_status")
+        != "PERSISTED_AND_VERIFIED"
+    ):
+        raise UUCDPersistenceVerificationError(
+            "Canonical permanent persistence failed."
+        )
+
+    record = persisted["persisted_uucd_record"]
+
+    for field in (
+        "workspace_id",
+        "source_type",
+        "source_id",
+        "document_id",
+        "content_hash",
+        "content_ref",
+        "body_ref",
+    ):
+        if record.get(field) != incoming.get(field):
+            raise UUCDPersistenceVerificationError(
+                "Canonical persistence identity mismatch: "
+                + field
+            )
+
+    return {
+        "status": "VERSION_AWARE_PERSISTENCE_COMPLETE",
+        "disposition": disposition,
+        "identity_resolution": prepared["identity_resolution"],
+        "body_store_result": body_result,
+        "persistence_result": persisted,
+        "persisted_uucd_record": record,
+        "governance_performed": False,
+        "runtime_executed": False,
+        "queue_job_created": False,
+        "semantic_processing_performed": False,
+    }
+
+[PASS] 3.5.3 | Native authority: persist_version_aware_envelope_v1
+        {'file': 'backend/server/universal_unified_content_document/uucd_persistence_v1.py', 'function': 'persist_version_aware_envelope_v1', 'signature': '(envelope, *, project_root, require_existing=False)', 'sha256': '4ff962799aa61c886a73676b48f7f3f1917587982af27a4bda980a06e3a98bc9'}
+
+NATIVE AUTHORITY: find_existing_uploaded_content
+FILE: C:\Users\HP\Documents\LinkCraftor\backend\server\pipelines\upload_document\content_identity_gate.py
+SIGNATURE: (*, workspace_id: 'str', normalized_text: 'str', persisted_records: 'Iterable[Mapping[str, Any]]') -> 'UploadContentIdentityMatch | None'
+def find_existing_uploaded_content(
+    *,
+    workspace_id: str,
+    normalized_text: str,
+    persisted_records: Iterable[Mapping[str, Any]],
+) -> UploadContentIdentityMatch | None:
+    """Find matching permanent uploaded content in one workspace.
+
+    The caller must supply a complete, verified collection of
+    permanent UUCD records. This function does not perform I/O,
+    authorize reuse, reserve identities, or mutate storage.
+    """
+
+    if not isinstance(workspace_id, str) or not workspace_id.strip():
+        raise UploadContentIdentityError(
+            "A valid workspace identity is required."
+        )
+
+    if not isinstance(persisted_records, (list, tuple)):
+        raise UploadContentIdentityError(
+            "Persisted records must be a complete materialized collection."
+        )
+
+    target_hash = canonical_upload_content_hash(normalized_text)
+    matches = []
+
+    for record in persisted_records:
+        if not isinstance(record, Mapping):
+            raise UploadContentIdentityError(
+                "Malformed permanent UUCD record."
+            )
+
+        source_type = record.get("source_type")
+
+        if source_type != "uploaded_document":
+            continue
+
+        record_workspace = record.get("workspace_id")
+        document_id = record.get("document_id")
+        content_hash = record.get("content_hash")
+
+        if (
+            not isinstance(record_workspace, str)
+            or not record_workspace.strip()
+            or not isinstance(document_id, str)
+            or not document_id.strip()
+            or not isinstance(content_hash, str)
+            or not _SHA256_PATTERN.fullmatch(content_hash)
+        ):
+            raise UploadContentIdentityError(
+                "Invalid permanent uploaded-document identity."
+            )
+
+        if record_workspace != workspace_id:
+            continue
+
+        if content_hash == target_hash:
+            matches.append(
+                UploadContentIdentityMatch(
+                    workspace_id=record_workspace,
+                    document_id=document_id,
+                    content_hash=content_hash,
+                )
+            )
+
+    if not matches:
+        return None
+
+    # Historical duplicate copies may already exist.
+    # Choose deterministically; do not delete or merge them.
+    return min(matches, key=lambda item: item.document_id)
+
+[PASS] 3.5.3 | Native authority: find_existing_uploaded_content
+        {'file': 'backend/server/pipelines/upload_document/content_identity_gate.py', 'function': 'find_existing_uploaded_content', 'signature': "(*, workspace_id: 'str', normalized_text: 'str', persisted_records: 'Iterable[Mapping[str, Any]]') -> 'UploadContentIdentityMatch | None'", 'sha256': '3af1454523dc8c19ba002d5447e100a6cd3f523c437bd341ba618fa6f9a589d8'}
+
+NATIVE AUTHORITY: build_transient_uucd_from_wuc_v1
+FILE: C:\Users\HP\Documents\LinkCraftor\backend\server\universal_unified_content_document\uucd_engine_v1.py
+SIGNATURE: (wuc_package: 'Mapping[str, Any]') -> 'dict[str, Any]'
+def build_transient_uucd_from_wuc_v1(
+    wuc_package: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Create the frozen Option 3 Universal Handoff Envelope."""
+
+    wuc = _require_mapping(
+        wuc_package,
+        field_name="wuc_package",
+    )
+
+    validated = _validate_wuc_contract(
+        wuc
+    )
+
+    workspace_id = validated[
+        "workspace_id"
+    ]
+
+    source_type = validated[
+        "source_type"
+    ]
+
+    source_identity = deepcopy(
+        dict(
+            validated[
+                "source_identity"
+            ]
+        )
+    )
+
+    source_record_id = validated[
+        "source_record_id"
+    ]
+
+    title = validated[
+        "title"
+    ]
+
+    document_id = _stable_document_id(
+        workspace_id=workspace_id,
+        source_type=source_type,
+        source_record_id=source_record_id,
+    )
+
+    content_ref = _stable_content_ref(
+        workspace_id=workspace_id,
+        document_id=document_id,
+    )
+
+    body_ref = _stable_body_ref(
+        workspace_id=workspace_id,
+        document_id=document_id,
+        title=title,
+    )
+
+    content_hash = validated[
+        "content_hash"
+    ]
+
+    body_length = validated[
+        "body_length"
+    ]
+
+    body_word_count = validated[
+        "body_word_count"
+    ]
+
+    source_name = (
+        _optional_string(
+            source_identity.get(
+                "canonical_url"
+            )
+        )
+        or _optional_string(
+            source_identity.get(
+                "original_filename"
+            )
+        )
+        or _optional_string(
+            source_identity.get(
+                "filename"
+            )
+        )
+        or source_record_id
+    )
+
+    uucd_record = {
+        "schema_version":
+            UUCD_SCHEMA_VERSION,
+
+        "engine_version":
+            UUCD_ENGINE_VERSION,
+
+        "document_id":
+            document_id,
+
+        "workspace_id":
+            workspace_id,
+
+        "source_id":
+            source_record_id,
+
+        "source_type":
+            source_type,
+
+        "source_name":
+            source_name,
+
+        "source_format":
+            validated[
+                "source_format"
+            ],
+
+        "source_identity":
+            source_identity,
+
+        "title":
+            title,
+
+        "h1":
+            _optional_string(
+                wuc.get(
+                    "h1"
+                )
+            ),
+
+        "headings":
+            deepcopy(
+                list(
+                    wuc.get(
+                        "headings"
+                    )
+                    or []
+                )
+            ),
+
+        "canonical_url":
+            _optional_string(
+                wuc.get(
+                    "canonical_url"
+                )
+            ),
+
+        "structure":
+            deepcopy(
+                dict(
+                    validated[
+                        "structure"
+                    ]
+                )
+            ),
+
+        "content_hash":
+            content_hash,
+
+        "content_ref":
+            content_ref,
+
+        "body_ref":
+            body_ref,
+
+        "body_status":
+            "PENDING_BODY_STORE_WRITE",
+
+        "body_length":
+            body_length,
+
+        "body_word_count":
+            body_word_count,
+
+        "metadata": {
+            "wuc_schema_version":
+                wuc.get(
+                    "schema_version"
+                ),
+
+            "wuc_engine_version":
+                wuc.get(
+                    "engine_version"
+                ),
+
+            "wuc_content_id":
+                validated[
+                    "content_id"
+                ],
+
+            "complete_content_preserved":
+                True,
+
+            "content_body_in_uucd_record":
+                False,
+
+            "body_transport":
+                "UNIVERSAL_BODY_PAYLOAD",
+
+            "content_reduction_performed":
+                False,
+
+            "summarization_performed":
+                False,
+
+            "truncation_performed":
+                False,
+
+            "word_count_limit_applied":
+                False,
+
+            "semantic_processing_performed":
+                False,
+
+            "persistence_status":
+                "NOT_PERSISTED",
+        },
+
+        "lifecycle": {
+            "authorization_status":
+                "PENDING_SOURCE_AUTHORIZATION",
+
+            "lifecycle_status":
+                "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+
+            "disconnect_behavior":
+                "PENDING_LIFECYCLE_POLICY",
+
+            "purge_status":
+                "NOT_REQUESTED",
+        },
+
+        "versioning": {
+            "source_snapshot_reference":
+                _optional_string(
+                    source_identity.get(
+                        "source_snapshot_reference"
+                    )
+                ),
+
+            "version_asset_reference":
+                _optional_string(
+                    source_identity.get(
+                        "version_asset_reference"
+                    )
+                ),
+
+            "version_status":
+                "PENDING_VERSION_REGISTRY_ALIGNMENT",
+        },
+
+        "provenance": {
+            "input_stage":
+                "website_unified_content",
+
+            "input_content_id":
+                validated[
+                    "content_id"
+                ],
+
+            "source_record_id":
+                source_record_id,
+
+            "full_body_received_from_wuc":
+                True,
+
+            "full_body_moved_to_body_payload":
+                True,
+
+            "body_hash_verified":
+                True,
+
+            "body_length_verified":
+                True,
+        },
+
+        "handoff": {
+            "next_stage":
+                "universal_article_body_store",
+
+            "eligible_for_body_store":
+                True,
+
+            "body_transport":
+                "body_payload",
+
+            "body_ref":
+                body_ref,
+
+            "content_ref":
+                content_ref,
+
+            "requires_verified_body_before_persistence":
+                True,
+        },
+    }
+
+    body_payload = {
+        "payload_schema_version":
+            BODY_PAYLOAD_SCHEMA_VERSION,
+
+        "document_id":
+            document_id,
+
+        "workspace_id":
+            workspace_id,
+
+        "source_type":
+            source_type,
+
+        "content_body":
+            validated[
+                "content_body"
+            ],
+
+        "content_hash":
+            content_hash,
+
+        "body_length":
+            body_length,
+
+        "body_word_count":
+            body_word_count,
+
+        "body_ref":
+            body_ref,
+
+        "content_encoding":
+            "utf-8",
+    }
+
+    binding_values = {
+        field:
+            uucd_record[
+                field
+            ]
+        for field in BINDING_FIELD_NAMES
+    }
+
+    binding = {
+        **binding_values,
+
+        "binding_hash":
+            _binding_hash(
+                binding_values
+            ),
+
+        "binding_status":
+            "BOUND_AND_VERIFIED",
+    }
+
+    envelope = {
+        "envelope_schema_version":
+            HANDOFF_ENVELOPE_SCHEMA_VERSION,
+
+        "engine_version":
+            UUCD_ENGINE_VERSION,
+
+        "uucd_record":
+            uucd_record,
+
+        "body_payload":
+            body_payload,
+
+        "binding":
+            binding,
+
+        "envelope_status":
+            "READY_FOR_BODY_STORE",
+    }
+
+    validate_universal_handoff_envelope_v1(
+        envelope
+    )
+
+    return envelope
+
+[PASS] 3.6.1 | Native authority: build_transient_uucd_from_wuc_v1
+        {'file': 'backend/server/universal_unified_content_document/uucd_engine_v1.py', 'function': 'build_transient_uucd_from_wuc_v1', 'signature': "(wuc_package: 'Mapping[str, Any]') -> 'dict[str, Any]'", 'sha256': 'f3cb71b0e367dce5543fcd0ddd888d499fb0fed0f8c04b1d720935671fe386d8'}
+
+NATIVE AUTHORITY: build_transient_uucd_from_uduc_v1
+FILE: C:\Users\HP\Documents\LinkCraftor\backend\server\universal_unified_content_document\uucd_engine_v1.py
+SIGNATURE: (uduc_package: 'Mapping[str, Any]') -> 'dict[str, Any]'
+def build_transient_uucd_from_uduc_v1(
+    uduc_package: Mapping[str, Any],
+) -> dict[str, Any]:
+    """
+    Build the Current Canonical Option-3 UUCD
+    Universal Handoff Envelope from canonical
+    Uploaded Document UDUC.
+
+    Boundary:
+        canonical UDUC
+        -> transient UUCD record
+        -> body payload
+        -> binding
+        -> READY_FOR_BODY_STORE envelope
+
+    This function does not:
+        - reread the uploaded source file
+        - rerun extraction
+        - rerun normalization
+        - convert UDUC into WUC
+        - execute semantic intelligence
+        - execute scorer/highlight/runtime logic
+        - write the Body Store
+        - persist the finalized UUCD
+    """
+
+    from copy import deepcopy
+
+    validated = _validate_uduc_contract_v1(
+        uduc_package
+    )
+
+    workspace_id = validated[
+        "workspace_id"
+    ]
+
+    source_type = (
+        "uploaded_document"
+    )
+
+    source_record_id = validated[
+        "document_id"
+    ]
+
+    title = validated[
+        "title"
+    ]
+
+    content_body = validated[
+        "content_body"
+    ]
+
+    source_format = validated[
+        "source_format"
+    ]
+
+    metadata_in = _require_mapping(
+        validated[
+            "metadata"
+        ],
+        field_name="uduc.metadata",
+    )
+
+    structure_in = _require_mapping(
+        validated[
+            "structure"
+        ],
+        field_name="uduc.structure",
+    )
+
+    source_metadata = _require_mapping(
+        metadata_in.get(
+            "source_metadata",
+            {},
+        ),
+        field_name=(
+            "uduc.metadata.source_metadata"
+        ),
+    )
+
+    normalization_details = (
+        metadata_in.get(
+            "normalization",
+            {},
+        )
+    )
+
+    if not isinstance(
+        normalization_details,
+        Mapping,
+    ):
+        raise UUCDContractError(
+            "UDUC metadata.normalization must "
+            "be a mapping."
+        )
+
+    metadata_boundary = (
+        metadata_in.get(
+            "boundary",
+            {},
+        )
+    )
+
+    if not isinstance(
+        metadata_boundary,
+        Mapping,
+    ):
+        raise UUCDContractError(
+            "UDUC metadata.boundary must "
+            "be a mapping."
+        )
+
+    document_id = _stable_document_id(
+        workspace_id=workspace_id,
+        source_type=source_type,
+        source_record_id=source_record_id,
+    )
+
+    content_ref = _stable_content_ref(
+        workspace_id=workspace_id,
+        document_id=document_id,
+    )
+
+    body_ref = _stable_body_ref(
+        workspace_id=workspace_id,
+        document_id=document_id,
+        title=title,
+    )
+
+    content_hash = (
+        compute_canonical_content_hash_v1(
+            content_body
+        )
+    )
+
+    body_length = len(
+        content_body
+    )
+
+    body_word_count = len(
+        content_body.split()
+    )
+
+    original_filename = validated[
+        "original_filename"
+    ]
+
+    stored_filename = validated[
+        "stored_filename"
+    ]
+
+    source_name = (
+        original_filename
+        or stored_filename
+        or source_record_id
+    )
+
+    source_identity = {
+        "source_record_id":
+            source_record_id,
+
+        "original_filename":
+            original_filename,
+
+        "stored_filename":
+            stored_filename,
+
+        "stored_path":
+            validated[
+                "stored_path"
+            ],
+    }
+
+    for optional_key in (
+        "source_snapshot_reference",
+        "version_asset_reference",
+    ):
+        optional_value = (
+            source_metadata.get(
+                optional_key
+            )
+        )
+
+        if (
+            isinstance(
+                optional_value,
+                str,
+            )
+            and optional_value.strip()
+        ):
+            source_identity[
+                optional_key
+            ] = optional_value
+
+    uucd_metadata = {
+        "uduc_schema_version":
+            validated[
+                "schema_version"
+            ],
+
+        "uduc_pipeline_version":
+            validated[
+                "pipeline_version"
+            ],
+
+        "uduc_created_at":
+            validated[
+                "created_at"
+            ],
+
+        "uduc_structure_version":
+            structure_in.get(
+                "structure_version"
+            ),
+
+        "complete_content_preserved":
+            True,
+
+        "content_body_in_uucd_record":
+            False,
+
+        "body_transport":
+            "UNIVERSAL_BODY_PAYLOAD",
+
+        "content_reduction_performed":
+            False,
+
+        "summarization_performed":
+            False,
+
+        "truncation_performed":
+            False,
+
+        "word_count_limit_applied":
+            False,
+
+        "semantic_processing_performed":
+            False,
+
+        "persistence_status":
+            "NOT_PERSISTED",
+
+        "source_metadata":
+            deepcopy(
+                dict(
+                    source_metadata
+                )
+            ),
+
+        "extraction": {
+            "status":
+                validated[
+                    "extraction_status"
+                ],
+
+            "confidence":
+                validated[
+                    "extraction_confidence"
+                ],
+
+            "created_at":
+                validated[
+                    "extraction_created_at"
+                ],
+
+            "method":
+                metadata_in.get(
+                    "extraction_method"
+                ),
+
+            "timestamp":
+                metadata_in.get(
+                    "extraction_timestamp"
+                ),
+
+            "source_format":
+                source_format,
+
+            "extension":
+                metadata_in.get(
+                    "extension"
+                ),
+
+            "file_size":
+                metadata_in.get(
+                    "file_size"
+                ),
+
+            "source_metadata":
+                deepcopy(
+                    dict(
+                        source_metadata
+                    )
+                ),
+        },
+
+        "normalization": {
+            "status":
+                validated[
+                    "normalization_status"
+                ],
+
+            "version":
+                validated[
+                    "normalization_version"
+                ],
+
+            "normalized_at":
+                validated[
+                    "normalized_at"
+                ],
+
+            "details":
+                deepcopy(
+                    dict(
+                        normalization_details
+                    )
+                ),
+
+            "boundary":
+                deepcopy(
+                    dict(
+                        metadata_boundary
+                    )
+                ),
+        },
+    }
+
+    uucd_record = {
+        "schema_version":
+            UUCD_SCHEMA_VERSION,
+
+        "engine_version":
+            UUCD_ENGINE_VERSION,
+
+        "document_id":
+            document_id,
+
+        "workspace_id":
+            workspace_id,
+
+        "source_id":
+            source_record_id,
+
+        "source_type":
+            source_type,
+
+        "source_name":
+            source_name,
+
+        "source_format":
+            source_format,
+
+        "source_identity":
+            source_identity,
+
+        "title":
+            title,
+
+        "h1":
+            validated[
+                "h1"
+            ],
+
+        "headings":
+            deepcopy(
+                validated[
+                    "headings"
+                ]
+            ),
+
+        "canonical_url":
+            "",
+
+        "structure":
+            deepcopy(
+                dict(
+                    structure_in
+                )
+            ),
+
+        "content_hash":
+            content_hash,
+
+        "content_ref":
+            content_ref,
+
+        "body_ref":
+            body_ref,
+
+        "body_status":
+            "PENDING_BODY_STORE_WRITE",
+
+        "body_length":
+            body_length,
+
+        "body_word_count":
+            body_word_count,
+
+        "metadata":
+            uucd_metadata,
+
+        "lifecycle": {
+            "authorization_status":
+                "PENDING_SOURCE_AUTHORIZATION",
+
+            "lifecycle_status":
+                "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+
+            "disconnect_behavior":
+                "PENDING_LIFECYCLE_POLICY",
+
+            "purge_status":
+                "NOT_REQUESTED",
+        },
+
+        "versioning": {
+            "source_snapshot_reference":
+                _optional_string(
+                    source_identity.get(
+                        "source_snapshot_reference"
+                    )
+                ),
+
+            "version_asset_reference":
+                _optional_string(
+                    source_identity.get(
+                        "version_asset_reference"
+                    )
+                ),
+
+            "version_status":
+                "PENDING_VERSION_REGISTRY_ALIGNMENT",
+        },
+
+        "provenance": {
+            "input_stage":
+                "uploaded_document_unified_content",
+
+            "input_content_id":
+                source_record_id,
+
+            "source_record_id":
+                source_record_id,
+
+            "full_body_received_from_uduc":
+                True,
+
+            "full_body_moved_to_body_payload":
+                True,
+
+            "body_hash_verified":
+                True,
+
+            "body_length_verified":
+                True,
+        },
+
+        "handoff": {
+            "next_stage":
+                "universal_article_body_store",
+
+            "eligible_for_body_store":
+                True,
+
+            "body_transport":
+                "body_payload",
+
+            "body_ref":
+                body_ref,
+
+            "content_ref":
+                content_ref,
+
+            "requires_verified_body_before_persistence":
+                True,
+        },
+    }
+
+    body_payload = {
+        "payload_schema_version":
+            BODY_PAYLOAD_SCHEMA_VERSION,
+
+        "document_id":
+            document_id,
+
+        "workspace_id":
+            workspace_id,
+
+        "source_type":
+            source_type,
+
+        "content_body":
+            content_body,
+
+        "content_hash":
+            content_hash,
+
+        "body_length":
+            body_length,
+
+        "body_word_count":
+            body_word_count,
+
+        "body_ref":
+            body_ref,
+
+        "content_encoding":
+            "utf-8",
+    }
+
+    if (
+        compute_canonical_content_hash_v1(
+            body_payload[
+                "content_body"
+            ]
+        )
+        != content_hash
+    ):
+        raise UUCDContractError(
+            "UDUC body hash verification failed."
+        )
+
+    if (
+        len(
+            body_payload[
+                "content_body"
+            ]
+        )
+        != body_length
+    ):
+        raise UUCDContractError(
+            "UDUC body length verification failed."
+        )
+
+    binding_values = {
+        field:
+            uucd_record[
+                field
+            ]
+        for field in BINDING_FIELD_NAMES
+    }
+
+    binding = {
+        **binding_values,
+
+        "binding_hash":
+            _binding_hash(
+                binding_values
+            ),
+
+        "binding_status":
+            "BOUND_AND_VERIFIED",
+    }
+
+    envelope = {
+        "envelope_schema_version":
+            HANDOFF_ENVELOPE_SCHEMA_VERSION,
+
+        "engine_version":
+            UUCD_ENGINE_VERSION,
+
+        "uucd_record":
+            uucd_record,
+
+        "body_payload":
+            body_payload,
+
+        "binding":
+            binding,
+
+        "envelope_status":
+            "READY_FOR_BODY_STORE",
+    }
+
+    validate_universal_handoff_envelope_v1(
+        envelope
+    )
+
+    return envelope
+
+[PASS] 3.6.1 | Native authority: build_transient_uucd_from_uduc_v1
+        {'file': 'backend/server/universal_unified_content_document/uucd_engine_v1.py', 'function': 'build_transient_uucd_from_uduc_v1', 'signature': "(uduc_package: 'Mapping[str, Any]') -> 'dict[str, Any]'", 'sha256': 'f3cb71b0e367dce5543fcd0ddd888d499fb0fed0f8c04b1d720935671fe386d8'}
+
+NATIVE AUTHORITY: write_verified_body_from_envelope_v1
+FILE: C:\Users\HP\Documents\LinkCraftor\backend\server\universal_article_body_store\body_store_writer_v1.py
+SIGNATURE: (envelope: 'Mapping[str, Any]', *, project_root: 'str | Path', overwrite: 'bool' = False) -> 'dict[str, Any]'
+def write_verified_body_from_envelope_v1(envelope: Mapping[str, Any], *, project_root: str | Path, overwrite: bool=False) -> dict[str, Any]:
+    """Persist and verify one exact body from a handoff envelope.
+
+    The returned finalized_uucd_record exists only in memory. This
+    function does not persist the UUCD Record.
+    """
+    root = Path(project_root).resolve()
+    validated = _validate_body_payload(envelope, project_root=root)
+    body_path: Path = validated['body_path']
+    expected_body = validated['content_body']
+    expected_hash = validated['content_hash']
+    expected_length = validated['body_length']
+    expected_word_count = validated['body_word_count']
+    expected_byte_length = validated['body_byte_length']
+    existing_file_action = 'CREATED'
+    if body_path.exists():
+        existing_bytes = body_path.read_bytes()
+        existing_hash = _sha256_bytes(existing_bytes)
+        expected_bytes = expected_body.encode('utf-8')
+        if existing_bytes == expected_bytes:
+            existing_file_action = 'EXISTING_IDENTICAL_REUSED'
+        elif not overwrite:
+            raise BodyStoreContractError('A different body already exists at body_ref.')
+        else:
+            existing_file_action = 'OVERWRITTEN'
+    if existing_file_action != 'EXISTING_IDENTICAL_REUSED':
+        _write_body_atomically(body_path=body_path, content_body=expected_body, overwrite=existing_file_action == 'OVERWRITTEN')
+    if not body_path.is_file():
+        raise BodyStoreContractError('Body Store write did not create the expected file.')
+    stored_bytes = body_path.read_bytes()
+    try:
+        stored_body = stored_bytes.decode('utf-8')
+    except UnicodeDecodeError as exc:
+        raise BodyStoreContractError('Stored body is not valid UTF-8.') from exc
+    stored_hash = _sha256_bytes(stored_bytes)
+    stored_character_length = len(stored_body)
+    stored_byte_length = len(stored_bytes)
+    stored_word_count = _count_words(stored_body)
+    exact_content_match = stored_body == expected_body
+    hash_verified = stored_hash == expected_hash
+    character_length_verified = stored_character_length == expected_length
+    byte_length_verified = stored_byte_length == expected_byte_length
+    word_count_verified = stored_word_count == expected_word_count
+    if not all((exact_content_match, hash_verified, character_length_verified, byte_length_verified, word_count_verified)):
+        raise BodyStoreContractError('Stored body failed post-write verification.')
+    finalized_uucd_record = deepcopy(dict(validated['uucd_record']))
+    finalized_uucd_record['body_status'] = 'STORED_AND_VERIFIED'
+    finalized_uucd_record['metadata'] = deepcopy(dict(finalized_uucd_record.get('metadata') or {}))
+    finalized_uucd_record['metadata'].update({'body_store_writer_version': BODY_STORE_WRITER_VERSION, 'body_store_write_verified': True, 'body_store_write_timestamp': _utc_now_iso(), 'persistence_status': 'READY_FOR_UUCD_PERSISTENCE'})
+    finalized_uucd_record['handoff'] = deepcopy(dict(finalized_uucd_record.get('handoff') or {}))
+    finalized_uucd_record['handoff'].update({'next_stage': 'uucd_persistence', 'eligible_for_body_store': False, 'eligible_for_uucd_persistence': True, 'body_store_verified': True})
+    write_certificate = {'certificate_schema_version': 'body_store_write_certificate_v1', 'writer_version': BODY_STORE_WRITER_VERSION, 'certificate_status': 'CERTIFIED', 'document_id': validated['document_id'], 'workspace_id': validated['workspace_id'], 'source_type': validated['source_type'], 'body_ref': validated['body_ref'], 'stored_path': str(body_path), 'content_hash': expected_hash, 'body_length': expected_length, 'body_byte_length': expected_byte_length, 'body_word_count': expected_word_count, 'binding_hash': validated['binding']['binding_hash'], 'existing_file_action': existing_file_action, 'exact_content_match': exact_content_match, 'hash_verified': hash_verified, 'character_length_verified': character_length_verified, 'byte_length_verified': byte_length_verified, 'word_count_verified': word_count_verified, 'written_at': _utc_now_iso(), 'uucd_record_persisted': False, 'runtime_executed': False, 'semantic_processing_performed': False}
+    return {'write_status': 'STORED_AND_VERIFIED', 'body_path': str(body_path), 'write_certificate': write_certificate, 'finalized_uucd_record': finalized_uucd_record}
+
+[PASS] 3.6.1 | Native authority: write_verified_body_from_envelope_v1
+        {'file': 'backend/server/universal_article_body_store/body_store_writer_v1.py', 'function': 'write_verified_body_from_envelope_v1', 'signature': "(envelope: 'Mapping[str, Any]', *, project_root: 'str | Path', overwrite: 'bool' = False) -> 'dict[str, Any]'", 'sha256': '860d3bc2d92001f2b9c6c5a08b352836a6cca71d1ab0e049265c8502546c91c7'}
+
+B. EXISTING CORPUS DEDUPLICATION CANDIDATES
+Relevant candidate definitions: 0
+[PASS] 3.SAFETY | Isolated synthetic project root
+        C:\Users\HP\AppData\Local\Temp\lc_part3_batch_c__o0liy6g
+[PASS] 3.SAFETY | Canonical lifecycle storage isolated
+        C:\Users\HP\AppData\Local\Temp\lc_part3_batch_c__o0liy6g\backend\server\data\source_lifecycle_controls\ws_part3_c_main\source_lifecycle_control_ws_part3_c_main.json
+
+D. NATIVE SOURCE BODY INPUTS
+[PASS] 3.6.2 | Complete website article body received
+        {'source': 'WUC', 'characters': 157, 'words': 21, 'content_hash': 'e021d216e1688ef59b70dd64d4bdf97b5c0431bd8dd0f8e6919563bb72606e05'}
+[PASS] 3.6.3 | Complete uploaded document body received
+        {'source': 'UDUC', 'characters': 157, 'words': 21, 'content_hash': 'e021d216e1688ef59b70dd64d4bdf97b5c0431bd8dd0f8e6919563bb72606e05'}
+[PASS] 3.6.4 | Equivalent WUC and UDUC body selection
+        e021d216e1688ef59b70dd64d4bdf97b5c0431bd8dd0f8e6919563bb72606e05
+
+E. NATIVE VERSION-AWARE PERSISTENCE
+[PASS] 3.5.2 | Website canonical version created
+        {'document_id': 'uucd_1cff414b32f5c7d1a313cc7d9c7e2af3', 'content_hash': 'e021d216e1688ef59b70dd64d4bdf97b5c0431bd8dd0f8e6919563bb72606e05', 'body_ref': 'backend/server/data/universal_article_body_store/ws_part3_c_main/bodies/uucd-1cff414b32f5c7d1a313cc7d9c7e2af3_cc7d9c7e2af3.txt', 'content_ref': 'backend/server/data/universal_unified_content_documents/ws_part3_c_main/documents/uucd_1cff414b32f5c7d1a313cc7d9c7e2af3.json', 'disposition': 'CREATED_VERIFIED'}
+[PASS] 3.5.2 | Uploaded canonical version created
+        {'document_id': 'uucd_2c4cff7239f5a32c18a68685b0a0e089', 'content_hash': 'e021d216e1688ef59b70dd64d4bdf97b5c0431bd8dd0f8e6919563bb72606e05', 'body_ref': 'backend/server/data/universal_article_body_store/ws_part3_c_main/bodies/uucd-2c4cff7239f5a32c18a68685b0a0e089_8685b0a0e089.txt', 'content_ref': 'backend/server/data/universal_unified_content_documents/ws_part3_c_main/documents/uucd_2c4cff7239f5a32c18a68685b0a0e089.json', 'disposition': 'CREATED_VERIFIED'}
+
+F. IDENTICAL SOURCE VERSION REUSE
+[PASS] 3.5.3 | WUC identical version safely reused
+        {'document_id': 'uucd_1cff414b32f5c7d1a313cc7d9c7e2af3', 'content_hash': 'e021d216e1688ef59b70dd64d4bdf97b5c0431bd8dd0f8e6919563bb72606e05', 'body_ref': 'backend/server/data/universal_article_body_store/ws_part3_c_main/bodies/uucd-1cff414b32f5c7d1a313cc7d9c7e2af3_cc7d9c7e2af3.txt', 'content_ref': 'backend/server/data/universal_unified_content_documents/ws_part3_c_main/documents/uucd_1cff414b32f5c7d1a313cc7d9c7e2af3.json', 'disposition': 'REUSED_VERIFIED'}
+[PASS] 3.5.3 | UDUC identical version safely reused
+        {'document_id': 'uucd_2c4cff7239f5a32c18a68685b0a0e089', 'content_hash': 'e021d216e1688ef59b70dd64d4bdf97b5c0431bd8dd0f8e6919563bb72606e05', 'body_ref': 'backend/server/data/universal_article_body_store/ws_part3_c_main/bodies/uucd-2c4cff7239f5a32c18a68685b0a0e089_8685b0a0e089.txt', 'content_ref': 'backend/server/data/universal_unified_content_documents/ws_part3_c_main/documents/uucd_2c4cff7239f5a32c18a68685b0a0e089.json', 'disposition': 'REUSED_VERIFIED'}
+
+G. RETAINED CANONICAL RECORD
+[PASS] 3.5.5 | Original verified record retained on retitled retry
+        {'retained_title': 'Nutrition Guide', 'incoming_title': 'Renamed Nutrition Guide', 'document_id': 'uucd_1cff414b32f5c7d1a313cc7d9c7e2af3'}
+
+H. CROSS-SOURCE CONTENT IDENTITY
+[PASS] 3.5.4 | Observe native cross-source retained-record policy
+        {'identical_content_hash': True, 'retained_source_records': 2, 'retained_body_artifacts': 2, 'native_behavior': 'SOURCE_SCOPED_VERSION_IDENTITY', 'global_content_deduplication': 'NOT_ESTABLISHED'}
+
+I. DISTINCT CONTENT AND WORKSPACE
+[PASS] 3.5.3 | Different article content retained independently
+        {'document_id': 'uucd_63be9f6ac4fc8fa6c1ac92a3262c0433', 'content_hash': '34f6de20f9f95a0ff2b9421d6334618bd133446d2b14a2bf120271217f4773d0', 'body_ref': 'backend/server/data/universal_article_body_store/ws_part3_c_main/bodies/uucd-63be9f6ac4fc8fa6c1ac92a3262c0433_92a3262c0433.txt', 'content_ref': 'backend/server/data/universal_unified_content_documents/ws_part3_c_main/documents/uucd_63be9f6ac4fc8fa6c1ac92a3262c0433.json', 'disposition': 'CREATED_VERIFIED'}
+[PASS] 3.5.2 | Equivalent content in another workspace
+        {'document_id': 'uucd_6a6804e5c766a4aee34ae57405904e5d', 'content_hash': 'e021d216e1688ef59b70dd64d4bdf97b5c0431bd8dd0f8e6919563bb72606e05', 'body_ref': 'backend/server/data/universal_article_body_store/ws_part3_c_other/bodies/uucd-6a6804e5c766a4aee34ae57405904e5d_e57405904e5d.txt', 'content_ref': 'backend/server/data/universal_unified_content_documents/ws_part3_c_other/documents/uucd_6a6804e5c766a4aee34ae57405904e5d.json', 'disposition': 'CREATED_VERIFIED'}
+[PASS] 3.5.2 | Workspace-scoped canonical identity
+        {'primary_workspace': 'ws_part3_c_main', 'other_workspace': 'ws_part3_c_other', 'same_content': True, 'independent_records': True}
+
+J. EXACT PHYSICAL BODY COMPLETENESS
+[PASS] 3.6.5 | WUC exact permanent body completeness
+        {'document_id': 'uucd_1cff414b32f5c7d1a313cc7d9c7e2af3', 'characters': 157, 'words': 21, 'exact_utf8_body': True}
+[PASS] 3.6.5 | UDUC exact permanent body completeness
+        {'document_id': 'uucd_2c4cff7239f5a32c18a68685b0a0e089', 'characters': 157, 'words': 21, 'exact_utf8_body': True}
+[PASS] 3.6.5 | DIFFERENT exact permanent body completeness
+        {'document_id': 'uucd_63be9f6ac4fc8fa6c1ac92a3262c0433', 'characters': 208, 'words': 27, 'exact_utf8_body': True}
+[PASS] 3.6.5 | FOREIGN exact permanent body completeness
+        {'document_id': 'uucd_6a6804e5c766a4aee34ae57405904e5d', 'characters': 157, 'words': 21, 'exact_utf8_body': True}
+
+K. BODY SCHEMA AND DOCUMENT BINDING
+[PASS] 3.6.6 | WUC canonical body schema and binding
+        {'payload_schema': 'universal_body_payload_v1', 'binding_status': 'BOUND_AND_VERIFIED'}
+[PASS] 3.6.6 | UDUC canonical body schema and binding
+        {'payload_schema': 'universal_body_payload_v1', 'binding_status': 'BOUND_AND_VERIFIED'}
+
+L. INVALID BODY HANDOFF REJECTION
+[PASS] 3.6.6 | Reject altered_content
+        Body payload content_hash is invalid.
+[PASS] 3.6.6 | Reject missing_body
+        body_payload must be a mapping.
+[PASS] 3.6.6 | Reject wrong_workspace
+        Envelope binding mismatch for field: workspace_id
+[PASS] 3.6.6 | Reject wrong_document
+        Envelope binding mismatch for field: document_id
+[PASS] 3.6.6 | Reject wrong_hash
+        Envelope binding mismatch for field: content_hash
+[PASS] 3.6.6 | Reject wrong_length
+        Envelope binding mismatch for field: body_length
+
+M. PRE/POST DUPLICATE POPULATION
+[PASS] 3.5.6 | Native persistence population reconciliation
+        {'native_persistence_attempts': 7, 'fresh_canonical_versions': 4, 'verified_retries_reused': 3, 'permanent_uucd_records': 4, 'article_body_files': 4, 'unique_source_version_identities': 4, 'main_workspace_records': 3, 'other_workspace_records': 1, 'global_distinct_content_hashes': 2}
+
+FINAL SYNTHETIC ARTIFACT INVENTORY
+{
+  "universal_unified_content_documents/ws_part3_c_other/documents/uucd_6a6804e5c766a4aee34ae57405904e5d.json": {
+    "size": 4103,
+    "mtime_ns": 1797196391686174700,
+    "sha256": "933983172f7b05f82a94ba8e6f3115dd75abec6a0e4629f2f37fafabbb0bd524"
+  },
+  "universal_unified_content_documents/ws_part3_c_main/documents/uucd_1cff414b32f5c7d1a313cc7d9c7e2af3.json": {
+    "size": 4097,
+    "mtime_ns": 1797196391081800800,
+    "sha256": "2c102b4778b29d97c3eb324e301f16f151c5a245e500b5185813e70f6b2039d2"
+  },
+  "universal_unified_content_documents/ws_part3_c_main/documents/uucd_2c4cff7239f5a32c18a68685b0a0e089.json": {
+    "size": 8631,
+    "mtime_ns": 1797196391303879600,
+    "sha256": "cb9a08578adb8431e9c8f1d6b1fe3860df17212841e2cba63b371aff5078966e"
+  },
+  "universal_unified_content_documents/ws_part3_c_main/documents/uucd_63be9f6ac4fc8fa6c1ac92a3262c0433.json": {
+    "size": 4156,
+    "mtime_ns": 1797196391513975100,
+    "sha256": "640f4d77c9d9c2b0e859afb6d78940ff26a0aa2accc833b1e9497461b9720c29"
+  },
+  "universal_article_body_store/ws_part3_c_other/bodies/uucd-6a6804e5c766a4aee34ae57405904e5d_e57405904e5d.txt": {
+    "size": 157,
+    "mtime_ns": 1797196391587662000,
+    "sha256": "e021d216e1688ef59b70dd64d4bdf97b5c0431bd8dd0f8e6919563bb72606e05"
+  },
+  "universal_article_body_store/ws_part3_c_main/bodies/uucd-1cff414b32f5c7d1a313cc7d9c7e2af3_cc7d9c7e2af3.txt": {
+    "size": 157,
+    "mtime_ns": 1797196390927083200,
+    "sha256": "e021d216e1688ef59b70dd64d4bdf97b5c0431bd8dd0f8e6919563bb72606e05"
+  },
+  "universal_article_body_store/ws_part3_c_main/bodies/uucd-2c4cff7239f5a32c18a68685b0a0e089_8685b0a0e089.txt": {
+    "size": 157,
+    "mtime_ns": 1797196391153941300,
+    "sha256": "e021d216e1688ef59b70dd64d4bdf97b5c0431bd8dd0f8e6919563bb72606e05"
+  },
+  "universal_article_body_store/ws_part3_c_main/bodies/uucd-63be9f6ac4fc8fa6c1ac92a3262c0433_92a3262c0433.txt": {
+    "size": 208,
+    "mtime_ns": 1797196391414866700,
+    "sha256": "34f6de20f9f95a0ff2b9421d6334618bd133446d2b14a2bf120271217f4773d0"
+  }
+}
+
+N. SAFETY AND CLEANUP
+[PASS] 3.SAFETY | Temporary synthetic project removed
+[PASS] 3.SAFETY | Live canonical storage inventory unchanged
+[PASS] 3.SAFETY | Inspected application source files unchanged
+[REVIEW] 3.5.7 | Corpus-level deduplication policy reconciliation
+        Native source-version reuse tested separately from corpus-level content deduplication. Review discovered candidate authorities before certifying any global retained-record policy.
+[PASS] 3.6.7 | Canonical article body output qualified
+
+===========================================================================
+PART 3 - BATCH C SUMMARY
+===========================================================================
+[PASS] 3.5.1 | Native authority: resolve_canonical_version_identity_v1
+[PASS] 3.5.2 | Native authority: resolve_physical_canonical_identity_v1
+[PASS] 3.5.2 | Native authority: prepare_version_aware_uucd_envelope_v1
+[PASS] 3.5.3 | Native authority: persist_version_aware_envelope_v1
+[PASS] 3.5.3 | Native authority: find_existing_uploaded_content
+[PASS] 3.6.1 | Native authority: build_transient_uucd_from_wuc_v1
+[PASS] 3.6.1 | Native authority: build_transient_uucd_from_uduc_v1
+[PASS] 3.6.1 | Native authority: write_verified_body_from_envelope_v1
+[PASS] 3.SAFETY | Isolated synthetic project root
+[PASS] 3.SAFETY | Canonical lifecycle storage isolated
+[PASS] 3.6.2 | Complete website article body received
+[PASS] 3.6.3 | Complete uploaded document body received
+[PASS] 3.6.4 | Equivalent WUC and UDUC body selection
+[PASS] 3.5.2 | Website canonical version created
+[PASS] 3.5.2 | Uploaded canonical version created
+[PASS] 3.5.3 | WUC identical version safely reused
+[PASS] 3.5.3 | UDUC identical version safely reused
+[PASS] 3.5.5 | Original verified record retained on retitled retry
+[PASS] 3.5.4 | Observe native cross-source retained-record policy
+[PASS] 3.5.3 | Different article content retained independently
+[PASS] 3.5.2 | Equivalent content in another workspace
+[PASS] 3.5.2 | Workspace-scoped canonical identity
+[PASS] 3.6.5 | WUC exact permanent body completeness
+[PASS] 3.6.5 | UDUC exact permanent body completeness
+[PASS] 3.6.5 | DIFFERENT exact permanent body completeness
+[PASS] 3.6.5 | FOREIGN exact permanent body completeness
+[PASS] 3.6.6 | WUC canonical body schema and binding
+[PASS] 3.6.6 | UDUC canonical body schema and binding
+[PASS] 3.6.6 | Reject altered_content
+[PASS] 3.6.6 | Reject missing_body
+[PASS] 3.6.6 | Reject wrong_workspace
+[PASS] 3.6.6 | Reject wrong_document
+[PASS] 3.6.6 | Reject wrong_hash
+[PASS] 3.6.6 | Reject wrong_length
+[PASS] 3.5.6 | Native persistence population reconciliation
+[PASS] 3.SAFETY | Temporary synthetic project removed
+[PASS] 3.SAFETY | Live canonical storage inventory unchanged
+[PASS] 3.SAFETY | Inspected application source files unchanged
+[REVIEW] 3.5.7 | Corpus-level deduplication policy reconciliation
+        Native source-version reuse tested separately from corpus-level content deduplication. Review discovered candidate authorities before certifying any global retained-record policy.
+[PASS] 3.6.7 | Canonical article body output qualified
+
+PASS: 39
+FAIL: 0
+REVIEW: 1
+DEDUPLICATION CANDIDATES: 0
+DECISION: NATIVE_DEDUP_AND_BODY_PASS_POLICY_REVIEW_REQUIRED
+APPLICATION SOURCE PATCHES: NONE
+LIVE CUSTOMER STORAGE MODIFIED: NO
+SYNTHETIC STORAGE: REMOVED
+RUNTIME REGISTRATION: NONE
+RUNTIME INTEGRATION: NONE
+PRODUCTION ACTIVATION: NO-GO

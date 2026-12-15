@@ -587,11 +587,25 @@ def _find_existing_orchestration_job_by_idempotency_key_v1(
             else {}
         )
 
+        submission_metadata = metadata.get(
+            "universal_runtime_submission"
+        )
+
+        canonical_snapshot = (
+            submission_metadata.get("canonical_job")
+            if isinstance(submission_metadata, Mapping)
+            else None
+        )
+
+        canonical_idempotency_key = (
+            canonical_snapshot.get("idempotency_key")
+            if isinstance(canonical_snapshot, Mapping)
+            else None
+        )
+
         if (
-            metadata.get(
-                "idempotency_key"
-            )
-            != idempotency_key
+            canonical_idempotency_key != idempotency_key
+            and metadata.get("idempotency_key") != idempotency_key
         ):
             continue
 
@@ -682,10 +696,16 @@ def handoff_persisted_uucd_to_runtime_v1(
             else {}
         )
 
-        existing_canonical_job = (
+        existing_submission_metadata = (
             existing_metadata.get(
-                "canonical_universal_job"
+                "universal_runtime_submission"
             )
+        )
+
+        existing_canonical_job = (
+            existing_submission_metadata.get("canonical_job")
+            if isinstance(existing_submission_metadata, Mapping)
+            else None
         )
 
         if not isinstance(
@@ -694,7 +714,7 @@ def handoff_persisted_uucd_to_runtime_v1(
         ):
             raise UUCDRuntimeHandoffPersistenceError(
                 "Existing idempotent orchestration job does not "
-                "contain canonical_universal_job metadata."
+                "contain canonical submission metadata."
             )
 
         existing_job_id = (
@@ -836,7 +856,7 @@ def handoff_persisted_uucd_to_runtime_v1(
         user_id=user_id,
         product_id=product_id,
         pipeline=UUCD_RUNTIME_PIPELINE,
-        stage=UUCD_RUNTIME_STAGE,
+        stage="lifecycle_eligibility",
         payload_reference=validated[
             "content_ref"
         ],
@@ -974,7 +994,7 @@ def handoff_persisted_uucd_to_runtime_v1(
             UUCD_RUNTIME_PIPELINE,
 
         "stage":
-            UUCD_RUNTIME_STAGE,
+            canonical_job["stage"],
 
         "payload_reference":
             validated[

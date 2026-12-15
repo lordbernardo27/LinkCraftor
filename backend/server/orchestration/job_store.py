@@ -4,7 +4,7 @@ import json
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 from uuid import uuid4
 
 from .models import (
@@ -689,7 +689,7 @@ def list_job_events(job_id: str) -> List[Dict[str, Any]]:
 
 
 @_job_store_transaction
-def reconcile_completed_job_events_v1() -> Dict[str, Any]:
+def reconcile_completed_job_events_v1(*, allowed_job_ids: frozenset[str]) -> Dict[str, Any]:
     """Repair missing completion events without altering job state.
 
     Only jobs containing the canonical B-G2 recovery receipt
@@ -697,6 +697,19 @@ def reconcile_completed_job_events_v1() -> Dict[str, Any]:
     The canonical job store remains authoritative.
     """
     # LC_B_G2_STARTUP_EVENT_RECONCILIATION_V1
+    # LC_C11_SCOPED_COMPLETION_RECONCILIATION_V1
+    if (
+        not isinstance(allowed_job_ids, frozenset)
+        or not allowed_job_ids
+        or not all(
+            isinstance(job_id, str) and bool(job_id.strip())
+            for job_id in allowed_job_ids
+        )
+    ):
+        raise PermissionError(
+            'Authorized nonempty allowed_job_ids required for reconciliation'
+        )
+
     jobs = load_jobs()
     if not isinstance(jobs, Mapping):
         raise ValueError("Canonical job store is not a mapping")
@@ -709,6 +722,8 @@ def reconcile_completed_job_events_v1() -> Dict[str, Any]:
     }
 
     for job_id in sorted(jobs):
+        if job_id not in allowed_job_ids:
+            continue
         job = jobs[job_id]
 
         if getattr(job, "status", None) != JOB_STATUS_COMPLETED:

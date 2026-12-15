@@ -1,0 +1,731 @@
+========================================================================
+PART 3 - CORRECTION A3.1
+CANONICAL CORPUS CONSUMER CONNECTION
+========================================================================
+[PASS] A2 installation and qualification preserved
+
+WORKSPACE POPULATION CONSUMERS: 3
+
+------------------------------------------------------------------------
+FILE: backend/server/stores/persisted_uucd_source_governance_v1.py
+FUNCTION: govern_persisted_uucd_source_v1
+SIGNATURE: persisted_uucd_record: Mapping[str, Any], *, authorized_by: str='system'
+CALLS: ["(existing.get('metadata') if isinstance(existing.get('metadata'), Mapping) else {}).get", 'PersistedUUCDSourceGovernanceError', '_matching_version', '_plan_source_version_registration_v1', '_require_string', '_source_key', '_verified_initial_semantic_continuation_v1', 'any', 'authorize_semantic_processing', 'authorize_source', 'bool', 'desired_metadata.items', 'dict', 'existing.get', 'handoff.get', 'isinstance', 'load_lifecycle_control', 'persisted_uucd_record.get', 'persistence.get', 'register_or_update_source', 'registry.get', "registry.get('sources', {}).get", 'resolve_source_version_v1', 'source.get', 'str', "str(persisted_uucd_record.get('source_name') or persisted_uucd_record.get('title') or source_id).strip", 'update_source_version', 'version_result.get']
+SOURCE:
+def govern_persisted_uucd_source_v1(persisted_uucd_record: Mapping[str, Any], *, authorized_by: str='system') -> dict[str, Any]:
+    """
+    Register and authorize one PERSISTED_AND_VERIFIED UUCD source.
+
+    Repeated processing of the same document_id + content_hash reuses
+    the existing source version instead of appending a duplicate version.
+    """
+    if not isinstance(persisted_uucd_record, Mapping):
+        raise PersistedUUCDSourceGovernanceError('persisted_uucd_record must be a mapping.')
+    if persisted_uucd_record.get('schema_version') != 'universal_unified_content_document_v2':
+        raise PersistedUUCDSourceGovernanceError('Unsupported persisted UUCD schema.')
+    if persisted_uucd_record.get('body_status') != 'STORED_AND_VERIFIED':
+        raise PersistedUUCDSourceGovernanceError('UUCD body is not STORED_AND_VERIFIED.')
+    persistence = persisted_uucd_record.get('persistence')
+    if not isinstance(persistence, Mapping):
+        raise PersistedUUCDSourceGovernanceError('UUCD persistence evidence is missing.')
+    if persistence.get('persistence_status') != 'PERSISTED_AND_VERIFIED':
+        raise PersistedUUCDSourceGovernanceError('UUCD is not PERSISTED_AND_VERIFIED.')
+    if persistence.get('content_body_stored_here') is not False:
+        raise PersistedUUCDSourceGovernanceError('Persisted UUCD must remain bodyless.')
+    handoff = persisted_uucd_record.get('handoff')
+    if not isinstance(handoff, Mapping) or handoff.get('uucd_persisted') is not True or handoff.get('body_store_verified') is not True:
+        raise PersistedUUCDSourceGovernanceError('Persisted UUCD handoff evidence is incomplete.')
+    workspace_id = _require_string(persisted_uucd_record, 'workspace_id')
+    source_type = _require_string(persisted_uucd_record, 'source_type')
+    source_id = _require_string(persisted_uucd_record, 'source_id')
+    document_id = _require_string(persisted_uucd_record, 'document_id')
+    content_hash = _require_string(persisted_uucd_record, 'content_hash')
+    content_ref = _require_string(persisted_uucd_record, 'content_ref')
+    body_ref = _require_string(persisted_uucd_record, 'body_ref')
+    source_name = str(persisted_uucd_record.get('source_name') or persisted_uucd_record.get('title') or source_id).strip()
+    key = _source_key(source_type, source_id)
+    desired_metadata = {'content_ref': content_ref, 'body_ref': body_ref, 'content_hash': content_hash, 'registration_basis': 'persisted_and_verified_uucd'}
+    registry = load_lifecycle_control(workspace_id)
+    existing = registry.get('sources', {}).get(key)
+    if existing is not None:
+        if not isinstance(existing, Mapping):
+            raise PersistedUUCDSourceGovernanceError('Invalid existing lifecycle record.')
+        if existing.get('status') != 'active' or existing.get('physical_delete_pending_explicit_purge') is True:
+            raise PersistedUUCDSourceGovernanceError('Individual governance cannot reactivate inactive source.')
+        established = bool(existing.get('versions') or existing.get('latest_snapshot_id') or existing.get('latest_asset_version_id') or (existing.get('version_status') == 'VERSION_REGISTRY_ALIGNED'))
+        initial_semantic_resume = (
+            _verified_initial_semantic_continuation_v1(
+                registry, existing,
+                persisted_uucd_record, desired_metadata
+            )
+        )
+        for permission in ('workspace_authorized', 'semantic_processing_authorized', 'active_semantic_processing'):
+            if (
+                (permission in existing or established)
+                and existing.get(permission) is not True
+                and not (
+                    initial_semantic_resume
+                    and permission in (
+                        'semantic_processing_authorized',
+                        'active_semantic_processing',
+                    )
+                    and permission not in existing
+                )
+            ):
+                raise PersistedUUCDSourceGovernanceError('Individual governance cannot override permission: ' + permission)
+        for permission in ('authorization_status', 'semantic_authorization_status'):
+            if (
+                (permission in existing or established)
+                and existing.get(permission) != 'AUTHORIZED'
+                and not (
+                    initial_semantic_resume
+                    and permission == 'semantic_authorization_status'
+                    and permission not in existing
+                )
+            ):
+                raise PersistedUUCDSourceGovernanceError('Individual governance cannot override status: ' + permission)
+        existing_version = _matching_version(existing, document_id=document_id, content_hash=content_hash)
+        if existing_version is None:
+            if ('sync_allowed' in existing or established) and existing.get('sync_allowed') is not True:
+                raise PersistedUUCDSourceGovernanceError('Individual governance cannot override synchronization denial.')
+    from backend.server.stores.source_lifecycle_control import _plan_source_version_registration_v1
+    try:
+        version_plan = _plan_source_version_registration_v1(registry=registry, source_type=source_type, source_id=source_id, document_ids=[document_id], content_hash=content_hash)
+    except ValueError as exc:
+        raise PersistedUUCDSourceGovernanceError(str(exc)) from exc
+    historical_reuse = version_plan['action'] == 'REUSED' and version_plan['version_role'] == 'HISTORICAL'
+    registration_action = 'REUSED'
+    registration_needed = not historical_reuse and (not isinstance(existing, Mapping) or existing.get('status') != 'active' or document_id not in (existing.get('document_ids') if isinstance(existing.get('document_ids'), list) else []) or any(((existing.get('metadata') if isinstance(existing.get('metadata'), Mapping) else {}).get(metadata_key) != metadata_value for metadata_key, metadata_value in desired_metadata.items())))
+    if registration_needed:
+        register_or_update_source(workspace_id=workspace_id, source_type=source_type, source_id=source_id, source_name=source_name, document_ids=[document_id], metadata=desired_metadata)
+        registration_action = 'REGISTERED_OR_UPDATED'
+    registry = load_lifecycle_control(workspace_id)
+    source = registry.get('sources', {}).get(key)
+    if not isinstance(source, Mapping):
+        raise PersistedUUCDSourceGovernanceError('Source registration did not produce a lifecycle record.')
+    authorization_action = 'REUSED'
+    if source.get('authorization_status') != 'AUTHORIZED' or source.get('workspace_authorized') is not True:
+        authorize_source(workspace_id=workspace_id, source_type=source_type, source_id=source_id, authorization_basis='persisted_uucd_workspace_identity_verified', authorized_by=authorized_by, reason='Canonical persisted UUCD source governance handoff.')
+        authorization_action = 'AUTHORIZED'
+    registry = load_lifecycle_control(workspace_id)
+    source = registry.get('sources', {}).get(key)
+    if not isinstance(source, Mapping):
+        raise PersistedUUCDSourceGovernanceError('Authorized source record is unavailable.')
+    matching_version = _matching_version(source, document_id=document_id, content_hash=content_hash)
+    version_action = 'REUSED'
+    if matching_version is None:
+        version_result = update_source_version(workspace_id=workspace_id, source_type=source_type, source_id=source_id, document_ids=[document_id], content_hash=content_hash, reason='Canonical persisted UUCD version alignment.')
+        matching_version = version_result.get('version')
+        version_action = 'VERSION_REGISTERED'
+    registry = load_lifecycle_control(workspace_id)
+    source = registry.get('sources', {}).get(key)
+    if not isinstance(source, Mapping):
+        raise PersistedUUCDSourceGovernanceError('Version-aligned source record is unavailable.')
+    semantic_action = 'REUSED'
+    if source.get('semantic_processing_authorized') is not True or source.get('semantic_authorization_status') != 'AUTHORIZED' or source.get('active_semantic_processing') is not True:
+        authorize_semantic_processing(workspace_id=workspace_id, source_type=source_type, source_id=source_id, authorized_by=authorized_by, reason='Canonical persisted UUCD semantic authorization.')
+        semantic_action = 'SEMANTIC_PROCESSING_AUTHORIZED'
+    registry = load_lifecycle_control(workspace_id)
+    source = registry.get('sources', {}).get(key)
+    if not isinstance(source, Mapping):
+        raise PersistedUUCDSourceGovernanceError('Final governed source record is unavailable.')
+    from backend.server.stores.source_lifecycle_control import resolve_source_version_v1
+    try:
+        resolved_version = resolve_source_version_v1(dict(source), document_id=document_id, content_hash=content_hash)
+    except ValueError as exc:
+        raise PersistedUUCDSourceGovernanceError(str(exc)) from exc
+    if resolved_version['matched'] is not True:
+        raise PersistedUUCDSourceGovernanceError('Final governed document version unavailable.')
+    matching_version = resolved_version['version']
+    return {'schema_version': 'persisted_uucd_source_governance_result_v1', 'governance_version': PERSISTED_UUCD_SOURCE_GOVERNANCE_VERSION, 'status': 'SOURCE_GOVERNANCE_COMPLETE', 'workspace_id': workspace_id, 'source_key': key, 'source_type': source_type, 'source_id': source_id, 'document_id': document_id, 'content_hash': content_hash, 'registration_action': registration_action, 'authorization_action': authorization_action, 'version_action': version_action, 'semantic_authorization_action': semantic_action, 'snapshot_id': matching_version['snapshot_id'], 'asset_version_id': matching_version['asset_version_id'], 'version_status': source.get('version_status'), 'workspace_authorized': source.get('workspace_authorized'), 'semantic_processing_authorized': source.get('semantic_processing_authorized'), 'next_stage': 'semantic_readiness_gate', 'version_role': resolved_version['version_role'], 'is_current_version': resolved_version['version_role'] == 'CURRENT'}
+
+------------------------------------------------------------------------
+FILE: backend/server/stores/persisted_uucd_source_governance_v1.py
+FUNCTION: backfill_persisted_uucd_sources_v1
+SIGNATURE: persisted_uucd_records: list[Mapping[str, Any]], *, workspace_id: str, source_type: str='website', authorized_by: str='system'
+CALLS: ['PersistedUUCDSourceGovernanceError', '_inspect_source_version_registry_v1', '_matching_version', '_now_iso', '_plan_source_version_registration_v1', '_record_event', '_require_string', '_source_key', 'any', 'bool', 'current.get', 'desired_metadata.items', 'dict', 'existing.get', 'existing_metadata.get', 'governed_sources.append', 'handoff.get', 'isinstance', 'len', 'load_lifecycle_control', 'persistence.get', 'record.get', 'registry.setdefault', 'save_lifecycle_control', 'seen_document_ids.add', 'seen_source_keys.add', 'set', 'sorted', 'source.get', 'source.setdefault', 'sources.get', 'str', "str(record.get('source_name') or record.get('title') or source_id).strip", "str(source_type or '').strip", "str(workspace_id or '').strip", 'versions.append']
+SOURCE:
+def backfill_persisted_uucd_sources_v1(persisted_uucd_records: list[Mapping[str, Any]], *, workspace_id: str, source_type: str='website', authorized_by: str='system') -> dict[str, Any]:
+    """
+    Transactionally govern a legacy corpus of already-persisted UUCD records.
+
+    The lifecycle registry is loaded once, mutated in memory, and saved once.
+    Existing equivalent governance state is reused without duplicate versions
+    or duplicate governance events.
+    """
+    normalized_workspace_id = str(workspace_id or '').strip()
+    normalized_source_type = str(source_type or '').strip()
+    if not normalized_workspace_id:
+        raise PersistedUUCDSourceGovernanceError('workspace_id is required.')
+    if not normalized_source_type:
+        raise PersistedUUCDSourceGovernanceError('source_type is required.')
+    if not isinstance(persisted_uucd_records, list):
+        raise PersistedUUCDSourceGovernanceError('persisted_uucd_records must be a list.')
+    registry = load_lifecycle_control(normalized_workspace_id)
+    sources = registry.setdefault('sources', {})
+    if not isinstance(sources, dict):
+        raise PersistedUUCDSourceGovernanceError('Lifecycle sources registry is invalid.')
+    seen_source_keys: set[str] = set()
+    seen_document_ids: set[str] = set()
+    counts = {'input_records': 0, 'registered_or_updated': 0, 'registration_reused': 0, 'authorized': 0, 'authorization_reused': 0, 'versions_registered': 0, 'versions_reused': 0, 'semantic_authorized': 0, 'semantic_authorization_reused': 0}
+    governed_sources: list[dict[str, Any]] = []
+    for record in persisted_uucd_records:
+        counts['input_records'] += 1
+        if not isinstance(record, Mapping):
+            raise PersistedUUCDSourceGovernanceError('Every backfill record must be a mapping.')
+        if record.get('schema_version') != 'universal_unified_content_document_v2':
+            raise PersistedUUCDSourceGovernanceError('Backfill encountered unsupported UUCD schema.')
+        if record.get('body_status') != 'STORED_AND_VERIFIED':
+            raise PersistedUUCDSourceGovernanceError('Backfill encountered unverified Body Store state.')
+        persistence = record.get('persistence')
+        if not isinstance(persistence, Mapping) or persistence.get('persistence_status') != 'PERSISTED_AND_VERIFIED' or persistence.get('content_body_stored_here') is not False:
+            raise PersistedUUCDSourceGovernanceError('Backfill encountered invalid persistence state.')
+        handoff = record.get('handoff')
+        if not isinstance(handoff, Mapping) or handoff.get('uucd_persisted') is not True or handoff.get('body_store_verified') is not True:
+            raise PersistedUUCDSourceGovernanceError('Backfill encountered invalid handoff evidence.')
+        record_workspace_id = _require_string(record, 'workspace_id')
+        record_source_type = _require_string(record, 'source_type')
+        source_id = _require_string(record, 'source_id')
+        document_id = _require_string(record, 'document_id')
+        content_hash = _require_string(record, 'content_hash')
+        content_ref = _require_string(record, 'content_ref')
+        body_ref = _require_string(record, 'body_ref')
+        if record_workspace_id != normalized_workspace_id:
+            raise PersistedUUCDSourceGovernanceError('Backfill workspace identity mismatch.')
+        if record_source_type != normalized_source_type:
+            raise PersistedUUCDSourceGovernanceError('Backfill source_type mismatch.')
+        key = _source_key(record_source_type, source_id)
+        if key in seen_source_keys:
+            raise PersistedUUCDSourceGovernanceError(f'Duplicate source identity in backfill: {key}')
+        if document_id in seen_document_ids:
+            raise PersistedUUCDSourceGovernanceError('Duplicate document_id in backfill: ' + document_id)
+        seen_source_keys.add(key)
+        seen_document_ids.add(document_id)
+        source_name = str(record.get('source_name') or record.get('title') or source_id).strip()
+        desired_metadata = {'content_ref': content_ref, 'body_ref': body_ref, 'content_hash': content_hash, 'registration_basis': 'persisted_and_verified_uucd'}
+        existing = sources.get(key)
+        if existing is not None:
+            if not isinstance(existing, dict):
+                raise PersistedUUCDSourceGovernanceError('Invalid existing source record.')
+            if existing.get('status') != 'active' or existing.get('physical_delete_pending_explicit_purge') is True:
+                raise PersistedUUCDSourceGovernanceError('Backfill cannot reactivate an inactive source.')
+            established = bool(existing.get('versions') or existing.get('latest_snapshot_id') or existing.get('latest_asset_version_id') or (existing.get('version_status') == 'VERSION_REGISTRY_ALIGNED'))
+            for permission in ('sync_allowed', 'active_semantic_processing', 'workspace_authorized', 'semantic_processing_authorized'):
+                if (permission in existing or established) and existing.get(permission) is not True:
+                    raise PersistedUUCDSourceGovernanceError('Backfill cannot override lifecycle permission: ' + permission)
+            for permission in ('authorization_status', 'semantic_authorization_status'):
+                if (permission in existing or established) and existing.get(permission) != 'AUTHORIZED':
+                    raise PersistedUUCDSourceGovernanceError('Backfill cannot override lifecycle status: ' + permission)
+        from backend.server.stores.source_lifecycle_control import _plan_source_version_registration_v1
+        try:
+            version_plan = _plan_source_version_registration_v1(registry=registry, source_type=record_source_type, source_id=source_id, document_ids=[document_id], content_hash=content_hash)
+        except ValueError as exc:
+            raise PersistedUUCDSourceGovernanceError(str(exc)) from exc
+        historical_reuse = version_plan['action'] == 'REUSED' and version_plan['version_role'] == 'HISTORICAL'
+        existing_metadata = existing.get('metadata') if isinstance(existing, Mapping) and isinstance(existing.get('metadata'), Mapping) else {}
+        existing_document_ids = existing.get('document_ids') if isinstance(existing, Mapping) and isinstance(existing.get('document_ids'), list) else []
+        registration_needed = not historical_reuse and (not isinstance(existing, Mapping) or existing.get('status') != 'active' or document_id not in existing_document_ids or any((existing_metadata.get(metadata_key) != metadata_value for metadata_key, metadata_value in desired_metadata.items())))
+        if registration_needed:
+            now = _now_iso()
+            current = dict(existing) if isinstance(existing, Mapping) else {}
+            current_document_ids = current.get('document_ids') if isinstance(current.get('document_ids'), list) else []
+            current_metadata = current.get('metadata') if isinstance(current.get('metadata'), Mapping) else {}
+            source = {**current, 'source_key': key, 'source_type': record_source_type, 'source_id': source_id, 'source_name': source_name or current.get('source_name', ''), 'status': 'active', 'document_ids': sorted(set(current_document_ids + [document_id])), 'metadata': {**current_metadata, **desired_metadata}, 'updated_at': now}
+            source.setdefault('created_at', now)
+            sources[key] = source
+            _record_event(registry, event_type='source_registered_or_updated', source_type=record_source_type, source_id=source_id, document_ids=[document_id], metadata=desired_metadata)
+            counts['registered_or_updated'] += 1
+        else:
+            source = existing
+            counts['registration_reused'] += 1
+        if not isinstance(source, dict):
+            raise PersistedUUCDSourceGovernanceError('Backfill source registration failed.')
+        if source.get('authorization_status') != 'AUTHORIZED' or source.get('workspace_authorized') is not True:
+            now = _now_iso()
+            source['authorization_status'] = 'AUTHORIZED'
+            source['workspace_authorized'] = True
+            source['authorization_basis'] = 'persisted_uucd_workspace_identity_verified'
+            source['authorized_by'] = str(authorized_by or 'system')
+            source['authorized_at'] = now
+            source['updated_at'] = now
+            _record_event(registry, event_type='source_authorized', source_type=record_source_type, source_id=source_id, document_ids=source.get('document_ids', []), reason='Canonical persisted UUCD source governance backfill.', metadata={'authorization_status': 'AUTHORIZED', 'workspace_authorized': True, 'authorization_basis': source['authorization_basis'], 'authorized_by': source['authorized_by']})
+            counts['authorized'] += 1
+        else:
+            counts['authorization_reused'] += 1
+        matching_version = _matching_version(source, document_id=document_id, content_hash=content_hash)
+        if matching_version is None:
+            now = _now_iso()
+            version_record = version_plan['version']
+            versions = source.setdefault('versions', [])
+            if not isinstance(versions, list):
+                raise PersistedUUCDSourceGovernanceError('Source versions registry is invalid.')
+            versions.append(version_record)
+            source['status'] = 'active'
+            source['sync_allowed'] = True
+            source['latest_snapshot_id'] = version_record['snapshot_id']
+            source['latest_asset_version_id'] = version_record['asset_version_id']
+            source['version_status'] = 'VERSION_REGISTRY_ALIGNED'
+            source['updated_at'] = now
+            _record_event(registry, event_type='source_updated', source_type=record_source_type, source_id=source_id, document_ids=[document_id], reason='Canonical persisted UUCD version backfill.', metadata=version_record)
+            matching_version = version_record
+            counts['versions_registered'] += 1
+            from backend.server.stores.source_lifecycle_control import _inspect_source_version_registry_v1
+            _inspect_source_version_registry_v1(source)
+        else:
+            counts['versions_reused'] += 1
+        if source.get('semantic_processing_authorized') is not True or source.get('semantic_authorization_status') != 'AUTHORIZED' or source.get('active_semantic_processing') is not True:
+            now = _now_iso()
+            source['active_semantic_processing'] = True
+            source['semantic_processing_authorized'] = True
+            source['semantic_authorization_status'] = 'AUTHORIZED'
+            source['semantic_authorized_by'] = str(authorized_by or 'system')
+            source['semantic_authorized_at'] = now
+            source['updated_at'] = now
+            _record_event(registry, event_type='semantic_processing_authorized', source_type=record_source_type, source_id=source_id, document_ids=source.get('document_ids', []), reason='Canonical persisted UUCD semantic authorization backfill.', metadata={'semantic_processing_authorized': True, 'semantic_authorization_status': 'AUTHORIZED', 'authorized_by': source['semantic_authorized_by']})
+            counts['semantic_authorized'] += 1
+        else:
+            counts['semantic_authorization_reused'] += 1
+        governed_sources.append({'source_key': key, 'document_id': document_id, 'content_hash': content_hash, 'snapshot_id': matching_version['snapshot_id'], 'asset_version_id': matching_version['asset_version_id'], 'version_role': version_plan['version_role']})
+    save_path = save_lifecycle_control(normalized_workspace_id, registry)
+    return {'schema_version': 'persisted_uucd_source_governance_backfill_result_v1', 'governance_version': PERSISTED_UUCD_SOURCE_GOVERNANCE_VERSION, 'status': 'SOURCE_GOVERNANCE_BACKFILL_COMPLETE', 'workspace_id': normalized_workspace_id, 'source_type': normalized_source_type, 'counts': counts, 'governed_source_count': len(governed_sources), 'registry_path': str(save_path), 'saved_once': True, 'next_stage': 'semantic_readiness_gate'}
+
+------------------------------------------------------------------------
+FILE: backend/server/stores/persisted_uucd_source_governance_v1.py
+FUNCTION: _verified_initial_semantic_continuation_v1
+SIGNATURE: registry, existing, persisted_record, desired_metadata
+CALLS: ['_source_key', 'any', 'authorization.get', 'authorization_metadata.get', 'dict', 'event.get', 'existing.get', 'isinstance', 'len', 'registration.get', 'registry.get', 'resolve_source_version_v1', 'resolved.get', 'version.get', 'version_event.get']
+SOURCE:
+def _verified_initial_semantic_continuation_v1(
+    registry, existing, persisted_record, desired_metadata
+):
+    """Recognize only verified unfinished initial governance.
+
+    Missing permission fields alone never authorize continuation.
+    Explicit denials, prior authorization and conflicting events
+    remain prohibited.
+    """
+
+    if not isinstance(existing, Mapping):
+        return False
+
+    if existing.get("status") != "active":
+        return False
+
+    if existing.get(
+        "physical_delete_pending_explicit_purge", False
+    ) is not False:
+        return False
+
+    if existing.get("workspace_authorized") is not True:
+        return False
+
+    if existing.get("authorization_status") != "AUTHORIZED":
+        return False
+
+    if existing.get("sync_allowed") is not True:
+        return False
+
+    if existing.get("authorization_basis") != (
+        "persisted_uucd_workspace_identity_verified"
+    ):
+        return False
+
+    semantic_fields = (
+        "semantic_processing_authorized",
+        "active_semantic_processing",
+        "semantic_authorization_status",
+        "semantic_authorized_by",
+        "semantic_authorized_at",
+    )
+
+    if any(key in existing for key in semantic_fields):
+        return False
+
+    workspace = persisted_record["workspace_id"]
+    source_type = persisted_record["source_type"]
+    source_id = persisted_record["source_id"]
+    document_id = persisted_record["document_id"]
+    digest = persisted_record["content_hash"]
+
+    if registry.get("workspace_id") != workspace:
+        return False
+
+    if source_type != "uploaded_document":
+        return False
+
+    if (
+        existing.get("source_type") != source_type
+        or existing.get("source_id") != source_id
+        or existing.get("source_key")
+        != _source_key(source_type, source_id)
+        or existing.get("document_ids") != [document_id]
+        or existing.get("metadata") != desired_metadata
+    ):
+        return False
+
+    versions = existing.get("versions")
+
+    if not isinstance(versions, list) or len(versions) != 1:
+        return False
+
+    from backend.server.stores.source_lifecycle_control import (
+        resolve_source_version_v1,
+    )
+
+    try:
+        resolved = resolve_source_version_v1(
+            dict(existing),
+            document_id=document_id,
+            content_hash=digest,
+        )
+    except (ValueError, TypeError):
+        return False
+
+    if (
+        resolved.get("matched") is not True
+        or resolved.get("version_role") != "CURRENT"
+    ):
+        return False
+
+    version = resolved["version"]
+
+    if version.get("document_ids") != [document_id]:
+        return False
+
+    events = registry.get("events")
+
+    if not isinstance(events, list):
+        return False
+
+    if any(not isinstance(event, dict) for event in events):
+        return False
+
+    relevant = [
+        event for event in events
+        if event.get("source_type") == source_type
+        and event.get("source_id") == source_id
+    ]
+
+    if [event.get("event_type") for event in relevant] != [
+        "source_registered_or_updated",
+        "source_authorized",
+        "source_updated",
+    ]:
+        return False
+
+    if any(
+        event.get("document_ids") != [document_id]
+        for event in relevant
+    ):
+        return False
+
+    if len({
+        event.get("event_id") for event in relevant
+    }) != 3:
+        return False
+
+    registration, authorization, version_event = relevant
+
+    if registration.get("metadata") != desired_metadata:
+        return False
+
+    if version_event.get("metadata") != version:
+        return False
+
+    authorization_metadata = authorization.get("metadata")
+
+    if not isinstance(authorization_metadata, Mapping):
+        return False
+
+    if (
+        authorization_metadata.get("workspace_authorized") is not True
+        or authorization_metadata.get("authorization_status")
+        != "AUTHORIZED"
+        or authorization_metadata.get("authorization_basis")
+        != existing.get("authorization_basis")
+        or authorization_metadata.get("authorized_by")
+        != existing.get("authorized_by")
+    ):
+        return False
+
+    return True
+[PASS] Workspace population consumers inspected
+
+POTENTIAL DIRECT CALLERS: 3
+
+CALLER FILE: backend/server/pipelines/upload_document/upload_recovery_executor.py
+CALLER FUNCTION: recover_upload_governance_v1
+MATCHED CALLS: [{'call': 'govern_persisted_uucd_source_v1', 'line': 175}]
+
+CALLER FILE: backend/server/pipelines/upload_document/uploaded_document_uucd_convergence_v1.py
+CALLER FUNCTION: converge_uploaded_document_uucd_v1
+MATCHED CALLS: [{'call': 'govern_persisted_uucd_source_v1', 'line': 150}]
+
+CALLER FILE: backend/server/stores/persisted_uucd_source_governance_v1.py
+CALLER FUNCTION: govern_persisted_uucd_source_v1
+MATCHED CALLS: [{'call': '_verified_initial_semantic_continuation_v1', 'line': 142}]
+[PASS] Existing consumer call relationships captured
+
+CANONICAL INDIVIDUAL READER
+def read_semantic_ready_article_v1(
+    persisted_uucd_record: Mapping[str, Any],
+    *,
+    project_root: str | Path,
+) -> dict[str, Any]:
+    """Read one semantically eligible canonical article."""
+
+    if not isinstance(persisted_uucd_record, Mapping):
+        raise SemanticIntelligenceRuntimeReaderError(
+            "persisted_uucd_record must be a mapping."
+        )
+
+    if (
+        persisted_uucd_record.get("schema_version")
+        != "universal_unified_content_document_v2"
+    ):
+        raise SemanticIntelligenceRuntimeReaderError(
+            "Unsupported or non-canonical persisted UUCD schema."
+        )
+
+    if persisted_uucd_record.get("body_status") != "STORED_AND_VERIFIED":
+        raise SemanticIntelligenceRuntimeReaderError(
+            "Persisted UUCD body_status must be STORED_AND_VERIFIED."
+        )
+
+    persistence = persisted_uucd_record.get("persistence")
+
+    if not isinstance(persistence, Mapping):
+        raise SemanticIntelligenceRuntimeReaderError(
+            "Persisted UUCD is missing canonical persistence evidence."
+        )
+
+    if (
+        persistence.get("persistence_status")
+        != "PERSISTED_AND_VERIFIED"
+    ):
+        raise SemanticIntelligenceRuntimeReaderError(
+            "Persisted UUCD must be PERSISTED_AND_VERIFIED."
+        )
+
+    if persistence.get("content_body_stored_here") is not False:
+        raise SemanticIntelligenceRuntimeReaderError(
+            "Persisted UUCD violates the bodyless persistence contract."
+        )
+
+    if "content_body" in persisted_uucd_record:
+        raise SemanticIntelligenceRuntimeReaderError(
+            "Persisted UUCD must not contain content_body."
+        )
+
+    workspace_id = _require_text(
+        persisted_uucd_record.get("workspace_id"),
+        field_name="persisted_uucd_record.workspace_id",
+    )
+    source_type = _require_text(
+        persisted_uucd_record.get("source_type"),
+        field_name="persisted_uucd_record.source_type",
+    )
+    source_id = _require_text(
+        persisted_uucd_record.get("source_id"),
+        field_name="persisted_uucd_record.source_id",
+    )
+    document_id = _require_text(
+        persisted_uucd_record.get("document_id"),
+        field_name="persisted_uucd_record.document_id",
+    )
+    content_hash = _require_text(
+        persisted_uucd_record.get("content_hash"),
+        field_name="persisted_uucd_record.content_hash",
+    )
+    body_ref = _require_text(
+        persisted_uucd_record.get("body_ref"),
+        field_name="persisted_uucd_record.body_ref",
+    )
+
+    readiness = evaluate_source_semantic_readiness(
+        workspace_id=workspace_id,
+        source_type=source_type,
+        source_id=source_id,
+        document_id=document_id,
+        content_hash=content_hash,
+    )
+
+    if (
+        readiness.get("eligible") is not True
+        or readiness.get("readiness_status") != "READY"
+    ):
+        reasons = readiness.get("reasons") or []
+        raise SemanticReadinessBlockedError(
+            "Semantic Readiness Gate blocked article: "
+            + ", ".join(str(reason) for reason in reasons)
+        )
+
+    from backend.server.universal_unified_content_document.uucd_persistence_v1 import (
+        verify_persisted_record_integrity_v1,
+        UUCDPersistenceError,
+    )
+
+    try:
+        verify_persisted_record_integrity_v1(persisted_uucd_record)
+    except UUCDPersistenceError as exc:
+        raise SemanticIntelligenceRuntimeReaderError(
+            "Canonical persistence integrity verification failed: " + str(exc)
+        ) from exc
+
+    expected_body_length = persisted_uucd_record.get(
+        "body_length"
+    )
+    expected_body_word_count = persisted_uucd_record.get(
+        "body_word_count"
+    )
+
+    body_verification = verify_body(
+        project_root=project_root,
+        workspace_id=workspace_id,
+        body_ref=body_ref,
+        expected_content_hash=content_hash,
+        expected_body_length=expected_body_length,
+        expected_body_word_count=expected_body_word_count,
+        return_verified_snapshot=True,
+    )
+
+    if body_verification.get("verification_status") != "VERIFIED":
+        raise SemanticBodyVerificationError(
+            "Canonical body did not return VERIFIED status."
+        )
+
+    # Consume the same immutable text that passed verification.
+    # Do not retrieve the physical article a second time.
+    body_verification = dict(body_verification)
+    canonical_body = body_verification.pop(
+        "verified_body_snapshot", None
+    )
+
+    if (
+        not isinstance(canonical_body, str)
+        or body_verification.get("body_returned") is not True
+    ):
+        raise SemanticBodyVerificationError(
+            "Canonical verified body snapshot is unavailable."
+        )
+
+    # Bind the consumed text to the canonical fingerprint.
+    from hashlib import sha256
+
+    if sha256(canonical_body.encode("utf-8")).hexdigest() != content_hash:
+        raise SemanticBodyVerificationError(
+            "Canonical verified body snapshot fingerprint mismatch."
+        )
+
+    # Preserve the historical metadata-only evidence contract.
+    body_verification["body_returned"] = False
+
+    if not canonical_body.strip():
+        raise SemanticBodyVerificationError(
+            "Canonical Body Store returned an empty article body."
+        )
+
+    semantic_reading_model = read_semantic_article_v1(
+        canonical_body,
+        article_id=document_id,
+        source_url=persisted_uucd_record.get("canonical_url"),
+        title=persisted_uucd_record.get("title"),
+        canonical_structure=persisted_uucd_record.get("structure"),
+        canonical_h1=persisted_uucd_record.get("h1"),
+    )
+
+    validation = semantic_reading_model.get("validation")
+
+    if not isinstance(validation, Mapping):
+        raise SemanticIntelligenceRuntimeReaderError(
+            "Semantic Reading Model is missing validation evidence."
+        )
+
+    if validation.get("valid") is not True:
+        raise SemanticIntelligenceRuntimeReaderError(
+            "Semantic Reading Model failed structural validation."
+        )
+
+    preliminary_orientation = (
+        build_preliminary_domain_topic_orientation_v1(
+            title=_require_text(
+                persisted_uucd_record.get("title"),
+                field_name="persisted_uucd_record.title",
+            ),
+            sections=semantic_reading_model.get("sections") or [],
+        )
+    )
+
+    final_orientation = reconcile_final_domain_topic_v1(
+        preliminary_orientation=preliminary_orientation,
+        semantic_reading_model=semantic_reading_model,
+    )
+
+    return {
+        "schema_version":
+            "semantic_intelligence_runtime_reader_result_v1",
+        "reader_version":
+            SEMANTIC_INTELLIGENCE_RUNTIME_READER_VERSION,
+        "phase":
+            "4.6.1",
+        "status":
+            "SEMANTIC_RUNTIME_READING_COMPLETE",
+        "workspace_id":
+            workspace_id,
+        "document_id":
+            document_id,
+        "source_type":
+            source_type,
+        "source_id":
+            source_id,
+        "content_hash":
+            content_hash,
+        "body_ref":
+            body_ref,
+        "semantic_readiness":
+            readiness,
+        "body_verification":
+            body_verification,
+        "semantic_reading_model":
+            semantic_reading_model,
+        "preliminary_domain_topic_orientation":
+            preliminary_orientation,
+        "final_domain_topic_reconciliation":
+            final_orientation,
+        "canonical_body_source":
+            "universal_article_body_store",
+        "raw_uucd_body_used":
+            False,
+        "semantic_processing_started":
+            True,
+        "entity_concept_intelligence_performed":
+            False,
+        "phrase_neighborhood_intelligence_performed":
+            False,
+        "reasoning_performed":
+            False,
+        "learning_performed":
+            False,
+        "memory_written":
+            False,
+        "next_stage":
+            "entity_and_concept_intelligence",
+    }
+[PASS] Individual semantic reader boundary preserved
+[PASS] All inspected sources remain unchanged
+
+========================================================================
+CORRECTION A3.1 RESULTS
+========================================================================
+PASS: 5
+POPULATION CONSUMERS: 3
+POTENTIAL CALLERS: 3
+PRESERVED SOURCES: 5
+APPLICATION SOURCE PATCHES: NONE
+3.5.7 CERTIFICATION: PENDING
+3.11: BLOCKED
+PRODUCTION ACTIVATION: NO-GO
+DECISION: CORPUS_CONSUMER_CONNECTION_EVIDENCE_READY
+REPORT: C:\Users\HP\Documents\LinkCraftor\qualification_evidence\part3\LC_PART3_CORRECTION_A31_CONSUMERS_20261215_003942_643204.txt
+EVIDENCE: C:\Users\HP\Documents\LinkCraftor\qualification_evidence\part3\LC_PART3_CORRECTION_A31_EVIDENCE_20261215_003942_643204.json
+========================================================================

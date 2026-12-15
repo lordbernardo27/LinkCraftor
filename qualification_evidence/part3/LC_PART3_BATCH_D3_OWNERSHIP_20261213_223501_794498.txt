@@ -1,0 +1,1552 @@
+===========================================================================
+PART 3 - BATCH D3
+TARGETED INDEX AND ORPHAN SCANNER OWNERSHIP
+===========================================================================
+[PASS] 3.SAFETY | Existing D1-F and D2 qualifications preserved
+
+B. EXISTING INDEX AUTHORITIES
+
+INDEX FUNCTION: build_archive_index_entry_v1
+FILE: backend/server/universal_article_body_store/body_store_archive_repository_v1.py
+def build_archive_index_entry_v1(
+    *,
+    archive_record: Mapping[str, Any],
+    verification: Mapping[str, Any],
+) -> Mapping[str, Any]:
+
+    if verification[
+        "archive_verified"
+    ] is not True:
+        raise ValueError(
+            "Archive record must pass verification."
+        )
+
+    index_entry = {
+        "archive_id":
+            archive_record[
+                "archive_id"
+            ],
+
+        "workspace_id":
+            archive_record[
+                "workspace_id"
+            ],
+
+        "body_id":
+            archive_record[
+                "body_id"
+            ],
+
+        "archive_status":
+            archive_record[
+                "archive_status"
+            ],
+
+        "archive_checksum":
+            archive_record[
+                "archive_checksum"
+            ],
+
+        "archived_at":
+            archive_record[
+                "archived_at"
+            ],
+
+        "archive_root":
+            archive_record[
+                "archive_root"
+            ],
+
+        "archive_index_path":
+            archive_record[
+                "archive_index_path"
+            ],
+
+        "archive_metadata_path":
+            archive_record[
+                "archive_metadata_path"
+            ],
+
+        "archive_verified":
+            True,
+
+        "physical_archive_performed":
+            False,
+
+        "repository_write_performed":
+            False,
+
+        "content_body_included":
+            False,
+    }
+
+    return _immutable(
+        index_entry
+    )
+[PASS] 3.7.2 | Inspect index: build_archive_index_entry_v1
+
+INDEX FUNCTION: _index_repair_actions_v1
+FILE: backend/server/universal_article_body_store/body_store_lifecycle_repair_executor_engine_v1.py
+def _index_repair_actions_v1(
+    *,
+    repair_plan: Mapping[str, Any],
+) -> Mapping[str, Mapping[str, Any]]:
+
+    plan = _require_mapping(
+        repair_plan,
+        field_name="repair_plan",
+    )
+
+    repair_actions = plan.get(
+        "repair_actions"
+    )
+
+    if not isinstance(
+        repair_actions,
+        (
+            tuple,
+            list,
+        ),
+    ):
+        raise LifecycleRepairExecutorEngineError(
+            "repair_plan.repair_actions must be "
+            "a tuple or list."
+        )
+
+    if not repair_actions:
+        raise LifecycleRepairExecutorEngineError(
+            "repair_plan.repair_actions must "
+            "contain at least one repair action."
+        )
+
+    indexed: dict[
+        str,
+        Mapping[str, Any],
+    ] = {}
+
+    for raw_action in repair_actions:
+
+        action = _require_mapping(
+            raw_action,
+            field_name="repair_action",
+        )
+
+        repair_action_id = _require_string(
+            action.get(
+                "repair_action_id"
+            ),
+            field_name=(
+                "repair_action.repair_action_id"
+            ),
+        )
+
+        _require_string(
+            action.get(
+                "workspace_id"
+            ),
+            field_name=(
+                "repair_action.workspace_id"
+            ),
+        )
+
+        _require_string(
+            action.get(
+                "source_finding_id"
+            ),
+            field_name=(
+                "repair_action.source_finding_id"
+            ),
+        )
+
+        _require_string(
+            action.get(
+                "source_finding_type"
+            ),
+            field_name=(
+                "repair_action.source_finding_type"
+            ),
+        )
+
+        _require_string(
+            action.get(
+                "source_finding_severity"
+            ),
+            field_name=(
+                "repair_action.source_finding_severity"
+            ),
+        )
+
+        _require_string(
+            action.get(
+                "source_finding_checksum"
+            ),
+            field_name=(
+                "repair_action.source_finding_checksum"
+            ),
+        )
+
+        _require_string(
+            action.get(
+                "repair_action_type"
+            ),
+            field_name=(
+                "repair_action.repair_action_type"
+            ),
+        )
+
+        if repair_action_id in indexed:
+            raise LifecycleRepairExecutorEngineError(
+                "Duplicate repair_action_id in Repair Plan: "
+                + repair_action_id
+            )
+
+        indexed[
+            repair_action_id
+        ] = action
+
+    return MappingProxyType(
+        indexed
+    )
+[PASS] 3.7.2 | Inspect index: _index_repair_actions_v1
+
+INDEX FUNCTION: resolve_tombstone_index_path_v1
+FILE: backend/server/universal_article_body_store/body_store_permanent_deletion_tombstone_manager_v1.py
+def resolve_tombstone_index_path_v1(
+    *,
+    project_root: Path,
+    workspace_id: str,
+) -> Path:
+
+    workspace_root = (
+        resolve_tombstone_workspace_root_v1(
+            project_root=project_root,
+            workspace_id=workspace_id,
+        )
+    )
+
+    return (
+        workspace_root
+        / "index.json"
+    ).resolve()
+[PASS] 3.7.2 | Inspect index: resolve_tombstone_index_path_v1
+
+INDEX FUNCTION: build_tombstone_index_entry_v1
+FILE: backend/server/universal_article_body_store/body_store_permanent_deletion_tombstone_manager_v1.py
+def build_tombstone_index_entry_v1(
+    *,
+    tombstone_contract: Mapping[str, Any],
+    tombstone_record_path: Path,
+    tombstone_record_checksum: str,
+) -> Mapping[str, Any]:
+
+    contract = _require_mapping(
+        tombstone_contract,
+        field_name="tombstone_contract",
+    )
+
+    if not isinstance(
+        tombstone_record_path,
+        Path,
+    ):
+        raise PermanentDeletionTombstoneManagerError(
+            "tombstone_record_path must be a Path."
+        )
+
+    normalized_record_checksum = _require_string(
+        tombstone_record_checksum,
+        field_name="tombstone_record_checksum",
+    )
+
+    entry = {
+        "tombstone_id":
+            contract[
+                "tombstone_id"
+            ],
+
+        "body_id":
+            contract[
+                "body_id"
+            ],
+
+        "workspace_id":
+            contract[
+                "workspace_id"
+            ],
+
+        "archive_id":
+            contract[
+                "archive_id"
+            ],
+
+        "lifecycle_record_id":
+            contract[
+                "lifecycle_record_id"
+            ],
+
+        "deletion_request_id":
+            contract[
+                "deletion_request_id"
+            ],
+
+        "deletion_execution_id":
+            contract[
+                "deletion_execution_id"
+            ],
+
+        "status":
+            contract[
+                "status"
+            ],
+
+        "contract_checksum":
+            contract[
+                "checksum"
+            ],
+
+        "record_checksum":
+            normalized_record_checksum,
+
+        "record_path":
+            tombstone_record_path.as_posix(),
+
+        "created_at":
+            contract[
+                "created_at"
+            ],
+
+        "contains_article_body":
+            False,
+    }
+
+    return _freeze(
+        entry
+    )
+[PASS] 3.7.2 | Inspect index: build_tombstone_index_entry_v1
+
+INDEX FUNCTION: load_tombstone_index_v1
+FILE: backend/server/universal_article_body_store/body_store_permanent_deletion_tombstone_manager_v1.py
+def load_tombstone_index_v1(
+    *,
+    index_path: Path,
+    workspace_id: str,
+) -> dict[str, Any]:
+
+    if not isinstance(
+        index_path,
+        Path,
+    ):
+        raise PermanentDeletionTombstoneManagerError(
+            "index_path must be a Path."
+        )
+
+    normalized_workspace_id = _require_string(
+        workspace_id,
+        field_name="workspace_id",
+    )
+
+    if not index_path.is_file():
+        return {
+            "schema":
+                BODY_STORE_PERMANENT_DELETION_TOMBSTONE_INDEX_SCHEMA,
+
+            "manager_version":
+                BODY_STORE_PERMANENT_DELETION_TOMBSTONE_MANAGER_VERSION,
+
+            "workspace_id":
+                normalized_workspace_id,
+
+            "tombstone_count":
+                0,
+
+            "tombstones":
+                [],
+        }
+
+    payload = json.loads(
+        index_path.read_text(
+            encoding="utf-8-sig",
+        )
+    )
+
+    if not isinstance(
+        payload,
+        dict,
+    ):
+        raise PermanentDeletionTombstoneManagerError(
+            "Tombstone index must contain a JSON object."
+        )
+
+    if (
+        payload.get(
+            "schema"
+        )
+        != BODY_STORE_PERMANENT_DELETION_TOMBSTONE_INDEX_SCHEMA
+    ):
+        raise PermanentDeletionTombstoneManagerError(
+            "Tombstone index schema is invalid."
+        )
+
+    if (
+        payload.get(
+            "workspace_id"
+        )
+        != normalized_workspace_id
+    ):
+        raise PermanentDeletionTombstoneManagerError(
+            "Tombstone index workspace identity does not match."
+        )
+
+    tombstones = payload.get(
+        "tombstones"
+    )
+
+    if not isinstance(
+        tombstones,
+        list,
+    ):
+        raise PermanentDeletionTombstoneManagerError(
+            "Tombstone index tombstones must be a list."
+        )
+
+    return payload
+[PASS] 3.7.2 | Inspect index: load_tombstone_index_v1
+
+INDEX FUNCTION: verify_tombstone_index_integrity_v1
+FILE: backend/server/universal_article_body_store/body_store_permanent_deletion_tombstone_verifier_v1.py
+def verify_tombstone_index_integrity_v1(
+    *,
+    project_root: Path,
+    workspace_id: str,
+    tombstone_id: str,
+) -> Mapping[str, Any]:
+
+    normalized_workspace_id = _require_string(
+        workspace_id,
+        field_name="workspace_id",
+    )
+
+    normalized_tombstone_id = _require_string(
+        tombstone_id,
+        field_name="tombstone_id",
+    )
+
+    index_path = (
+        resolve_tombstone_index_path_v1(
+            project_root=project_root,
+            workspace_id=normalized_workspace_id,
+        )
+    )
+
+    if not index_path.is_file():
+        raise PermanentDeletionTombstoneVerificationError(
+            "Persisted tombstone index was not found."
+        )
+
+    index_payload = (
+        load_tombstone_index_v1(
+            index_path=index_path,
+            workspace_id=normalized_workspace_id,
+        )
+    )
+
+    matching_entries = tuple(
+        entry
+        for entry in index_payload[
+            "tombstones"
+        ]
+        if (
+            isinstance(
+                entry,
+                dict,
+            )
+            and entry.get(
+                "tombstone_id"
+            )
+            == normalized_tombstone_id
+        )
+    )
+
+    entry_count_valid = (
+        len(
+            matching_entries
+        )
+        == 1
+    )
+
+    matching_entry = (
+        matching_entries[
+            0
+        ]
+        if entry_count_valid
+        else {}
+    )
+
+    record_path = (
+        resolve_tombstone_record_path_v1(
+            project_root=project_root,
+            workspace_id=normalized_workspace_id,
+            tombstone_id=normalized_tombstone_id,
+        )
+    )
+
+    tombstone = (
+        load_persisted_tombstone_v1(
+            project_root=project_root,
+            workspace_id=normalized_workspace_id,
+            tombstone_id=normalized_tombstone_id,
+        )
+    )
+
+    calculated_record_checksum = (
+        calculate_tombstone_repository_checksum_v1(
+            payload=tombstone,
+        )
+    )
+
+    schema_valid = (
+        index_payload.get(
+            "schema"
+        )
+        == BODY_STORE_PERMANENT_DELETION_TOMBSTONE_INDEX_SCHEMA
+    )
+
+    manager_version_valid = (
+        index_payload.get(
+            "manager_version"
+        )
+        == BODY_STORE_PERMANENT_DELETION_TOMBSTONE_MANAGER_VERSION
+    )
+
+    workspace_valid = (
+        index_payload.get(
+            "workspace_id"
+        )
+        == normalized_workspace_id
+    )
+
+    tombstone_count_valid = (
+        index_payload.get(
+            "tombstone_count"
+        )
+        == len(
+            index_payload[
+                "tombstones"
+            ]
+        )
+    )
+
+    entry_identity_valid = all(
+        (
+            entry_count_valid,
+            matching_entry.get(
+                "tombstone_id"
+            )
+            == tombstone[
+                "tombstone_id"
+            ],
+            matching_entry.get(
+                "body_id"
+            )
+            == tombstone[
+                "body_id"
+            ],
+            matching_entry.get(
+                "workspace_id"
+            )
+            == tombstone[
+                "workspace_id"
+            ],
+            matching_entry.get(
+                "archive_id"
+            )
+            == tombstone[
+                "archive_id"
+            ],
+            matching_entry.get(
+                "lifecycle_record_id"
+            )
+            == tombstone[
+                "lifecycle_record_id"
+            ],
+            matching_entry.get(
+                "deletion_request_id"
+            )
+            == tombstone[
+                "deletion_request_id"
+            ],
+            matching_entry.get(
+                "deletion_execution_id"
+            )
+            == tombstone[
+                "deletion_execution_id"
+            ],
+        )
+    )
+
+    contract_checksum_matches = (
+        entry_count_valid
+        and matching_entry.get(
+            "contract_checksum"
+        )
+        == tombstone[
+            "checksum"
+        ]
+    )
+
+    record_checksum_matches = (
+        entry_count_valid
+        and matching_entry.get(
+            "record_checksum"
+        )
+        == calculated_record_checksum
+    )
+
+    record_path_matches = (
+        entry_count_valid
+        and matching_entry.get(
+            "record_path"
+        )
+        == record_path.as_posix()
+    )
+
+    content_boundary_valid = (
+        entry_count_valid
+        and matching_entry.get(
+            "contains_article_body"
+        )
+        is False
+    )
+
+    result = {
+        "index_present":
+            index_path.is_file(),
+
+        "index_path":
+            index_path.as_posix(),
+
+        "schema_valid":
+            schema_valid,
+
+        "manager_version_valid":
+            manager_version_valid,
+
+        "workspace_valid":
+            workspace_valid,
+
+        "tombstone_count_valid":
+            tombstone_count_valid,
+
+        "entry_count_valid":
+            entry_count_valid,
+
+        "entry_identity_valid":
+            entry_identity_valid,
+
+        "contract_checksum_matches":
+            contract_checksum_matches,
+
+        "record_checksum_matches":
+            record_checksum_matches,
+
+        "record_path_matches":
+            record_path_matches,
+
+        "content_boundary_valid":
+            content_boundary_valid,
+
+        "index_integrity_verified":
+            all(
+                (
+                    index_path.is_file(),
+                    schema_valid,
+                    manager_version_valid,
+                    workspace_valid,
+                    tombstone_count_valid,
+                    entry_count_valid,
+                    entry_identity_valid,
+                    contract_checksum_matches,
+                    record_checksum_matches,
+                    record_path_matches,
+                    content_boundary_valid,
+                )
+            ),
+    }
+
+    return _freeze(
+        result
+    )
+[PASS] 3.7.2 | Inspect index: verify_tombstone_index_integrity_v1
+
+C. CANONICAL ACTIVE BODY OWNERSHIP
+
+FUNCTION: locate_body
+FILE: backend\server\universal_article_body_store\body_store_manager_v1.py
+SIGNATURE: (*, project_root: 'str | Path', workspace_id: 'str', body_ref: 'str | Path', require_exists: 'bool' = True) -> 'Path'
+SOURCE START
+def locate_body(
+    *,
+    project_root: str | Path,
+    workspace_id: str,
+    body_ref: str | Path,
+    require_exists: bool = True,
+) -> Path:
+    """Return the canonical absolute path for one workspace body."""
+
+    root = _project_root(
+        project_root
+    )
+
+    workspace = _require_workspace_id(
+        workspace_id
+    )
+
+    (
+        workspace_body_root,
+        body_path,
+    ) = _validate_body_path(
+        project_root=root,
+        workspace_id=workspace,
+        body_ref=body_ref,
+    )
+
+    if workspace_body_root.is_symlink():
+        raise BodyStoreAccessError(
+            "Workspace Body Store directory must not be a symbolic link."
+        )
+
+    if require_exists:
+        if not body_path.exists():
+            raise BodyStoreMissingError(
+                "Stored article body does not exist: "
+                + str(
+                    body_path
+                )
+            )
+
+        if not body_path.is_file():
+            raise BodyStoreAccessError(
+                "Located Body Store path is not a file."
+            )
+
+        if body_path.is_symlink():
+            raise BodyStoreAccessError(
+                "Symbolic-link Body Store files are not allowed."
+            )
+
+    return body_path
+
+SOURCE END
+[PASS] 3.7.2 | Inspect active authority: locate_body
+
+FUNCTION: list_workspace_bodies
+FILE: backend\server\universal_article_body_store\body_store_manager_v1.py
+SIGNATURE: (*, project_root: 'str | Path', workspace_id: 'str', verify_each: 'bool' = False) -> 'dict[str, Any]'
+SOURCE START
+def list_workspace_bodies(
+    *,
+    project_root: str | Path,
+    workspace_id: str,
+    verify_each: bool = False,
+) -> dict[str, Any]:
+    """List regular .txt bodies directly inside one workspace store."""
+
+    root = _project_root(
+        project_root
+    )
+
+    workspace = _require_workspace_id(
+        workspace_id
+    )
+
+    workspace_body_root = (
+        _workspace_body_root(
+            project_root=root,
+            workspace_id=workspace,
+        )
+    )
+
+    if workspace_body_root.is_symlink():
+        raise BodyStoreAccessError(
+            "Workspace Body Store directory must not be a symbolic link."
+        )
+
+    if not workspace_body_root.exists():
+        return {
+            "listing_schema_version":
+                "workspace_body_listing_v1",
+
+            "manager_version":
+                BODY_STORE_MANAGER_VERSION,
+
+            "workspace_id":
+                workspace,
+
+            "workspace_body_root":
+                str(
+                    workspace_body_root
+                ),
+
+            "workspace_store_exists":
+                False,
+
+            "body_count":
+                0,
+
+            "verified_count":
+                0,
+
+            "corrupted_count":
+                0,
+
+            "bodies":
+                [],
+
+            "body_content_included":
+                False,
+        }
+
+    if not workspace_body_root.is_dir():
+        raise BodyStoreAccessError(
+            "Workspace Body Store path is not a directory."
+        )
+
+    bodies: list[dict[str, Any]] = []
+
+    verified_count = 0
+    corrupted_count = 0
+
+    for candidate in sorted(
+        workspace_body_root.iterdir(),
+        key=lambda item: item.name.casefold(),
+    ):
+        if candidate.is_symlink():
+            continue
+
+        if not candidate.is_file():
+            continue
+
+        if candidate.suffix.casefold() != ".txt":
+            continue
+
+        body_ref = _body_ref_from_path(
+            project_root=root,
+            body_path=candidate,
+        )
+
+        item: dict[str, Any] = {
+            "filename":
+                candidate.name,
+
+            "body_ref":
+                body_ref,
+
+            "stored_path":
+                str(
+                    candidate
+                ),
+
+            "verified":
+                None,
+
+            "corrupted":
+                None,
+        }
+
+        if verify_each:
+            try:
+                verification = verify_stored_body(
+                    project_root=root,
+                    workspace_id=workspace,
+                    body_ref=body_ref,
+                )
+
+                item.update(
+                    {
+                        "verified":
+                            True,
+
+                        "corrupted":
+                            False,
+
+                        "content_hash":
+                            verification[
+                                "content_hash"
+                            ],
+
+                        "body_length":
+                            verification[
+                                "body_length"
+                            ],
+
+                        "body_byte_length":
+                            verification[
+                                "body_byte_length"
+                            ],
+
+                        "body_word_count":
+                            verification[
+                                "body_word_count"
+                            ],
+                    }
+                )
+
+                verified_count += 1
+
+            except (
+                BodyStoreAccessError,
+                BodyStoreCorruptionError,
+                BodyStoreMissingError,
+            ) as exc:
+                item.update(
+                    {
+                        "verified":
+                            False,
+
+                        "corrupted":
+                            True,
+
+                        "error":
+                            str(
+                                exc
+                            ),
+                    }
+                )
+
+                corrupted_count += 1
+
+        bodies.append(
+            item
+        )
+
+    return {
+        "listing_schema_version":
+            "workspace_body_listing_v1",
+
+        "manager_version":
+            BODY_STORE_MANAGER_VERSION,
+
+        "workspace_id":
+            workspace,
+
+        "workspace_body_root":
+            str(
+                workspace_body_root
+            ),
+
+        "workspace_store_exists":
+            True,
+
+        "body_count":
+            len(
+                bodies
+            ),
+
+        "verified_count":
+            verified_count,
+
+        "corrupted_count":
+            corrupted_count,
+
+        "bodies":
+            bodies,
+
+        "body_content_included":
+            False,
+    }
+
+SOURCE END
+[PASS] 3.7.2 | Inspect active authority: list_workspace_bodies
+
+FUNCTION: write_verified_body_from_envelope_v1
+FILE: backend\server\universal_article_body_store\body_store_writer_v1.py
+SIGNATURE: (envelope: 'Mapping[str, Any]', *, project_root: 'str | Path', overwrite: 'bool' = False) -> 'dict[str, Any]'
+SOURCE START
+def write_verified_body_from_envelope_v1(envelope: Mapping[str, Any], *, project_root: str | Path, overwrite: bool=False) -> dict[str, Any]:
+    """Persist and verify one exact body from a handoff envelope.
+
+    The returned finalized_uucd_record exists only in memory. This
+    function does not persist the UUCD Record.
+    """
+    root = Path(project_root).resolve()
+    validated = _validate_body_payload(envelope, project_root=root)
+    body_path: Path = validated['body_path']
+    expected_body = validated['content_body']
+    expected_hash = validated['content_hash']
+    expected_length = validated['body_length']
+    expected_word_count = validated['body_word_count']
+    expected_byte_length = validated['body_byte_length']
+    existing_file_action = 'CREATED'
+    if body_path.exists():
+        existing_bytes = body_path.read_bytes()
+        existing_hash = _sha256_bytes(existing_bytes)
+        expected_bytes = expected_body.encode('utf-8')
+        if existing_bytes == expected_bytes:
+            existing_file_action = 'EXISTING_IDENTICAL_REUSED'
+        elif not overwrite:
+            raise BodyStoreContractError('A different body already exists at body_ref.')
+        else:
+            existing_file_action = 'OVERWRITTEN'
+    if existing_file_action != 'EXISTING_IDENTICAL_REUSED':
+        _write_body_atomically(body_path=body_path, content_body=expected_body, overwrite=existing_file_action == 'OVERWRITTEN')
+    if not body_path.is_file():
+        raise BodyStoreContractError('Body Store write did not create the expected file.')
+    stored_bytes = body_path.read_bytes()
+    try:
+        stored_body = stored_bytes.decode('utf-8')
+    except UnicodeDecodeError as exc:
+        raise BodyStoreContractError('Stored body is not valid UTF-8.') from exc
+    stored_hash = _sha256_bytes(stored_bytes)
+    stored_character_length = len(stored_body)
+    stored_byte_length = len(stored_bytes)
+    stored_word_count = _count_words(stored_body)
+    exact_content_match = stored_body == expected_body
+    hash_verified = stored_hash == expected_hash
+    character_length_verified = stored_character_length == expected_length
+    byte_length_verified = stored_byte_length == expected_byte_length
+    word_count_verified = stored_word_count == expected_word_count
+    if not all((exact_content_match, hash_verified, character_length_verified, byte_length_verified, word_count_verified)):
+        raise BodyStoreContractError('Stored body failed post-write verification.')
+    finalized_uucd_record = deepcopy(dict(validated['uucd_record']))
+    finalized_uucd_record['body_status'] = 'STORED_AND_VERIFIED'
+    finalized_uucd_record['metadata'] = deepcopy(dict(finalized_uucd_record.get('metadata') or {}))
+    finalized_uucd_record['metadata'].update({'body_store_writer_version': BODY_STORE_WRITER_VERSION, 'body_store_write_verified': True, 'body_store_write_timestamp': _utc_now_iso(), 'persistence_status': 'READY_FOR_UUCD_PERSISTENCE'})
+    finalized_uucd_record['handoff'] = deepcopy(dict(finalized_uucd_record.get('handoff') or {}))
+    finalized_uucd_record['handoff'].update({'next_stage': 'uucd_persistence', 'eligible_for_body_store': False, 'eligible_for_uucd_persistence': True, 'body_store_verified': True})
+    write_certificate = {'certificate_schema_version': 'body_store_write_certificate_v1', 'writer_version': BODY_STORE_WRITER_VERSION, 'certificate_status': 'CERTIFIED', 'document_id': validated['document_id'], 'workspace_id': validated['workspace_id'], 'source_type': validated['source_type'], 'body_ref': validated['body_ref'], 'stored_path': str(body_path), 'content_hash': expected_hash, 'body_length': expected_length, 'body_byte_length': expected_byte_length, 'body_word_count': expected_word_count, 'binding_hash': validated['binding']['binding_hash'], 'existing_file_action': existing_file_action, 'exact_content_match': exact_content_match, 'hash_verified': hash_verified, 'character_length_verified': character_length_verified, 'byte_length_verified': byte_length_verified, 'word_count_verified': word_count_verified, 'written_at': _utc_now_iso(), 'uucd_record_persisted': False, 'runtime_executed': False, 'semantic_processing_performed': False}
+    return {'write_status': 'STORED_AND_VERIFIED', 'body_path': str(body_path), 'write_certificate': write_certificate, 'finalized_uucd_record': finalized_uucd_record}
+
+SOURCE END
+[PASS] 3.7.2 | Inspect active authority: write_verified_body_from_envelope_v1
+
+FUNCTION: verify_persisted_record_integrity_v1
+FILE: backend\server\universal_unified_content_document\uucd_persistence_v1.py
+SIGNATURE: (existing: 'Mapping[str, Any]') -> 'dict[str, Any]'
+SOURCE START
+def verify_persisted_record_integrity_v1(existing: Mapping[str, Any]) -> dict[str, Any]:
+    """Verify a permanent record using its original canonical fingerprint.
+
+    Return the reconstructed finalized record. Never modify the input,
+    regenerate stored evidence, write files or authorize runtime work.
+    """
+    if not isinstance(existing, Mapping):
+        raise UUCDPersistenceVerificationError(
+            "Canonical record integrity requires a mapping."
+        )
+
+    for field in ("metadata", "handoff", "persistence"):
+        if not isinstance(existing.get(field), dict):
+            raise UUCDPersistenceVerificationError(
+                "Canonical record integrity evidence invalid: " + field
+            )
+
+    fingerprint = existing["persistence"].get("input_record_sha256")
+    if not isinstance(fingerprint, str) or not SHA256_PATTERN.fullmatch(fingerprint):
+        raise UUCDPersistenceVerificationError(
+            "Canonical persistence fingerprint is invalid."
+        )
+
+    finalized = deepcopy(existing)
+
+    stored_persistence = finalized.pop("persistence")
+
+    finalized["metadata"].pop(
+        "uucd_persistence_version", None
+    )
+
+    finalized["metadata"].pop(
+        "uucd_persisted_at", None
+    )
+
+    finalized["metadata"]["persistence_status"] = (
+        "READY_FOR_UUCD_PERSISTENCE"
+    )
+
+    finalized["handoff"].pop(
+        "uucd_persisted", None
+    )
+
+    finalized["handoff"].update({
+        "eligible_for_uucd_persistence": True,
+        "next_stage": "uucd_persistence",
+    })
+
+    validated = _validate_finalized_record(finalized)
+
+    if (
+        validated["input_record_sha256"]
+        != stored_persistence["input_record_sha256"]
+    ):
+        raise UUCDPersistenceVerificationError(
+            "Original finalized record fingerprint mismatch."
+        )
+
+    if not _exact_persisted_retry_matches_v1(
+        existing,
+        validated,
+    ):
+        raise UUCDPersistenceVerificationError(
+            "Existing permanent record reconstruction failed."
+        )
+
+    return finalized
+
+SOURCE END
+[PASS] 3.7.2 | Inspect active authority: verify_persisted_record_integrity_v1
+
+D. NATIVE INTEGRITY SCANNER RESPONSIBILITIES
+SUPPORTED FINDING TYPES:
+  - STORE_ABSENT
+  - INVALID_JSON_RECORD
+  - MISSING_BODY_STORE_RECORD
+  - MISSING_LIFECYCLE_RECORD
+  - UNSUPPORTED_LIFECYCLE_STATE
+  - ARCHIVE_EVIDENCE_MISSING
+  - TOMBSTONE_EVIDENCE_MISSING
+  - ORPHAN_ARCHIVE_RECORD
+  - ORPHAN_TOMBSTONE_RECORD
+  - WORKSPACE_ID_MISMATCH
+  - BODY_ID_MISMATCH
+  - DUPLICATE_LIFECYCLE_IDENTITY
+  - CHECKSUM_MISMATCH
+  - RETENTION_STATE_INCONSISTENCY
+  - DELETED_CONTENT_STILL_PRESENT
+  - TOMBSTONE_CONTENT_BOUNDARY_VIOLATION
+[PASS] 3.8.4 | Native scanner finding classifications
+
+FUNCTION: collect_body_store_records_v1
+FILE: backend\server\universal_article_body_store\body_store_lifecycle_integrity_scanner_engine_v1.py
+SIGNATURE: (*, project_root: 'Path', scan_request: 'Mapping[str, Any]') -> 'Mapping[str, Any]'
+SOURCE START
+def collect_body_store_records_v1(
+    *,
+    project_root: Path,
+    scan_request: Mapping[str, Any],
+) -> Mapping[str, Any]:
+
+    request = _require_mapping(
+        scan_request,
+        field_name="scan_request",
+    )
+
+    workspace_id = _require_string(
+        request[
+            "workspace_id"
+        ],
+        field_name="workspace_id",
+    )
+
+    scan_request_id = _require_string(
+        request[
+            "scan_request_id"
+        ],
+        field_name="scan_request_id",
+    )
+
+    store_root = (
+        resolve_body_store_root_v1(
+            project_root=project_root,
+        )
+    )
+
+    workspace_root = (
+        store_root
+        / workspace_id
+    ).resolve()
+
+    findings: list[Mapping[str, Any]] = []
+    records: list[dict[str, Any]] = []
+
+    json_files_read = 0
+    valid_records = 0
+    invalid_records = 0
+    out_of_workspace_records = 0
+
+    if not workspace_root.exists():
+        findings.append(
+            _build_store_absent_finding(
+                scan_request_id=scan_request_id,
+                workspace_id=workspace_id,
+                source_store="BODY_STORE",
+                store_root=workspace_root,
+            )
+        )
+
+    for path in _iter_json_files(
+        root=workspace_root,
+    ):
+        json_files_read += 1
+
+        payload, load_error = (
+            _load_json_object(
+                path=path,
+            )
+        )
+
+        if payload is None:
+            invalid_records += 1
+
+            findings.append(
+                _build_invalid_json_finding(
+                    scan_request_id=scan_request_id,
+                    workspace_id=workspace_id,
+                    source_store="BODY_STORE",
+                    source_path=path,
+                    error=(
+                        load_error
+                        or "UNKNOWN_JSON_ERROR"
+                    ),
+                )
+            )
+
+            continue
+
+        record_workspace_id = (
+            _extract_workspace_id(
+                payload=payload,
+                path=path,
+                store_root=store_root,
+            )
+        )
+
+        body_id = (
+            _extract_body_id(
+                payload=payload,
+                path=path,
+            )
+        )
+
+        if not _record_in_workspace(
+            expected_workspace_id=workspace_id,
+            record_workspace_id=record_workspace_id,
+        ):
+            out_of_workspace_records += 1
+
+            findings.append(
+                create_lifecycle_integrity_finding_v1(
+                    scan_request_id=scan_request_id,
+                    workspace_id=workspace_id,
+                    finding_type="WORKSPACE_ID_MISMATCH",
+                    severity="ERROR",
+                    source_store="BODY_STORE",
+                    source_path=path.as_posix(),
+                    body_id=body_id,
+                    lifecycle_state=None,
+                    message=(
+                        "The Body Store record workspace identity "
+                        "does not match the requested workspace."
+                    ),
+                    evidence={
+                        "expected_workspace_id":
+                            workspace_id,
+
+                        "record_workspace_id":
+                            record_workspace_id,
+                    },
+                )
+            )
+
+            continue
+
+        valid_records += 1
+
+        records.append(
+            {
+                "source_path":
+                    path.as_posix(),
+
+                "workspace_id":
+                    record_workspace_id,
+
+                "body_id":
+                    body_id,
+
+                "payload":
+                    payload,
+            }
+        )
+
+    body_ids = tuple(
+        sorted(
+            {
+                record[
+                    "body_id"
+                ]
+
+                for record in records
+
+                if record[
+                    "body_id"
+                ]
+            }
+        )
+    )
+
+    result = {
+        "source_store":
+            "BODY_STORE",
+
+        "store_root":
+            store_root.as_posix(),
+
+        "workspace_root":
+            workspace_root.as_posix(),
+
+        "store_present":
+            workspace_root.exists(),
+
+        "json_files_read":
+            json_files_read,
+
+        "valid_records":
+            valid_records,
+
+        "invalid_records":
+            invalid_records,
+
+        "out_of_workspace_records":
+            out_of_workspace_records,
+
+        "body_ids":
+            body_ids,
+
+        "body_count":
+            len(
+                body_ids
+            ),
+
+        "records":
+            tuple(
+                records
+            ),
+
+        "findings":
+            tuple(
+                findings
+            ),
+
+        "finding_count":
+            len(
+                findings
+            ),
+
+        "records_modified":
+            0,
+    }
+
+    return _freeze(
+        result
+    )
+
+SOURCE END
+[PASS] 3.8.4 | Inspect scanner: collect_body_store_records_v1
+
+FUNCTION: build_lifecycle_integrity_report_v1
+FILE: backend\server\universal_article_body_store\body_store_lifecycle_integrity_scanner_engine_v1.py
+SIGNATURE: (*, project_root: 'Path', scan_request: 'Mapping[str, Any]') -> 'Mapping[str, Any]'
+SOURCE START
+def build_lifecycle_integrity_report_v1(
+    *,
+    project_root: Path,
+    scan_request: Mapping[str, Any],
+) -> Mapping[str, Any]:
+
+    request = _require_mapping(
+        scan_request,
+        field_name="scan_request",
+    )
+
+    validation = (
+        validate_lifecycle_integrity_scanner_request_v1(
+            scan_request=request,
+        )
+    )
+
+    if not validation["request_valid"]:
+        raise LifecycleIntegrityScannerEngineError(
+            "Lifecycle Integrity Scanner request validation failed."
+        )
+
+    certification = (
+        certify_lifecycle_integrity_scanner_request_v1(
+            scan_request=request,
+        )
+    )
+
+    workspace_id = _require_string(
+        request["workspace_id"],
+        field_name="workspace_id",
+    )
+
+    scan_request_id = _require_string(
+        request["scan_request_id"],
+        field_name="scan_request_id",
+    )
+
+    body_store = collect_body_store_records_v1(
+        project_root=project_root,
+        scan_request=request,
+    )
+
+    lifecycle_store = collect_lifecycle_store_records_v1(
+        project_root=project_root,
+        scan_request=request,
+    )
+
+    archive_store = collect_archive_store_records_v1(
+        project_root=project_root,
+        scan_request=request,
+    )
+
+    tombstone_store = collect_tombstone_store_records_v1(
+        project_root=project_root,
+        scan_request=request,
+    )
+
+    findings = (
+        tuple(body_store["findings"])
+        + tuple(lifecycle_store["findings"])
+        + tuple(archive_store["findings"])
+        + tuple(tombstone_store["findings"])
+    )
+
+    body_ids = set(body_store["body_ids"])
+    lifecycle_ids = set(lifecycle_store["body_ids"])
+    archive_ids = set(archive_store["body_ids"])
+    tombstone_ids = set(tombstone_store["body_ids"])
+
+    missing_lifecycle = sorted(
+        body_ids - lifecycle_ids
+    )
+
+    missing_body_store = sorted(
+        lifecycle_ids - body_ids
+    )
+
+    orphan_archives = sorted(
+        archive_ids - lifecycle_ids
+    )
+
+    orphan_tombstones = sorted(
+        tombstone_ids - lifecycle_ids
+    )
+
+    report = {
+        "schema":
+            BODY_STORE_LIFECYCLE_INTEGRITY_SCANNER_REPORT_SCHEMA,
+
+        "engine_schema":
+            BODY_STORE_LIFECYCLE_INTEGRITY_SCANNER_ENGINE_SCHEMA,
+
+        "engine_version":
+            BODY_STORE_LIFECYCLE_INTEGRITY_SCANNER_ENGINE_VERSION,
+
+        "scan_request_id":
+            scan_request_id,
+
+        "workspace_id":
+            workspace_id,
+
+        "contract_certified":
+            certification["certified"],
+
+        "validation_passed":
+            validation["request_valid"],
+
+        "body_store":
+            body_store,
+
+        "lifecycle_store":
+            lifecycle_store,
+
+        "archive_store":
+            archive_store,
+
+        "tombstone_store":
+            tombstone_store,
+
+        "missing_lifecycle_records":
+            tuple(missing_lifecycle),
+
+        "missing_body_store_records":
+            tuple(missing_body_store),
+
+        "orphan_archive_records":
+            tuple(orphan_archives),
+
+        "orphan_tombstone_records":
+            tuple(orphan_tombstones),
+
+        "findings":
+            findings,
+
+        "finding_count":
+            len(findings),
+
+        "stores_scanned":
+            4,
+
+        "scan_executed":
+            True,
+
+        "read_only":
+            True,
+
+        "repair_planned":
+            False,
+
+        "repair_executed":
+            False,
+
+        "lifecycle_modified":
+            False,
+
+        "archive_modified":
+            False,
+
+        "tombstone_modified":
+            False,
+
+        "body_store_modified":
+            False,
+
+        "runtime_job_created":
+            False,
+
+        "queue_job_created":
+            False,
+    }
+
+    report["report_checksum"] = (
+        calculate_lifecycle_integrity_scanner_checksum_v1(
+            payload=report,
+        )
+    )
+
+    return _freeze(report)
+
+SOURCE END
+[PASS] 3.8.4 | Inspect scanner: build_lifecycle_integrity_report_v1
+RELEVANT SCANNER RECONCILIATION FUNCTIONS: 0
+
+E. LEGACY INDEX REFERENCE BOUNDARY
+LEGACY INDEX REFERENCES IN CANONICAL PACKAGES: 0
+[PASS] 3.SAFETY | All qualified application sources unchanged
+
+===========================================================================
+PART 3 - BATCH D3 SUMMARY
+===========================================================================
+PASS: 15
+FAIL: 0
+REVIEW: 0
+INDEX CONTRACTS: 6
+SUPPORTED SCANNER FINDINGS: 16
+LEGACY INDEX REFERENCES: 0
+PREVIOUS FUNCTIONAL CHECKS REPEATED: NONE
+APPLICATION SOURCE PATCHES: NONE
+LIVE STORAGE WRITES: NONE
+RUNTIME INTEGRATION: NONE
+PRODUCTION ACTIVATION: NO-GO
+REPORT: C:\Users\HP\Documents\LinkCraftor\qualification_evidence\part3\LC_PART3_BATCH_D3_OWNERSHIP_20261213_223501_794498.txt
+EVIDENCE: C:\Users\HP\Documents\LinkCraftor\qualification_evidence\part3\LC_PART3_BATCH_D3_EVIDENCE_20261213_223501_794498.json
+DECISION: TARGETED_OWNERSHIP_EVIDENCE_READY
+===========================================================================

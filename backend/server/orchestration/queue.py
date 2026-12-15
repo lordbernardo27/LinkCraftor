@@ -728,8 +728,8 @@ def dequeue_job(
             )
 
     with _dequeue_lock():
-        if allowed_job_ids is None:
-            recover_interrupted_runtime_jobs()
+        # LC_C11_IMPLICIT_GLOBAL_RECOVERY_DISABLED_V1
+        # Global recovery requires separate authorization.
         from backend.server.runtime.runtime_feature_flag_gateway import (
             runtime_queue_claims_enabled,
         )

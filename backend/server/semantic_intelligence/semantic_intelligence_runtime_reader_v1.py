@@ -273,6 +273,24 @@ def read_semantic_ready_article_v1(
         semantic_reading_model=semantic_reading_model,
     )
 
+    # Apply qualified contextual topic analysis only after
+    # readiness, canonical integrity and structural validation.
+    from backend.server.semantic_intelligence.contextual_topic_reader_v1 import (
+        analyze_native_topics_v1,
+    )
+
+    preliminary_orientation, final_orientation = (
+        analyze_native_topics_v1(
+            title=_require_text(
+                persisted_uucd_record.get("title"),
+                field_name="persisted_uucd_record.title",
+            ),
+            semantic_reading_model=semantic_reading_model,
+            preliminary_contract=preliminary_orientation,
+            final_contract=final_orientation,
+        )
+    )
+
     return {
         "schema_version":
             "semantic_intelligence_runtime_reader_result_v1",

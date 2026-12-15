@@ -1603,14 +1603,9 @@ LAST_ENGINE_OUTPUT = {
     };
 
     if (typeof window.lcAutosaveWorkspaceSession === "function") {
-      window.lcSetAutosaveStatus?.("saving");
       const autosaveResult = await lcPhase12DispatchAutosaveEventV2("after_engine_run");
 
-      if (autosaveResult && autosaveResult.ok) {
-        window.lcSetAutosaveStatus?.("saved");
-      } else {
-        window.lcSetAutosaveStatus?.("error", autosaveResult);
-      }
+      // Save status owned by centralized scheduler.
     }
   } catch (autosaveErr) {
     console.warn("[LinkCraftor Autosave] after engine run failed:", autosaveErr);
@@ -2378,6 +2373,19 @@ fileInput?.addEventListener("change", async () => {
   const fl = fileInput.files;
   if (!fl || !fl.length) return;
 
+  const runtime = lcPhase12RuntimeV2();
+
+  if (runtime.operation || runtime.upload ||
+      lcPhase12StartupRecoveryV1() ||
+      !lcPhase12ReadLifecycleV2()) {
+    alert("Complete the current workspace operation before uploading.");
+    return;
+  }
+
+  runtime.upload = true;
+
+  try {
+
   safeSetText(errorBox, "", "error");
 
   let sessExt = canonicalSessionFormat(
@@ -2471,22 +2479,17 @@ fileInput?.addEventListener("change", async () => {
 
     // Phase 1 recovery:
     // Do not block editor display on autosave after upload.
-    setTimeout(async () => {
+    {
       try {
         if (typeof window.lcAutosaveWorkspaceSession === "function") {
-          window.lcSetAutosaveStatus?.("saving");
           const autosaveResult = await lcPhase12DispatchAutosaveEventV2("after_document_upload");
-          if (autosaveResult && autosaveResult.ok) {
-            window.lcSetAutosaveStatus?.("saved");
-          } else {
-            window.lcSetAutosaveStatus?.("error", autosaveResult);
-          }
+          // Save status owned by centralized scheduler.
         }
       } catch (autosaveErr) {
         console.warn("[LinkCraftor Autosave] after upload failed:", autosaveErr);
         window.lcSetAutosaveStatus?.("error", autosaveErr);
       }
-    }, 0);
+    }
 
     const msgParts = [`Uploaded ${accepted} file(s)`];
 
@@ -2503,6 +2506,10 @@ fileInput?.addEventListener("change", async () => {
     safeSetText(errorBox, "Upload failed: " + (e?.message || e), "error");
   } finally {
     if (fileInput) fileInput.value = "";
+  }
+
+  } finally {
+    runtime.upload = false;
   }
 });
 
@@ -2585,7 +2592,7 @@ const EXTERNAL_API_BASE = "";
    EDITOR + DOC NAV (unchanged)
    ========================================================================== */
 
-editor?.addEventListener("input", () => {
+viewerEl?.addEventListener("input", () => {
   if (currentIndex >= 0 && docs[currentIndex]) {
     docs[currentIndex].text = viewerEl?.textContent || "";
     docs[currentIndex].html = viewerEl?.innerHTML || "";
@@ -4530,11 +4537,7 @@ function rememberAppliedLink(phrase, topicId, url, title, kind) {
           if (typeof window.lcAutosaveWorkspaceSession === "function") {
             lcPhase12DispatchAutosaveEventV2("after_accept_link")
               .then(function(result){
-                if (result && result.ok) {
-                  window.lcSetAutosaveStatus?.("saved");
-                } else {
-                  window.lcSetAutosaveStatus?.("error", result);
-                }
+                // Save status owned by centralized scheduler.
               })
               .catch(function(err){
                 console.warn("[LinkCraftor Autosave] after accept link failed:", err);
@@ -5256,6 +5259,7 @@ function lcPhase12ValidateRecoveryV2(state,ctx){
   return Number.isInteger(state.currentIndex) && (state.docs.length ? state.currentIndex>=0&&state.currentIndex<state.docs.length : state.currentIndex===-1);
 }
 function saveState(){
+  if (lcPhase12StartupRecoveryV1()) return false;
   try {
     const ctx=lcPhase12RecoveryContextV2(window,localStorage);
     if(!ctx) return false;
@@ -5270,6 +5274,11 @@ function loadState(){
     const ctx=lcPhase12RecoveryContextV2(window,localStorage);
     if(!ctx) return false;
     const raw=localStorage.getItem(lcPhase12RecoveryKeyV2(ctx));
+    const recovery =
+      lcPhase12StageStartupRecoveryV1(ctx,raw);
+
+    recovery.loading = true;
+
     if(!raw) return false;
     const state=JSON.parse(raw);
     if(!lcPhase12ValidateRecoveryV2(state,ctx)||!state.docs.length) return false;
@@ -5280,6 +5289,10 @@ function loadState(){
     renderDoc(state.currentIndex);
     return true;
   } catch { return false; }
+  finally {
+    const recovery = lcPhase12StartupRecoveryV1();
+    if (recovery) recovery.loading = false;
+  }
 }
 // LC_PHASE12_SCOPED_RECOVERY_V2_END
 function clearState(){
@@ -6257,14 +6270,9 @@ function wireDecisionButtons(){
         });
 
         if (typeof window.lcAutosaveWorkspaceSession === "function") {
-          window.lcSetAutosaveStatus?.("saving");
           const autosaveResult = await lcPhase12DispatchAutosaveEventV2("after_reject_link");
 
-          if (autosaveResult && autosaveResult.ok) {
-            window.lcSetAutosaveStatus?.("saved");
-          } else {
-            window.lcSetAutosaveStatus?.("error", autosaveResult);
-          }
+          // Save status owned by centralized scheduler.
         }
       } catch (autosaveErr) {
         console.warn("[LinkCraftor Autosave] after reject link failed:", autosaveErr);
@@ -6805,9 +6813,29 @@ document.addEventListener("DOMContentLoaded", () => {
     window.CURRENT_WORKSPACE_ID = savedWorkspaceId;
     window.LC_WORKSPACE_ID = savedWorkspaceId;
 
+    const recoveredSessionId =
+      localStorage.getItem(
+        "lc_active_session_id_" + savedWorkspaceId
+      );
+
+    if (recoveredSessionId) {
+
+      const recoveryContext = {
+        workspace_id:savedWorkspaceId,
+        session_id:recoveredSessionId
+      };
+
+      lcPhase12StageStartupRecoveryV1(
+        recoveryContext,
+        localStorage.getItem(
+          lcPhase12RecoveryKeyV2(recoveryContext)
+        )
+      );
+    }
+
     lcPhase12RecordLifecycleV2(
       savedWorkspaceId,
-      localStorage.getItem("lc_active_session_id_" + savedWorkspaceId)
+      recoveredSessionId
     );
 
     // F18_2_REFRESH_STATUS_FAIL_CLOSED
@@ -6931,6 +6959,21 @@ document.addEventListener("DOMContentLoaded", () => {
       : hostname;
     const siteUrl = `${parsedWebsite.protocol}//${domain}/`;
 
+    if (getCurrentWorkspaceId("") || docs.length) {
+      alert(
+        "Disconnect the current workspace before creating another workspace."
+      );
+      return;
+    }
+
+    const transition =
+      lcPhase12BeginTransitionV2("connect");
+
+    if (!transition) {
+      alert("Another workspace operation is active. Please retry.");
+      return;
+    }
+
     const previousButtonText = btnConnectDomain.textContent;
     btnConnectDomain.disabled = true;
     btnConnectDomain.textContent = "Connecting...";
@@ -7015,7 +7058,12 @@ document.addEventListener("DOMContentLoaded", () => {
         window.LC_ACTIVE_SESSION_ID = sessionId;
         window.LC_ACTIVE_SESSION_TITLE = workspaceName;
 
-        lcPhase12RecordLifecycleV2(workspaceId, sessionId);
+        const binding =
+          lcPhase12RecordLifecycleV2(workspaceId, sessionId);
+
+        if (!binding || binding.ok !== true) {
+          throw new Error("New workspace lifecycle binding failed");
+        }
 
         window.LC_CONNECTED_DOMAIN = cleanDomain;
         window.CURRENT_DOMAIN = cleanDomain;
@@ -7054,6 +7102,8 @@ document.addEventListener("DOMContentLoaded", () => {
         "status before trying again."
       );
     } finally {
+      lcPhase12EndTransitionV2(transition);
+
       if (!protectUncertainConnectAttempt()) {
         btnConnectDomain.disabled = false;
         btnConnectDomain.textContent = previousButtonText;
@@ -8016,34 +8066,67 @@ if (!window.__tmsReplyComposerBound) {
     });
 
     logoutBtn.addEventListener("click", async () => {
+      const transition =
+        lcPhase12BeginTransitionV2("logout");
+
+      if (!transition) {
+        alert("Another workspace operation is active. Please retry.");
+        return;
+      }
+
+      try {
       const API_BASE = (window.LINKCRAFTOR_API_BASE || "http://127.0.0.1:8001").replace(/\/+$/, "");
       const ws = getCurrentWorkspaceId("");
 
+
         try {
-          if (typeof window.lcAutosaveWorkspaceSession === "function") {
-            window.lcSetAutosaveStatus?.("saving");
+          const result =
+            await lcPhase12LogoutPersistenceV2(ws);
 
-            const autosaveResult =
-              await window.lcAutosaveWorkspaceSession("before_logout_final_autosave");
+          if (!result || result.ok !== true) {
+            console.warn(
+              "[Logout] Persistence not confirmed",
+              result
+            );
 
-            if (autosaveResult && autosaveResult.ok) {
-              window.lcSetAutosaveStatus?.("saved");
-              console.log("[Logout] Final autosave completed");
-            } else {
-              console.warn("[Logout] Final autosave returned failure", autosaveResult);
-              window.lcSetAutosaveStatus?.("error", autosaveResult);
-              showToast?.(errorBox, "Logout stopped: final autosave failed.", 2600);
-              return;
-            }
+            window.lcSetAutosaveStatus?.("error", result);
+
+            showToast?.(
+              errorBox,
+              "Logout stopped: pending changes could not be confirmed. Please retry.",
+              3000
+            );
+
+            return;
           }
+
+          if (getCurrentWorkspaceId("") !== ws) {
+            console.warn("[Logout] Workspace changed");
+            return;
+          }
+
+          console.log(
+            "[Logout] Persistence prerequisite completed"
+          );
+
         } catch (autosaveErr) {
-          console.warn("[Logout] Final autosave failed", autosaveErr);
+          console.warn(
+            "[Logout] Persistence failed",
+            autosaveErr
+          );
+
           window.lcSetAutosaveStatus?.("error", autosaveErr);
-          showToast?.(errorBox, "Logout stopped: final autosave failed.", 2600);
+
+          showToast?.(
+            errorBox,
+            "Logout stopped: final autosave failed.",
+            3000
+          );
+
           return;
         }
 
-
+      lcPhase12RuntimeV2().hydrating = true;
 
       const domainModal = document.getElementById("domainModal");
       const domainInput = document.getElementById("domainInput");
@@ -8235,6 +8318,9 @@ if (!window.__tmsReplyComposerBound) {
       }
 
       console.log("[Logout] Hard workspace disconnect complete. Domain reconnect required.");
+      } finally {
+        lcPhase12EndTransitionV2(transition);
+      }
     });
   });
 })();
@@ -8447,11 +8533,22 @@ function lcPhase12CaptureSessionV2(reason, context) {
   const empty = source.length === 0;
 
   if (empty) {
+    const baseline = window.LC_PHASE12_RESTORE_BASELINE;
+
+    const confirmedEmptyRestore =
+      reason === "restore_baseline" &&
+      baseline?.ok === true &&
+      Array.isArray(baseline.payload?.documents) &&
+      baseline.payload.documents.length === 0 &&
+      baseline.payload.active_document_id === "" &&
+      lcPhase12SameLifecycleV2(baseline.receipt,context);
+
     if (index !== -1 ||
         window.LC_ACTIVE_DOC_ID !== "" ||
-        !lcPhase12GetDeletionGateV2().permitsEmpty(
-          context, source, window.LC_ACTIVE_DOC_ID
-        )) {
+        (!confirmedEmptyRestore &&
+         !lcPhase12GetDeletionGateV2().permitsEmpty(
+           context, source, window.LC_ACTIVE_DOC_ID
+         ))) {
       throw new Error('Unqualified empty document collection');
     }
   } else if (index < 0 || index >= source.length) {
@@ -8487,21 +8584,80 @@ function lcPhase12CaptureSessionV2(reason, context) {
 }
 // No live instance is created in batch A. Batch B must install the validated
 // workspace/session capture and transport adapters and replace legacy status handling.
-function lcPhase12GetStagedBridgeV2(){ return null; }
-function lcPhase12DispatchAutosaveEventV2(reason) {
+function lcPhase12GetStagedBridgeV2(){
+  return lcPhase12GetLiveBridgeV2();
+}
+
+function lcPhase12IsRetainedEventV2(reason) {
+  return [
+    "after_document_upload",
+    "after_article_edit",
+    "after_engine_run",
+    "after_accept_link",
+    "after_reject_link",
+    "after_manual_link_change",
+    "after_document_selection",
+    "after_document_removal"
+  ].includes(reason);
+}
+
+function lcPhase12IsDeferredImportV2(reason) {
+  return reason === "after_draft_import" ||
+         reason === "after_sitemap_import";
+}
+
+function lcPhase12RouteRetainedEventV2(reason) {
+  if (lcPhase12RuntimeV2().hydrating) {
+    return {ok:true,skipped:true,reason:"lifecycle_hydration"};
+  }
+
+  const recoveryGuard =
+    lcPhase12RecoveryMutationGuardV1();
+
+  if (recoveryGuard) return recoveryGuard;
+
+  if (!lcPhase12IsRetainedEventV2(reason)) {
+    return {
+      ok:false,
+      reason:"unsupported_retained_event"
+    };
+  }
+
   if (reason === "after_document_upload") {
     lcPhase12GetDeletionGateV2().invalidate();
   }
 
   const bridge = lcPhase12GetStagedBridgeV2();
-  // Legacy status callers must be migrated before a live bridge is bound.
-  if (bridge) return Promise.resolve(bridge.note(reason));
-  return window.lcAutosaveWorkspaceSession(reason);
+
+  if (!bridge) {
+    const result = {
+      ok:false,
+      reason:"central_autosave_binding_unavailable"
+    };
+
+    lcSetAutosaveStatus("error", result);
+    return result;
+  }
+
+  return bridge.note(reason);
 }
+
+function lcPhase12DispatchAutosaveEventV2(reason) {
+  // Existing import compatibility remains outside
+  // the retained Phase 12 scheduler scope.
+  if (lcPhase12IsDeferredImportV2(reason)) {
+    return window.lcAutosaveWorkspaceSession(reason);
+  }
+
+  return Promise.resolve(
+    lcPhase12RouteRetainedEventV2(reason)
+  );
+}
+
 function lcPhase12NoteEditorMutationV2(reason) {
-  const bridge = lcPhase12GetStagedBridgeV2();
-  return bridge ? bridge.note(reason) : {ok:true, staged:true};
+  return lcPhase12RouteRetainedEventV2(reason);
 }
+
 // LC_PHASE12_EVENT_BRIDGE_V2_END
 
 // LC_PHASE12_TRANSPORT_BINDING_V2_BEGIN
@@ -8512,22 +8668,162 @@ function lcCreateAutosaveTransportBindingV2({fetchImpl, readContext, capture, on
   if (typeof fetchImpl !== 'function' || typeof readContext !== 'function' || typeof capture !== 'function')
     throw new TypeError('Missing autosave adapters');
   let bound = null;
+
+  // Revision state is private to this transport instance.
+  // "new" is conditional creation only, never permission
+  // to overwrite an existing saved session.
+
+  let lcRevision = "new";
+  let lcRevisionConflict = false;
+  let lcBindingGeneration = 0;
+
+  const lcValidRevision = value =>
+    typeof value === "string" &&
+    /^r1-[0-9a-f]{64}$/.test(value);
+
+  function lcResetRevisionOwnership() {
+    lcBindingGeneration++;
+    lcRevision = "new";
+    lcRevisionConflict = false;
+  }
   const valid = v => typeof v === 'string' && /^[A-Za-z0-9_][A-Za-z0-9_-]*$/.test(v) &&
     !['default','null','undefined','autosave_fallback_session'].includes(v.toLowerCase());
   const same = (a,b) => !!a && !!b && a.workspace_id === b.workspace_id && a.session_id === b.session_id;
   const current = ctx => same(ctx,bound) && same(ctx,readContext());
+
   async function persist(payload) {
-    if (!current(payload)) throw new Error('Autosave context changed');
-    const res = await fetchImpl('/api/workspace/autosave', {method:'POST',
-      headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
-    if (!res || res.ok !== true) throw new Error('Autosave HTTP failure');
+
+    if (!current(payload)) {
+      throw new Error("Autosave context changed");
+    }
+
+    if (lcRevisionConflict) {
+      throw new Error(
+        "revision_conflict_requires_resolution"
+      );
+    }
+
+    const generation = lcBindingGeneration;
+    const expected = lcRevision;
+
+    if (expected !== "new" &&
+        !lcValidRevision(expected)) {
+
+      throw new Error("revision_baseline_unavailable");
+    }
+
+    const request = {
+      ...payload,
+      expected_revision:expected
+    };
+
+    const res = await fetchImpl(
+      "/api/workspace/autosave",
+      {
+        method:"POST",
+        headers:{
+          "Content-Type":"application/json"
+        },
+        body:JSON.stringify(request)
+      }
+    );
+
+    if (
+      generation !== lcBindingGeneration ||
+      !current(payload)
+    ) {
+      throw new Error(
+        "stale_revision_response_context"
+      );
+    }
+
+    if (!res) {
+      throw new Error("Autosave response unavailable");
+    }
+
+    if (res.status === 409) {
+
+      // Never adopt the revision reported by a conflict.
+      // The customer's working changes remain pending.
+
+      lcRevisionConflict = true;
+
+      throw new Error(
+        "revision_conflict_requires_resolution"
+      );
+    }
+
+    if (res.ok !== true) {
+      throw new Error(
+        "Autosave HTTP failure: " + res.status
+      );
+    }
+
     const receipt = await res.json();
-    if (!receipt || receipt.ok !== true || !same(receipt,payload) ||
-        typeof receipt.saved_at !== 'string' || !receipt.saved_at.trim())
-      throw new Error('Invalid autosave acknowledgement');
+
+    if (
+      generation !== lcBindingGeneration ||
+      !current(payload)
+    ) {
+      throw new Error(
+        "stale_revision_response_context"
+      );
+    }
+
+    if (
+      !receipt ||
+      receipt.ok !== true ||
+      !same(receipt,payload) ||
+      typeof receipt.saved_at !== "string" ||
+      !receipt.saved_at.trim() ||
+      !Number.isFinite(
+        Date.parse(receipt.saved_at)
+      ) ||
+      receipt.previous_revision !== expected ||
+      !lcValidRevision(receipt.revision) ||
+      receipt.revision === expected
+    ) {
+      throw new Error(
+        "Invalid autosave revision acknowledgement"
+      );
+    }
+
+    // Only a fully validated acknowledgement advances
+    // the confirmed revision.
+
+    lcRevision = receipt.revision;
+
     return receipt;
   }
-  const scheduler = lcCreateChangeDrivenAutosaveV2({persist,contextIsCurrent:current,onStatus,now,schedule,cancel});
+
+  const scheduler = lcCreateChangeDrivenAutosaveV2({
+    persist,
+    contextIsCurrent:current,
+
+    onStatus(status,ctx,detail) {
+
+      if (lcRevisionConflict) {
+
+        onStatus(
+          "conflict",
+          ctx,
+          {
+            reason:"revision_conflict_requires_resolution",
+            expected_revision:lcRevision,
+            changes_retained:true
+          }
+        );
+
+        return;
+      }
+
+      onStatus(status,ctx,detail);
+    },
+
+    now,
+    schedule,
+    cancel
+  });
   function bind(ctx) {
     if (!ctx || !valid(ctx.workspace_id) || !valid(ctx.session_id) || !same(ctx,readContext()))
       return {ok:false,reason:'invalid_context'};
@@ -8537,13 +8833,14 @@ function lcCreateAutosaveTransportBindingV2({fetchImpl, readContext, capture, on
       if (state.pending || state.saving) return {ok:false,reason:'previous_session_unsaved'};
       scheduler.suspend(bound);
     }
+    lcResetRevisionOwnership();
     bound = {workspace_id:ctx.workspace_id,session_id:ctx.session_id};
     return {ok:true};
   }
-  function note(reason) {
+  function note(reason, compatibility = false) {
     if (!bound || !current(bound)) return {ok:false,reason:'inactive_context'};
     if (!['after_document_upload','after_article_edit','after_engine_run','after_accept_link',
-      'after_reject_link','after_manual_link_change','after_document_selection','after_document_removal'].includes(reason))
+      'after_reject_link','after_manual_link_change','after_document_selection','after_document_removal'].includes(reason) && !(compatibility === true && ['after_draft_import','after_sitemap_import'].includes(reason)))
       return {ok:false,reason:'unsupported_event'};
     try {
       const payload = capture(reason,{...bound});
@@ -8557,17 +8854,56 @@ function lcCreateAutosaveTransportBindingV2({fetchImpl, readContext, capture, on
       return scheduler.mark(payload);
     } catch(err) { return {ok:false,reason:'capture_failed',error:String(err.message||err)}; }
   }
+
   function seedConfirmed(payload, receipt) {
-    return !!bound && current(bound) && same(payload,bound) && scheduler.seedConfirmed(payload,receipt);
+
+    if (
+      !bound ||
+      !current(bound) ||
+      !same(payload,bound) ||
+      !same(receipt,bound) ||
+      !lcValidRevision(receipt?.revision) ||
+      lcRevisionConflict ||
+      lcRevision !== "new"
+    ) {
+      return false;
+    }
+
+    const accepted = scheduler.seedConfirmed(
+      payload,
+      receipt
+    );
+
+    if (accepted !== true) {
+      return false;
+    }
+
+    // Revision ownership follows successful restoration
+    // baseline confirmation, not merely a GET response.
+
+    lcRevision = receipt.revision;
+
+    return true;
   }
+
   function flush() { return bound ? scheduler.flush(bound) : Promise.resolve({ok:false,reason:'inactive_context'}); }
-  function inspect() { return bound ? scheduler.inspect(bound) : {pending:false,saving:false,scheduled:false,confirmed:false}; }
+  function inspectBase() { return bound ? scheduler.inspect(bound) : {pending:false,saving:false,scheduled:false,confirmed:false}; }
+  function inspect() {
+
+    return {
+      ...inspectBase(),
+      revision:bound ? lcRevision : null,
+      conflict:!!bound && lcRevisionConflict
+    };
+  }
+
   function unbind() {
     if (bound) {
       const state = scheduler.inspect(bound);
       if (state.pending || state.saving) return {ok:false,reason:'session_unsaved'};
       scheduler.suspend(bound);
     }
+    lcResetRevisionOwnership();
     bound = null; return {ok:true};
   }
   return Object.freeze({bind,note,seedConfirmed,flush,inspect,unbind});
@@ -8599,6 +8935,7 @@ function lcPhase12LifecycleIdentityV2(expectedWorkspace, expectedSession) {
 }
 
 function lcPhase12RecordLifecycleV2(workspaceId, sessionId) {
+  lcPhase12InvalidateRestoreBaselineV2();
   lcPhase12GetDeletionGateV2().invalidate();
 
   const ctx = lcPhase12LifecycleIdentityV2(
@@ -8611,8 +8948,9 @@ function lcPhase12RecordLifecycleV2(workspaceId, sessionId) {
   }
 
   window.LC_PHASE12_LIFECYCLE_CONTEXT = ctx;
+  window.LC_ACTIVE_SESSION_ID = ctx.session_id;
 
-  return {ok:true, context:ctx};
+  return lcPhase12BindRuntimeV2();
 }
 
 function lcPhase12ReadLifecycleV2() {
@@ -8627,6 +8965,7 @@ function lcPhase12ReadLifecycleV2() {
 }
 
 function lcPhase12ClearLifecycleV2() {
+  lcPhase12InvalidateRestoreBaselineV2();
   lcPhase12GetDeletionGateV2().invalidate();
 
   window.LC_PHASE12_LIFECYCLE_CONTEXT = null;
@@ -8734,6 +9073,1205 @@ function lcPhase12ValidateRestoreDocumentsV2(block) {
 }
 
 // LC_PHASE12_RESTORE_VALIDATION_V2_END
+
+// LC_PHASE12_RESTORE_BASELINE_V2_BEGIN
+
+function lcPhase12BuildRestoreBaselineV2(data, ctx) {
+  if (!ctx || !data || data.ok !== true ||
+      data.workspace_id !== ctx.workspace_id ||
+      data.session_id !== ctx.session_id) {
+    return {ok:false, reason:"restore_identity_mismatch"};
+  }
+
+  const m = data.manifest;
+  const d = data.documents;
+  const imports = data.imported_sitemaps;
+  const drafts = data.draft_topics;
+  const engine = data.engine_state;
+  const decisions = data.decisions;
+
+  const blocks = [m, d, imports, drafts, engine, decisions];
+
+  if (blocks.some(b =>
+      !b || typeof b !== "object" || Array.isArray(b))) {
+    return {ok:false, reason:"incomplete_restore_record"};
+  }
+
+  if (blocks.some(b =>
+      b.workspace_id !== ctx.workspace_id ||
+      b.session_id !== ctx.session_id)) {
+    return {ok:false, reason:"restore_block_identity_mismatch"};
+  }
+
+  const savedAt = m.updated_at;
+
+  if (typeof savedAt !== "string" ||
+      !savedAt.trim() ||
+      !Number.isFinite(Date.parse(savedAt)) ||
+      blocks.some(b => b.updated_at !== savedAt)) {
+    return {ok:false, reason:"inconsistent_restore_timestamp"};
+  }
+
+  const validation = lcPhase12ValidateRestoreDocumentsV2(d);
+
+  if (!validation.ok) return validation;
+
+  if (m.active_document_id !== d.active_document_id ||
+      engine.active_document_id !== d.active_document_id) {
+    return {ok:false, reason:"restore_selection_mismatch"};
+  }
+
+  if (typeof m.title !== "string" ||
+      !m.title.trim() ||
+      typeof m.domain !== "string" ||
+      imports.domain !== m.domain ||
+      engine.domain !== m.domain ||
+      !Array.isArray(imports.imported_urls) ||
+      !Array.isArray(drafts.draft_topics) ||
+      !Array.isArray(decisions.decisions) ||
+      !Array.isArray(engine.accepted_links) ||
+      !Array.isArray(engine.rejected_links) ||
+      !Array.isArray(engine.manual_links) ||
+      !engine.raw_state ||
+      typeof engine.raw_state !== "object" ||
+      Array.isArray(engine.raw_state)) {
+    return {ok:false, reason:"incomplete_restore_payload"};
+  }
+
+  const documents = d.documents.map(doc => {
+    const id = doc.document_id || doc.doc_id || doc.docId;
+
+    return {
+      document_id:id,
+      doc_id:id,
+      docId:id,
+      title:doc.title || doc.filename || "Untitled Document",
+      filename:doc.filename || "",
+      ext:doc.ext ||
+        ((doc.filename || "").match(/\.[^.]+$/)?.[0] || ""),
+      html:doc.html,
+      text:doc.text,
+      metadata:doc.metadata || {},
+      code:doc.code || doc.shortCode || ""
+    };
+  });
+
+  const payload = {
+    workspace_id:ctx.workspace_id,
+    session_id:ctx.session_id,
+    domain:m.domain,
+    title:m.title,
+    active_document_id:d.active_document_id,
+    documents,
+    imported_urls:imports.imported_urls,
+    draft_topics:drafts.draft_topics,
+    engine_state:{
+      ...engine.raw_state,
+      last_engine_run:engine.last_engine_run || null,
+      accepted_links:engine.accepted_links,
+      rejected_links:engine.rejected_links,
+      manual_links:engine.manual_links
+    },
+    decisions:decisions.decisions
+  };
+
+  if (
+    typeof data.revision !== "string" ||
+    !/^r1-[0-9a-f]{64}$/.test(data.revision)
+  ) {
+    return {
+      ok:false,
+      reason:"restore_revision_unavailable"
+    };
+  }
+
+  const receipt = {
+    ok:true,
+    workspace_id:ctx.workspace_id,
+    session_id:ctx.session_id,
+    saved_at:savedAt,
+    revision:data.revision
+  };
+
+  return {
+    ok:true,
+    payload:JSON.parse(JSON.stringify(payload)),
+    receipt:Object.freeze(receipt)
+  };
+}
+
+function lcPhase12RecordRestoreBaselineV2(data) {
+  window.LC_PHASE12_RESTORE_BASELINE = null;
+
+  const ctx = lcPhase12ReadLifecycleV2();
+
+  if (!ctx) {
+    return {ok:false, reason:"inactive_restore_context"};
+  }
+
+  const baseline = lcPhase12BuildRestoreBaselineV2(data, ctx);
+
+  if (!baseline.ok) return baseline;
+
+  window.LC_PHASE12_RESTORE_BASELINE =
+    JSON.parse(JSON.stringify(baseline));
+
+  return {ok:true};
+}
+
+function lcPhase12InvalidateRestoreBaselineV2() {
+  window.LC_PHASE12_RESTORE_BASELINE = null;
+}
+
+function lcPhase12ComparableRestoreV2(value, path = []) {
+  if (Array.isArray(value)) {
+    return value.map((v,i) =>
+      lcPhase12ComparableRestoreV2(v,[...path,String(i)])
+    );
+  }
+
+  if (value && typeof value === "object") {
+    const output = Object.create(null);
+
+    for (const key of Object.keys(value).sort()) {
+      if (path.join(".") === "engine_state" &&
+          key === "reason") continue;
+
+      if (path.join(".") === "engine_state.last_engine_run" &&
+          key === "completed_at") continue;
+
+      if (path.length === 3 &&
+          path[0] === "documents" &&
+          path[2] === "metadata" &&
+          value.source === "frontend_autosave" &&
+          key === "captured_at") continue;
+
+      output[key] = lcPhase12ComparableRestoreV2(
+        value[key], [...path,key]
+      );
+    }
+
+    return output;
+  }
+
+  return value;
+}
+
+function lcPhase12SeedRestoreBaselineV2(adapter, workingPayload) {
+  const record = window.LC_PHASE12_RESTORE_BASELINE;
+  const ctx = lcPhase12ReadLifecycleV2();
+
+  if (!record || !record.ok || !ctx ||
+      !adapter ||
+      typeof adapter.seedConfirmed !== "function" ||
+      !workingPayload ||
+      workingPayload.workspace_id !== ctx.workspace_id ||
+      workingPayload.session_id !== ctx.session_id ||
+      record.receipt.workspace_id !== ctx.workspace_id ||
+      record.receipt.session_id !== ctx.session_id) {
+    return false;
+  }
+
+  const expected = JSON.stringify(
+    lcPhase12ComparableRestoreV2(record.payload)
+  );
+
+  const actual = JSON.stringify(
+    lcPhase12ComparableRestoreV2(workingPayload)
+  );
+
+  if (expected !== actual) return false;
+
+  const seeded = adapter.seedConfirmed(
+    workingPayload, record.receipt
+  );
+
+  if (seeded === true) {
+    lcPhase12InvalidateRestoreBaselineV2();
+  }
+
+  return seeded === true;
+}
+
+// LC_PHASE12_RESTORE_BASELINE_V2_END
+
+// LC_PHASE12_STATUS_LOGOUT_V2_BEGIN
+
+function lcPhase12SameLifecycleV2(a, b) {
+  return !!a && !!b &&
+    typeof a.workspace_id === "string" &&
+    typeof a.session_id === "string" &&
+    !!a.workspace_id &&
+    !!a.session_id &&
+    a.workspace_id === b.workspace_id &&
+    a.session_id === b.session_id;
+}
+
+function lcPhase12CreateStatusHandlerV2(options) {
+  const readContext = options.readContext;
+  const display = options.display;
+  const inspect = options.inspect;
+
+  return function(status, ctx, detail) {
+    if (!lcPhase12SameLifecycleV2(ctx, readContext())) {
+      return false;
+    }
+
+    if (status === "pending" || status === "dirty") {
+      display("pending", detail);
+      return true;
+    }
+
+    if (status === "saving") {
+      display("saving", detail);
+      return true;
+    }
+
+    if (status === "conflict") {
+      display("conflict", detail);
+      return true;
+    }
+
+    if (status === "error") {
+      display("error", detail);
+      return true;
+    }
+
+    if (status === "saved") {
+      const state = inspect();
+
+      if (!state || state.confirmed !== true) {
+        return false;
+      }
+
+      if (state.pending || state.saving) {
+        display("pending");
+        return true;
+      }
+
+      display("saved", detail);
+      return true;
+    }
+
+    if (status === "idle" || status === "unchanged") {
+      return true;
+    }
+
+    return false;
+  };
+}
+
+function lcPhase12LegacyResultStatusV2(result) {
+  if (!result || result.ok !== true) {
+    return "error";
+  }
+
+  if (result.pending === true || result.changed === true) {
+    return "pending";
+  }
+
+  if (result.skipped === true || result.changed === false) {
+    return "idle";
+  }
+
+  if (
+    typeof result.saved_at === "string" &&
+    result.saved_at.trim() &&
+    Number.isFinite(Date.parse(result.saved_at))
+  ) {
+    return "saved";
+  }
+
+  return "error";
+}
+
+function lcPhase12DisplayLegacyResultV2(result) {
+  const status = lcPhase12LegacyResultStatusV2(result);
+  lcSetAutosaveStatus(status, result);
+  return status;
+}
+
+async function lcPhase12PrepareLogoutV2(
+  adapter, ctx, readContext
+) {
+  function current() {
+    return lcPhase12SameLifecycleV2(ctx, readContext());
+  }
+
+  if (!current()) {
+    return {ok:false, reason:"logout_context_unavailable"};
+  }
+
+  if (
+    !adapter ||
+    typeof adapter.inspect !== "function" ||
+    typeof adapter.flush !== "function" ||
+    typeof adapter.unbind !== "function"
+  ) {
+    return {ok:false, reason:"autosave_adapter_unavailable"};
+  }
+
+  try {
+    let state = adapter.inspect();
+
+    if (!state) {
+      return {ok:false, reason:"autosave_state_unavailable"};
+    }
+
+    if (state.saving) {
+      return {
+        ok:false,
+        reason:"autosave_in_progress_retry_logout"
+      };
+    }
+
+    let flushed = false;
+
+    if (state.pending) {
+      const result = await adapter.flush();
+
+      if (!result || result.ok !== true) {
+        return {
+          ok:false,
+          reason:"logout_flush_failed",
+          detail:result || null
+        };
+      }
+
+      flushed = true;
+    }
+
+    if (!current()) {
+      return {ok:false, reason:"logout_context_changed"};
+    }
+
+    state = adapter.inspect();
+
+    if (!state || state.pending || state.saving) {
+      return {
+        ok:false,
+        reason:"logout_changes_remain_pending"
+      };
+    }
+
+    if (flushed && state.confirmed !== true) {
+      return {
+        ok:false,
+        reason:"logout_persistence_unconfirmed"
+      };
+    }
+
+    const released = adapter.unbind();
+
+    if (!released || released.ok !== true) {
+      return {
+        ok:false,
+        reason:"logout_binding_release_failed"
+      };
+    }
+
+    return {
+      ok:true,
+      flushed,
+      skipped:!flushed
+    };
+
+  } catch(error) {
+    return {
+      ok:false,
+      reason:"logout_persistence_exception",
+      detail:String(error?.message || error)
+    };
+  }
+}
+
+
+async function lcPhase12LogoutPersistenceV2(workspaceId) {
+  if (!workspaceId) {
+    return lcPhase12CaptureBeforeLeaveV2();
+  }
+
+  const ctx = lcPhase12ReadLifecycleV2();
+
+  if (!ctx || ctx.workspace_id !== workspaceId) {
+    return {ok:false,reason:"logout_context_mismatch"};
+  }
+
+  const capture = lcPhase12CaptureBeforeLeaveV2();
+
+  if (!capture || capture.ok !== true) {
+    return capture;
+  }
+
+  const bridge = lcPhase12GetLiveBridgeV2();
+
+  if (!bridge) {
+    return {ok:false,reason:"logout_binding_unavailable"};
+  }
+
+  return lcPhase12PrepareLogoutV2(
+    bridge,ctx,lcPhase12ReadLifecycleV2
+  );
+}
+
+// LC_PHASE12_STATUS_LOGOUT_V2_END
+
+// LC_PHASE12_ACTIVATION_COMPOSITION_V2_BEGIN
+
+// Compose the existing qualified components.
+// No browser instance is created by this declaration.
+
+function lcPhase12CreateActivationV2(options = {}) {
+  const fetchImpl =
+    options.fetchImpl ||
+    ((url, init) => window.fetch(url, init));
+
+  const capture =
+    options.capture || lcPhase12CaptureSessionV2;
+
+  const display =
+    options.display || lcSetAutosaveStatus;
+
+  const permitsEmpty =
+    options.permitsEmpty ||
+    ((ctx, documents, activeId) =>
+      lcPhase12GetDeletionGateV2().permitsEmpty(
+        ctx, documents, activeId
+      ));
+
+  let owned = null;
+  let adapter = null;
+
+  function readOwnedContext() {
+    const current = lcPhase12ReadLifecycleV2();
+
+    return lcPhase12SameLifecycleV2(current, owned)
+      ? current
+      : null;
+  }
+
+  const statusHandler =
+    lcPhase12CreateStatusHandlerV2({
+      readContext:readOwnedContext,
+      inspect:() => adapter ? adapter.inspect() : null,
+      display
+    });
+
+  adapter = lcCreateAutosaveTransportBindingV2({
+    fetchImpl,
+    readContext:lcPhase12ReadLifecycleV2,
+    capture,
+    permitsEmpty,
+    onStatus:statusHandler,
+    now:options.now,
+    schedule:options.schedule,
+    cancel:options.cancel
+  });
+
+  function bindCurrent() {
+    const ctx = lcPhase12ReadLifecycleV2();
+
+    if (!ctx) {
+      return {
+        ok:false,
+        reason:"lifecycle_context_unavailable"
+      };
+    }
+
+    const result = adapter.bind(ctx);
+
+    if (!result || result.ok !== true) {
+      return result || {
+        ok:false,
+        reason:"lifecycle_binding_failed"
+      };
+    }
+
+    owned = {
+      workspace_id:ctx.workspace_id,
+      session_id:ctx.session_id
+    };
+
+    return {ok:true, context:{...owned}};
+  }
+
+  function seedRestored() {
+    const ctx = readOwnedContext();
+
+    if (!ctx) {
+      return {
+        ok:false,
+        reason:"restore_context_unavailable"
+      };
+    }
+
+    try {
+      const payload = capture(
+        "restore_baseline", ctx
+      );
+
+      const seeded =
+        lcPhase12SeedRestoreBaselineV2(
+          adapter, payload
+        );
+
+      return seeded === true
+        ? {ok:true, seeded:true}
+        : {
+            ok:false,
+            seeded:false,
+            reason:"restore_baseline_unconfirmed"
+          };
+
+    } catch(error) {
+      return {
+        ok:false,
+        seeded:false,
+        reason:"restore_capture_failed",
+        error:String(error?.message || error)
+      };
+    }
+  }
+
+  function note(reason) {
+    const ctx = readOwnedContext();
+
+    if (!ctx) {
+      return {
+        ok:false,
+        reason:"inactive_lifecycle_binding"
+      };
+    }
+
+    const result = adapter.note(reason);
+
+    if (!result || result.ok !== true) {
+      statusHandler("error", ctx, result);
+    }
+
+    return result;
+  }
+
+  async function flush() {
+    if (!readOwnedContext()) {
+      return {
+        ok:false,
+        reason:"inactive_lifecycle_binding"
+      };
+    }
+
+    return adapter.flush();
+  }
+
+  function inspect() {
+    return adapter.inspect();
+  }
+
+  function unbind() {
+    const result = adapter.unbind();
+
+    if (result && result.ok === true) {
+      owned = null;
+    }
+
+    return result;
+  }
+
+
+  async function compatibility(reason) {
+    if (!lcPhase12IsDeferredImportV2(reason)) {
+      return {ok:false,reason:"unsupported_compatibility_event"};
+    }
+
+    const ctx = readOwnedContext();
+
+    if (!ctx) {
+      return {ok:false,reason:"inactive_lifecycle_binding"};
+    }
+
+    const result = adapter.note(reason,true);
+
+    if (!result || result.ok !== true) {
+      statusHandler("error",ctx,result);
+      return result;
+    }
+
+    const state = adapter.inspect();
+
+    if (!state.pending || state.saving) {
+      return result;
+    }
+
+    return adapter.flush();
+  }
+
+  function context() {
+    const ctx = readOwnedContext();
+    return ctx ? {...ctx} : null;
+  }
+
+  return Object.freeze({
+    bindCurrent,
+    seedRestored,
+    compatibility,
+    note,
+    flush,
+    inspect,
+    unbind,
+    context
+  });
+}
+
+// LC_PHASE12_ACTIVATION_COMPOSITION_V2_END
+
+// LC_PHASE12_LIVE_RUNTIME_V2_BEGIN
+
+function lcPhase12RuntimeV2() {
+  if (!window.LC_PHASE12_RUNTIME_V2) {
+    window.LC_PHASE12_RUNTIME_V2 = {
+      api:null,
+      operation:null,
+      hydrating:false,
+      upload:false,
+      captureFailed:false
+    };
+  }
+
+  return window.LC_PHASE12_RUNTIME_V2;
+}
+
+function lcPhase12BindRuntimeV2() {
+  const rt = lcPhase12RuntimeV2();
+  const ctx = lcPhase12ReadLifecycleV2();
+
+  if (!ctx) {
+    return {ok:false,reason:"lifecycle_context_unavailable"};
+  }
+
+  if (!rt.api) {
+    rt.api = lcPhase12CreateActivationV2();
+  }
+
+  const result = rt.api.bindCurrent();
+
+  if (!result || result.ok !== true) {
+    lcSetAutosaveStatus("error",result);
+    return result;
+  }
+
+  rt.captureFailed = false;
+
+  return {ok:true,context:ctx};
+}
+
+function lcPhase12GetLiveBridgeV2() {
+  const rt = lcPhase12RuntimeV2();
+  const api = rt.api;
+  const ctx = lcPhase12ReadLifecycleV2();
+
+  if (!api ||
+      !lcPhase12SameLifecycleV2(api.context(),ctx)) {
+    return null;
+  }
+
+  function current() {
+    return rt.api === api &&
+      lcPhase12SameLifecycleV2(
+        ctx,lcPhase12ReadLifecycleV2()
+      );
+  }
+
+  function note(reason) {
+    const recoveryGuard =
+      lcPhase12RecoveryMutationGuardV1();
+
+    if (recoveryGuard) return recoveryGuard;
+
+    if (!current()) {
+      return {ok:false,reason:"stale_runtime_binding"};
+    }
+
+    const result = api.note(reason);
+
+    rt.captureFailed = !result || result.ok !== true;
+
+    if (!rt.captureFailed &&
+        result.changed === false &&
+        !api.inspect().pending &&
+        !api.inspect().saving) {
+      lcSetAutosaveStatus("idle");
+    }
+
+    return result;
+  }
+
+  async function compatibility(reason) {
+    const recoveryGuard =
+      lcPhase12RecoveryMutationGuardV1();
+
+    if (recoveryGuard) return recoveryGuard;
+
+    if (!current()) {
+      return {ok:false,reason:"stale_runtime_binding"};
+    }
+
+    if (rt.operation || rt.hydrating) {
+      return {ok:false,reason:"workspace_transition_active"};
+    }
+
+    const result = await api.compatibility(reason);
+
+    if (current()) {
+      rt.captureFailed = !result || result.ok !== true;
+    }
+
+    return result;
+  }
+
+  function unbind() {
+    if (!current()) {
+      return {ok:false,reason:"stale_runtime_binding"};
+    }
+
+    const result = api.unbind();
+
+    if (result && result.ok === true) {
+      rt.api = null;
+      rt.captureFailed = false;
+    }
+
+    return result;
+  }
+
+  return {
+    note,
+    compatibility,
+    unbind,
+    inspect:()=>api.inspect(),
+    flush:()=>current()
+      ? api.flush()
+      : Promise.resolve({
+          ok:false,
+          reason:"stale_runtime_binding"
+        })
+  };
+}
+
+function lcPhase12BeginTransitionV2(operation) {
+  const rt = lcPhase12RuntimeV2();
+
+  if (rt.operation ||
+      rt.upload ||
+      window.__LC_RB2_RUNNING ||
+      rt.api?.inspect()?.saving) {
+    return null;
+  }
+
+  const token = {
+    operation,
+    previousInert:Boolean(document.body?.inert)
+  };
+
+  rt.operation = token;
+
+  if (document.body) {
+    document.body.inert = true;
+  }
+
+  return token;
+}
+
+function lcPhase12EndTransitionV2(token) {
+  const rt = lcPhase12RuntimeV2();
+
+  if (rt.operation !== token) return;
+
+  rt.operation = null;
+  rt.hydrating = false;
+
+  if (document.body) {
+    document.body.inert = token.previousInert;
+  }
+}
+
+function lcPhase12CaptureBeforeLeaveV2() {
+
+  if (lcPhase12StartupRecoveryV1()) {
+    lcSetAutosaveStatus("recovery_conflict");
+
+    return {
+      ok:false,
+      reason:"startup_revision_unconfirmed"
+    };
+  }
+
+  const rt = lcPhase12RuntimeV2();
+  const ctx = lcPhase12ReadLifecycleV2();
+  const collection = window.LC_getDocsSnapshot();
+
+  if (!Array.isArray(collection)) {
+    return {ok:false,reason:"document_snapshot_unavailable"};
+  }
+
+  if (!ctx) {
+    return !collection.length
+      ? {ok:true,skipped:true}
+      : {ok:false,reason:"unowned_working_documents"};
+  }
+
+  const bridge = lcPhase12GetLiveBridgeV2();
+
+  if (!bridge) {
+    return {ok:false,reason:"active_binding_unavailable"};
+  }
+
+  if (collection.length) {
+    const result = bridge.note("after_article_edit");
+
+    if (!result || result.ok !== true) {
+      return result;
+    }
+  }
+
+  if (rt.captureFailed) {
+    return {ok:false,reason:"unresolved_capture_failure"};
+  }
+
+  return {ok:true};
+}
+
+async function lcPhase12ConfirmBeforeReplaceV2() {
+  const capture = lcPhase12CaptureBeforeLeaveV2();
+
+  if (!capture || capture.ok !== true) {
+    return capture;
+  }
+
+  const bridge = lcPhase12GetLiveBridgeV2();
+
+  if (!bridge) return {ok:true};
+
+  const state = bridge.inspect();
+
+  if (state.saving) {
+    return {ok:false,reason:"save_in_progress"};
+  }
+
+  if (state.pending) {
+    const result = await bridge.flush();
+
+    if (!result || result.ok !== true) {
+      return result;
+    }
+  }
+
+  const finalState = bridge.inspect();
+
+  if (finalState.pending || finalState.saving) {
+    return {ok:false,reason:"workspace_changes_pending"};
+  }
+
+  return {ok:true};
+}
+
+function lcPhase12PrepareReplacementV2() {
+  const result = lcPhase12CaptureBeforeLeaveV2();
+
+  if (!result || result.ok !== true) {
+    return result;
+  }
+
+  const bridge = lcPhase12GetLiveBridgeV2();
+
+  if (!bridge) return {ok:true};
+
+  const state = bridge.inspect();
+
+  if (state.pending || state.saving) {
+    return {ok:false,reason:"workspace_changes_pending"};
+  }
+
+  return bridge.unbind();
+}
+
+function lcPhase12SeedLiveRestorationV2() {
+  const rt = lcPhase12RuntimeV2();
+
+  if (!rt.api) {
+    return {ok:false,reason:"restoration_binding_unavailable"};
+  }
+
+  const result = rt.api.seedRestored();
+
+  if (!result || result.ok !== true) {
+    rt.captureFailed = true;
+    lcSetAutosaveStatus("error",result);
+    return result;
+  }
+
+  rt.captureFailed = false;
+  lcSetAutosaveStatus("idle");
+
+  return result;
+}
+
+// LC_PHASE12_LIVE_RUNTIME_V2_END
+
+
+// LC_PHASE12_STARTUP_REVISION_RECOVERY_V1_BEGIN
+
+function lcPhase12StartupRecoveryV1() {
+  return window.LC_PHASE12_STARTUP_RECOVERY_V1 || null;
+}
+
+function lcPhase12StageStartupRecoveryV1(ctx, raw) {
+
+  const existing = lcPhase12StartupRecoveryV1();
+
+  if (existing &&
+      lcPhase12SameLifecycleV2(existing.context,ctx)) {
+    return existing;
+  }
+
+  const record = {
+    context:{
+      workspace_id:ctx.workspace_id,
+      session_id:ctx.session_id
+    },
+    raw:raw,
+    loading:false,
+    dirty:false
+  };
+
+  window.LC_PHASE12_STARTUP_RECOVERY_V1 = record;
+
+  return record;
+}
+
+function lcPhase12RecoveryDocumentViewV1(collection,index) {
+
+  if (!Array.isArray(collection)) return null;
+
+  const documents = collection.map(d=>{
+
+    const id = d.document_id || d.doc_id || d.docId;
+
+    return {
+      document_id:id,
+      doc_id:id,
+      docId:id,
+      title:d.title || d.filename || "Untitled Document",
+      filename:d.filename || "",
+      ext:d.ext ||
+        ((d.filename || "").match(/\.[^.]+$/)?.[0] || ""),
+      html:d.html,
+      text:d.text,
+      metadata:d.metadata || {},
+      code:d.code || d.shortCode || ""
+    };
+  });
+
+  if (
+    documents.length &&
+    (!Number.isInteger(index) ||
+     index < 0 ||
+     index >= documents.length)
+  ) {
+    return null;
+  }
+
+  return {
+    documents,
+    active_document_id:documents.length
+      ? documents[index].document_id
+      : ""
+  };
+}
+
+function lcPhase12RecoveryEqualV1(left,right) {
+
+  return !!left && !!right &&
+    JSON.stringify(
+      lcPhase12ComparableRestoreV2(left)
+    ) === JSON.stringify(
+      lcPhase12ComparableRestoreV2(right)
+    );
+}
+
+function lcPhase12RecoveryMutationGuardV1() {
+
+  const recovery = lcPhase12StartupRecoveryV1();
+
+  if (!recovery) return null;
+
+  if (recovery.loading ||
+      lcPhase12RuntimeV2().hydrating) {
+    return {
+      ok:true,
+      skipped:true,
+      reason:"startup_recovery_hydration"
+    };
+  }
+
+  recovery.dirty = true;
+
+  lcSetAutosaveStatus(
+    "recovery_conflict"
+  );
+
+  return {
+    ok:false,
+    reason:"startup_revision_unconfirmed"
+  };
+}
+
+function lcPhase12RecoveryPreflightV1(target) {
+
+  const recovery = lcPhase12StartupRecoveryV1();
+
+  if (!recovery) return false;
+
+  const ctx = lcPhase12ReadLifecycleV2();
+  const bridge = lcPhase12GetLiveBridgeV2();
+  const state = bridge?.inspect();
+
+  if (
+    !lcPhase12SameLifecycleV2(recovery.context,target) ||
+    !lcPhase12SameLifecycleV2(recovery.context,ctx) ||
+    recovery.dirty ||
+    recovery.loading ||
+    !state ||
+    state.pending ||
+    state.saving ||
+    state.confirmed ||
+    state.conflict ||
+    state.revision !== "new"
+  ) {
+
+    lcSetAutosaveStatus("recovery_conflict");
+
+    throw new Error(
+      "Unconfirmed local recovery requires reconciliation. " +
+      "Working documents have been preserved."
+    );
+  }
+
+  return true;
+}
+
+function lcPhase12ReleaseStartupRecoveryV1(
+    target, verifiedBaseline
+) {
+
+  lcPhase12RecoveryPreflightV1(target);
+
+  const recovery = lcPhase12StartupRecoveryV1();
+
+  const working = lcPhase12RecoveryDocumentViewV1(
+    window.LC_getDocsSnapshot(),
+    window.LC_getCurrentDocIndex()
+  );
+
+  const native = {
+    documents:verifiedBaseline.payload.documents,
+    active_document_id:
+      verifiedBaseline.payload.active_document_id
+  };
+
+  let matching = false;
+
+  if (recovery.raw === null) {
+
+    // No browser-local recovery snapshot exists.
+    // The native record may be restored into an empty model.
+
+    matching = !!working &&
+      working.documents.length === 0;
+
+  } else {
+
+    try {
+
+      const cached = JSON.parse(recovery.raw);
+
+      if (
+        lcPhase12ValidateRecoveryV2(
+          cached,recovery.context
+        )
+      ) {
+
+        const cachedView =
+          lcPhase12RecoveryDocumentViewV1(
+            cached.docs,cached.currentIndex
+          );
+
+        matching =
+          lcPhase12RecoveryEqualV1(cachedView,native) &&
+          lcPhase12RecoveryEqualV1(working,native);
+      }
+
+    } catch {
+      matching = false;
+    }
+  }
+
+  if (!matching) {
+
+    lcSetAutosaveStatus("recovery_conflict");
+
+    throw new Error(
+      "Local recovery differs from the saved server revision. " +
+      "Local documents were preserved; no overwrite was attempted."
+    );
+  }
+
+  // The native snapshot was verified before releasing
+  // this clean, unconfirmed startup binding.
+
+  const bridge = lcPhase12GetLiveBridgeV2();
+
+  return bridge.unbind();
+}
+
+function lcPhase12FinishStartupRecoveryV1() {
+
+  const recovery = lcPhase12StartupRecoveryV1();
+
+  if (!recovery) return true;
+
+  const state =
+    lcPhase12GetLiveBridgeV2()?.inspect();
+
+  if (
+    !state ||
+    !state.confirmed ||
+    state.pending ||
+    state.conflict ||
+    !/^r1-[0-9a-f]{64}$/.test(state.revision || "")
+  ) {
+
+    lcSetAutosaveStatus("recovery_conflict");
+
+    return false;
+  }
+
+  window.LC_PHASE12_STARTUP_RECOVERY_V1 = null;
+
+  // Update the existing scoped cache only after
+  // the native restoration baseline is confirmed.
+
+  saveState();
+
+  return true;
+}
+
+// LC_PHASE12_STARTUP_REVISION_RECOVERY_V1_END
+
+
+
+
+
+
 // LC_PHASE12_DELETION_EVIDENCE_V2_BEGIN
 
 function lcCreateDeletionEvidenceV2() {
@@ -9140,103 +10678,27 @@ function lcAutosaveArray(value){
   }
 }
 
-async function lcAutosaveWorkspaceSession(reason){
 
-  const autosaveWorkspaceId = String(
-    window.LC_WORKSPACE_ID ||
-    window.currentWorkspaceId ||
-    localStorage.getItem("lc_workspace_id") ||
-    localStorage.getItem("workspace_id") ||
-    ""
-  ).trim();
+// LC_PHASE12_LEGACY_COMPATIBILITY_V2_BEGIN
 
-  if (
-    !autosaveWorkspaceId ||
-    autosaveWorkspaceId === "default" ||
-    autosaveWorkspaceId === "null" ||
-    autosaveWorkspaceId === "undefined"
-  ) {
-    console.debug(
-      "[LinkCraftor Autosave] skipped: workspace_id unavailable"
-    );
-
-    return {
-      ok: true,
-      skipped: true,
-      reason: "workspace_id_unavailable",
-    };
+async function lcAutosaveWorkspaceSession(reason) {
+  if (!lcPhase12IsDeferredImportV2(reason)) {
+    return {ok:false,reason:"legacy_direct_writer_retired"};
   }
 
-  if (window.LC_AUTOSAVE_STATE.saving) {
-    return {
-      ok: false,
-      skipped: true,
-      reason: "autosave_already_running"
-    };
+  const bridge = lcPhase12GetLiveBridgeV2();
+
+  if (!bridge) {
+    return {ok:false,reason:"compatibility_binding_unavailable"};
   }
 
-  window.LC_AUTOSAVE_STATE.saving = true;
-  window.LC_AUTOSAVE_STATE.lastError = null;
-
-  try {
-    const ws = lcGetAutosaveWorkspaceId();
-    const sessionId = lcGetAutosaveSessionId();
-    const autosaveDocuments = lcGetAutosaveDocumentsSnapshot();
-    const doc = autosaveDocuments[0] || lcGetEditorSnapshot();
-
-    const payload = {
-      workspace_id: ws,
-      session_id: sessionId,
-      domain: window.LC_CONNECTED_DOMAIN || window.CURRENT_DOMAIN || "",
-      title: window.LC_ACTIVE_SESSION_TITLE || "Autosaved Workspace Session",
-      active_document_id: doc.document_id,
-      documents: autosaveDocuments,
-      imported_urls: lcAutosaveArray(window.IMPORTED_URLS || window.LC_IMPORTED_URLS),
-      draft_topics: lcAutosaveArray(window.DRAFT_TOPICS || window.LC_DRAFT_TOPICS),
-      engine_state: {
-        reason: reason || "manual_autosave",
-        last_engine_run: window.LC_LAST_ENGINE_RUN || null,
-        accepted_links: lcAutosaveArray(window.LC_ACCEPTED_LINKS),
-        rejected_links: lcAutosaveArray(window.LC_REJECTED_LINKS),
-        manual_links: lcAutosaveArray(window.LC_MANUAL_LINKS)
-      },
-      decisions: lcAutosaveArray(window.LC_LINK_DECISIONS)
-    };
-
-    const res = await fetch("/api/workspace/autosave", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify(payload)
-    });
-
-    const data = await res.json();
-
-    if (!res.ok || !data.ok) {
-      throw new Error(data.detail || "Autosave failed");
-    }
-
-    window.LC_AUTOSAVE_STATE.lastSavedAt = data.saved_at || new Date().toISOString();
-    window.LC_AUTOSAVE_STATE.saving = false;
-
-    console.log("[LinkCraftor Autosave] saved", data);
-
-    return data;
-  } catch (err) {
-    window.LC_AUTOSAVE_STATE.saving = false;
-    window.LC_AUTOSAVE_STATE.lastError = String(err && err.message ? err.message : err);
-
-    console.warn("[LinkCraftor Autosave] failed", err);
-
-    return {
-      ok: false,
-      error: window.LC_AUTOSAVE_STATE.lastError
-    };
-  }
+  return bridge.compatibility(reason);
 }
 
 window.lcAutosaveWorkspaceSession = lcAutosaveWorkspaceSession;
+
+// LC_PHASE12_LEGACY_COMPATIBILITY_V2_END
+
 
 
 
@@ -9273,6 +10735,52 @@ function lcEnsureAutosaveStatusEl(){
 function lcSetAutosaveStatus(status, detail){
   const el = lcEnsureAutosaveStatusEl();
 
+  if (status === "recovery_conflict") {
+
+    el.__lcSavedNotificationToken = null;
+
+    el.textContent =
+      "Local recovery requires reconciliation";
+
+    el.title =
+      "Recovered documents have not been matched " +
+      "to the saved server revision. " +
+      "No unsafe save will be attempted.";
+
+    el.style.display = "block";
+
+    return;
+  }
+
+  if (status === "conflict") {
+    el.__lcSavedNotificationToken = null;
+
+    el.textContent =
+      "Save conflict - changes remain unsaved";
+
+    el.title =
+      "This session has a newer saved revision. " +
+      "Your changes remain unsaved. " +
+      "Preserve your edits before resolving the conflict.";
+
+    el.style.display = "block";
+
+    return;
+  }
+
+  el.title = "";
+
+  if (status === "idle") {
+    el.style.display = "none";
+    return;
+  }
+
+  if (status === "pending" || status === "dirty") {
+    el.textContent = "Unsaved changes";
+    el.style.display = "block";
+    return;
+  }
+
   if (status === "saving") {
     el.textContent = "Saving...";
     el.style.display = "block";
@@ -9283,8 +10791,12 @@ function lcSetAutosaveStatus(status, detail){
     el.textContent = "Saved";
     el.style.display = "block";
 
+    const notificationToken = {};
+    el.__lcSavedNotificationToken = notificationToken;
+
     setTimeout(function(){
-      if (el.textContent === "Saved") {
+      if (el.__lcSavedNotificationToken === notificationToken &&
+          el.textContent === "Saved") {
         el.style.display = "none";
       }
     }, 2500);
@@ -9299,52 +10811,46 @@ function lcSetAutosaveStatus(status, detail){
   }
 }
 
-async function lcRunTimedAutosave(){
-  try {
-    lcSetAutosaveStatus("saving");
-    const result = await window.lcAutosaveWorkspaceSession?.("timer_30_seconds");
 
-    if (result && result.ok) {
-      lcSetAutosaveStatus("saved");
-    } else {
-      lcSetAutosaveStatus("error", result);
-    }
+// LC_PHASE12_LEGACY_TIMER_RETIREMENT_V2_BEGIN
 
-    return result;
-  } catch(e) {
-    lcSetAutosaveStatus("error", e);
-    return {
-      ok: false,
-      error: String(e && e.message ? e.message : e)
-    };
-  }
-}
-
-function lcStartAutosaveTimer(){
-  if (window.LC_AUTOSAVE_TIMER_STARTED) {
-    return;
+function lcStopLegacyAutosaveTimerV2() {
+  if (window.LC_AUTOSAVE_TIMER != null) {
+    clearInterval(window.LC_AUTOSAVE_TIMER);
   }
 
-  window.LC_AUTOSAVE_TIMER_STARTED = true;
+  window.LC_AUTOSAVE_TIMER = null;
+  window.LC_AUTOSAVE_TIMER_STARTED = false;
 
-  window.LC_AUTOSAVE_TIMER = setInterval(function(){
-    lcRunTimedAutosave();
-  }, 30000);
-
-  console.log("[LinkCraftor Autosave] 30-second timer started");
+  return {ok:true, retired:true};
 }
 
-window.lcSetAutosaveStatus = lcSetAutosaveStatus;
+// Retain compatibility symbols without permitting
+// a second unconditional persistence mechanism.
+
+async function lcRunTimedAutosave() {
+  return {
+    ok:true,
+    skipped:true,
+    reason:"legacy_timer_retired"
+  };
+}
+
+function lcStartAutosaveTimer() {
+  return lcStopLegacyAutosaveTimerV2();
+}
+
+window.lcSetAutosaveStatus = function(status,detail) {
+  if (status === "saving" || status === "saved") return;
+  return lcSetAutosaveStatus(status,detail);
+};
 window.lcRunTimedAutosave = lcRunTimedAutosave;
 window.lcStartAutosaveTimer = lcStartAutosaveTimer;
 
-if (document.readyState === "loading") {
-  document.addEventListener("DOMContentLoaded", function(){
-    lcStartAutosaveTimer();
-  });
-} else {
-  lcStartAutosaveTimer();
-}
+lcStopLegacyAutosaveTimerV2();
+
+// LC_PHASE12_LEGACY_TIMER_RETIREMENT_V2_END
+
 
 
 
@@ -9369,7 +10875,34 @@ window.LC_openWorkspaceFileInEditor = async function(workspaceId, sessionId){
     return;
   }
 
+  const transition =
+    lcPhase12BeginTransitionV2("restore");
+
+  if (!transition) {
+    alert("Another workspace operation is active. Please retry.");
+    return;
+  }
+
   try {
+    const target = {
+      workspace_id:workspaceId,
+      session_id:sessionId
+    };
+
+    const startupRecovery =
+      lcPhase12RecoveryPreflightV1(target);
+
+    if (!startupRecovery) {
+
+      const confirmed =
+        await lcPhase12ConfirmBeforeReplaceV2();
+
+      if (!confirmed || confirmed.ok !== true) {
+        throw new Error(
+          "Current workspace changes could not be confirmed."
+        );
+      }
+    }
     const res = await fetch(
       `/api/workspace/saved-session?workspace_id=${encodeURIComponent(workspaceId)}&session_id=${encodeURIComponent(sessionId)}`
     );
@@ -9394,6 +10927,28 @@ window.LC_openWorkspaceFileInEditor = async function(workspaceId, sessionId){
 
     const savedDocs = documentsBlock.documents;
 
+    const verifiedBaseline =
+      lcPhase12BuildRestoreBaselineV2(
+        data,
+        {workspace_id:workspaceId,session_id:sessionId}
+      );
+
+    if (!verifiedBaseline.ok) {
+      throw new Error("Saved-session baseline validation failed");
+    }
+
+    const release = startupRecovery
+      ? lcPhase12ReleaseStartupRecoveryV1(
+          target,verifiedBaseline
+        )
+      : lcPhase12PrepareReplacementV2();
+
+    if (!release || release.ok !== true) {
+      throw new Error("Current workspace cannot be safely replaced");
+    }
+
+    lcPhase12RuntimeV2().hydrating = true;
+
     window.LINKCRAFTOR_WORKSPACE_ID = workspaceId;
     window.CURRENT_WORKSPACE_ID = workspaceId;
     window.LC_WORKSPACE_ID = workspaceId;
@@ -9401,7 +10956,12 @@ window.LC_openWorkspaceFileInEditor = async function(workspaceId, sessionId){
 
     try { localStorage.setItem("lc_workspace_id", workspaceId); localStorage.setItem("lc_active_session_id_" + workspaceId, sessionId); } catch {}
 
-    lcPhase12RecordLifecycleV2(workspaceId, sessionId);
+    const binding =
+      lcPhase12RecordLifecycleV2(workspaceId, sessionId);
+
+    if (!binding || binding.ok !== true) {
+      throw new Error("Restored lifecycle binding failed");
+    }
 
     lcResetConnectionStatusV1();
     updateConnectionStatus("", "pending");
@@ -9409,10 +10969,12 @@ window.LC_openWorkspaceFileInEditor = async function(workspaceId, sessionId){
 
     docs.splice(0, docs.length, ...savedDocs.map(function(d, index){
       return {
-        doc_id: d.document_id || d.doc_id || ("restored_doc_" + (index + 1)),
-        docId: d.document_id || d.docId || d.doc_id || ("restored_doc_" + (index + 1)),
-        title: d.title || d.filename || ("Restored Document " + (index + 1)),
-        filename: d.filename || d.title || ("restored-document-" + (index + 1)),
+        doc_id: d.document_id || d.doc_id || d.docId,
+        docId: d.document_id || d.doc_id || d.docId,
+        title: d.title || d.filename || "Untitled Document",
+        filename: d.filename || "",
+        ext: d.ext || ((d.filename || "").match(/\.[^.]+$/)?.[0] || ""),
+        code: d.code || d.shortCode || "",
         html: d.html || "",
         text: d.text || "",
         metadata: d.metadata || {}
@@ -9466,6 +11028,61 @@ window.LC_openWorkspaceFileInEditor = async function(workspaceId, sessionId){
       window.LC_MANUAL_LINKS = engineBlock.manual_links || [];
     } catch(e) {}
 
+    if (data.manifest &&
+        typeof data.manifest === "object") {
+      window.LC_ACTIVE_SESSION_TITLE =
+        data.manifest.title || "";
+
+      window.LC_CONNECTED_DOMAIN =
+        data.manifest.domain || "";
+
+      window.CURRENT_DOMAIN =
+        data.manifest.domain || "";
+    }
+
+    if (data.decisions &&
+        Array.isArray(data.decisions.decisions)) {
+      window.LC_LINK_DECISIONS =
+        data.decisions.decisions;
+    } else {
+      window.LC_LINK_DECISIONS = [];
+    }
+
+    const baselineResult =
+      lcPhase12RecordRestoreBaselineV2(data);
+
+    if (!baselineResult.ok) {
+      console.warn(
+        "[Phase12 Restore Baseline]",
+        baselineResult.reason
+      );
+    }
+
+    if (!baselineResult.ok) {
+      lcPhase12RuntimeV2().captureFailed = true;
+      lcSetAutosaveStatus("error",baselineResult);
+    } else {
+      const seeded = lcPhase12SeedLiveRestorationV2();
+
+      if (!seeded || seeded.ok !== true) {
+        console.warn(
+          "[Phase12 Restore] Baseline not confirmed",
+          seeded
+        );
+      }
+    }
+
+    if (
+      startupRecovery &&
+      !lcPhase12FinishStartupRecoveryV1()
+    ) {
+      throw new Error(
+        "Startup restoration revision could not be confirmed."
+      );
+    }
+
+    lcPhase12RuntimeV2().hydrating = false;
+
     try { updateImportBadge(); } catch(e) {}
     try { updateUnifiedImportCount?.(workspaceId); } catch(e) {}
 
@@ -9483,6 +11100,8 @@ window.LC_openWorkspaceFileInEditor = async function(workspaceId, sessionId){
   } catch(e) {
     console.warn("[Workspace Restore] failed:", e);
     alert("Could not open workspace: " + (e.message || e));
+  } finally {
+    lcPhase12EndTransitionV2(transition);
   }
 };
 

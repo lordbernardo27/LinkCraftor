@@ -1,0 +1,2235 @@
+========================================================================
+PART 3 - BATCH B
+CONVERGENCE RULES AND TRANSIENT UUCD
+========================================================================
+Production activation: NO-GO
+Permanent persistence: EXCLUDED
+Runtime registration: EXCLUDED
+Runtime integration: EXCLUDED
+
+A. NATIVE CONVERGENCE ENGINE
+
+NATIVE FUNCTION: build_transient_uucd_from_wuc_v1
+FILE: C:\Users\HP\Documents\LinkCraftor\backend\server\universal_unified_content_document\uucd_engine_v1.py
+SIGNATURE: (wuc_package: 'Mapping[str, Any]') -> 'dict[str, Any]'
+def build_transient_uucd_from_wuc_v1(
+    wuc_package: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Create the frozen Option 3 Universal Handoff Envelope."""
+
+    wuc = _require_mapping(
+        wuc_package,
+        field_name="wuc_package",
+    )
+
+    validated = _validate_wuc_contract(
+        wuc
+    )
+
+    workspace_id = validated[
+        "workspace_id"
+    ]
+
+    source_type = validated[
+        "source_type"
+    ]
+
+    source_identity = deepcopy(
+        dict(
+            validated[
+                "source_identity"
+            ]
+        )
+    )
+
+    source_record_id = validated[
+        "source_record_id"
+    ]
+
+    title = validated[
+        "title"
+    ]
+
+    document_id = _stable_document_id(
+        workspace_id=workspace_id,
+        source_type=source_type,
+        source_record_id=source_record_id,
+    )
+
+    content_ref = _stable_content_ref(
+        workspace_id=workspace_id,
+        document_id=document_id,
+    )
+
+    body_ref = _stable_body_ref(
+        workspace_id=workspace_id,
+        document_id=document_id,
+        title=title,
+    )
+
+    content_hash = validated[
+        "content_hash"
+    ]
+
+    body_length = validated[
+        "body_length"
+    ]
+
+    body_word_count = validated[
+        "body_word_count"
+    ]
+
+    source_name = (
+        _optional_string(
+            source_identity.get(
+                "canonical_url"
+            )
+        )
+        or _optional_string(
+            source_identity.get(
+                "original_filename"
+            )
+        )
+        or _optional_string(
+            source_identity.get(
+                "filename"
+            )
+        )
+        or source_record_id
+    )
+
+    uucd_record = {
+        "schema_version":
+            UUCD_SCHEMA_VERSION,
+
+        "engine_version":
+            UUCD_ENGINE_VERSION,
+
+        "document_id":
+            document_id,
+
+        "workspace_id":
+            workspace_id,
+
+        "source_id":
+            source_record_id,
+
+        "source_type":
+            source_type,
+
+        "source_name":
+            source_name,
+
+        "source_format":
+            validated[
+                "source_format"
+            ],
+
+        "source_identity":
+            source_identity,
+
+        "title":
+            title,
+
+        "h1":
+            _optional_string(
+                wuc.get(
+                    "h1"
+                )
+            ),
+
+        "headings":
+            deepcopy(
+                list(
+                    wuc.get(
+                        "headings"
+                    )
+                    or []
+                )
+            ),
+
+        "canonical_url":
+            _optional_string(
+                wuc.get(
+                    "canonical_url"
+                )
+            ),
+
+        "structure":
+            deepcopy(
+                dict(
+                    validated[
+                        "structure"
+                    ]
+                )
+            ),
+
+        "content_hash":
+            content_hash,
+
+        "content_ref":
+            content_ref,
+
+        "body_ref":
+            body_ref,
+
+        "body_status":
+            "PENDING_BODY_STORE_WRITE",
+
+        "body_length":
+            body_length,
+
+        "body_word_count":
+            body_word_count,
+
+        "metadata": {
+            "wuc_schema_version":
+                wuc.get(
+                    "schema_version"
+                ),
+
+            "wuc_engine_version":
+                wuc.get(
+                    "engine_version"
+                ),
+
+            "wuc_content_id":
+                validated[
+                    "content_id"
+                ],
+
+            "complete_content_preserved":
+                True,
+
+            "content_body_in_uucd_record":
+                False,
+
+            "body_transport":
+                "UNIVERSAL_BODY_PAYLOAD",
+
+            "content_reduction_performed":
+                False,
+
+            "summarization_performed":
+                False,
+
+            "truncation_performed":
+                False,
+
+            "word_count_limit_applied":
+                False,
+
+            "semantic_processing_performed":
+                False,
+
+            "persistence_status":
+                "NOT_PERSISTED",
+        },
+
+        "lifecycle": {
+            "authorization_status":
+                "PENDING_SOURCE_AUTHORIZATION",
+
+            "lifecycle_status":
+                "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+
+            "disconnect_behavior":
+                "PENDING_LIFECYCLE_POLICY",
+
+            "purge_status":
+                "NOT_REQUESTED",
+        },
+
+        "versioning": {
+            "source_snapshot_reference":
+                _optional_string(
+                    source_identity.get(
+                        "source_snapshot_reference"
+                    )
+                ),
+
+            "version_asset_reference":
+                _optional_string(
+                    source_identity.get(
+                        "version_asset_reference"
+                    )
+                ),
+
+            "version_status":
+                "PENDING_VERSION_REGISTRY_ALIGNMENT",
+        },
+
+        "provenance": {
+            "input_stage":
+                "website_unified_content",
+
+            "input_content_id":
+                validated[
+                    "content_id"
+                ],
+
+            "source_record_id":
+                source_record_id,
+
+            "full_body_received_from_wuc":
+                True,
+
+            "full_body_moved_to_body_payload":
+                True,
+
+            "body_hash_verified":
+                True,
+
+            "body_length_verified":
+                True,
+        },
+
+        "handoff": {
+            "next_stage":
+                "universal_article_body_store",
+
+            "eligible_for_body_store":
+                True,
+
+            "body_transport":
+                "body_payload",
+
+            "body_ref":
+                body_ref,
+
+            "content_ref":
+                content_ref,
+
+            "requires_verified_body_before_persistence":
+                True,
+        },
+    }
+
+    body_payload = {
+        "payload_schema_version":
+            BODY_PAYLOAD_SCHEMA_VERSION,
+
+        "document_id":
+            document_id,
+
+        "workspace_id":
+            workspace_id,
+
+        "source_type":
+            source_type,
+
+        "content_body":
+            validated[
+                "content_body"
+            ],
+
+        "content_hash":
+            content_hash,
+
+        "body_length":
+            body_length,
+
+        "body_word_count":
+            body_word_count,
+
+        "body_ref":
+            body_ref,
+
+        "content_encoding":
+            "utf-8",
+    }
+
+    binding_values = {
+        field:
+            uucd_record[
+                field
+            ]
+        for field in BINDING_FIELD_NAMES
+    }
+
+    binding = {
+        **binding_values,
+
+        "binding_hash":
+            _binding_hash(
+                binding_values
+            ),
+
+        "binding_status":
+            "BOUND_AND_VERIFIED",
+    }
+
+    envelope = {
+        "envelope_schema_version":
+            HANDOFF_ENVELOPE_SCHEMA_VERSION,
+
+        "engine_version":
+            UUCD_ENGINE_VERSION,
+
+        "uucd_record":
+            uucd_record,
+
+        "body_payload":
+            body_payload,
+
+        "binding":
+            binding,
+
+        "envelope_status":
+            "READY_FOR_BODY_STORE",
+    }
+
+    validate_universal_handoff_envelope_v1(
+        envelope
+    )
+
+    return envelope
+
+[PASS] 3.3.1 | Canonical WUC transformation located
+        {'file': 'backend/server/universal_unified_content_document/uucd_engine_v1.py', 'callable': 'build_transient_uucd_from_wuc_v1', 'signature': "(wuc_package: 'Mapping[str, Any]') -> 'dict[str, Any]'", 'sha256': 'f3cb71b0e367dce5543fcd0ddd888d499fb0fed0f8c04b1d720935671fe386d8'}
+
+NATIVE FUNCTION: build_transient_uucd_from_uduc_v1
+FILE: C:\Users\HP\Documents\LinkCraftor\backend\server\universal_unified_content_document\uucd_engine_v1.py
+SIGNATURE: (uduc_package: 'Mapping[str, Any]') -> 'dict[str, Any]'
+def build_transient_uucd_from_uduc_v1(
+    uduc_package: Mapping[str, Any],
+) -> dict[str, Any]:
+    """
+    Build the Current Canonical Option-3 UUCD
+    Universal Handoff Envelope from canonical
+    Uploaded Document UDUC.
+
+    Boundary:
+        canonical UDUC
+        -> transient UUCD record
+        -> body payload
+        -> binding
+        -> READY_FOR_BODY_STORE envelope
+
+    This function does not:
+        - reread the uploaded source file
+        - rerun extraction
+        - rerun normalization
+        - convert UDUC into WUC
+        - execute semantic intelligence
+        - execute scorer/highlight/runtime logic
+        - write the Body Store
+        - persist the finalized UUCD
+    """
+
+    from copy import deepcopy
+
+    validated = _validate_uduc_contract_v1(
+        uduc_package
+    )
+
+    workspace_id = validated[
+        "workspace_id"
+    ]
+
+    source_type = (
+        "uploaded_document"
+    )
+
+    source_record_id = validated[
+        "document_id"
+    ]
+
+    title = validated[
+        "title"
+    ]
+
+    content_body = validated[
+        "content_body"
+    ]
+
+    source_format = validated[
+        "source_format"
+    ]
+
+    metadata_in = _require_mapping(
+        validated[
+            "metadata"
+        ],
+        field_name="uduc.metadata",
+    )
+
+    structure_in = _require_mapping(
+        validated[
+            "structure"
+        ],
+        field_name="uduc.structure",
+    )
+
+    source_metadata = _require_mapping(
+        metadata_in.get(
+            "source_metadata",
+            {},
+        ),
+        field_name=(
+            "uduc.metadata.source_metadata"
+        ),
+    )
+
+    normalization_details = (
+        metadata_in.get(
+            "normalization",
+            {},
+        )
+    )
+
+    if not isinstance(
+        normalization_details,
+        Mapping,
+    ):
+        raise UUCDContractError(
+            "UDUC metadata.normalization must "
+            "be a mapping."
+        )
+
+    metadata_boundary = (
+        metadata_in.get(
+            "boundary",
+            {},
+        )
+    )
+
+    if not isinstance(
+        metadata_boundary,
+        Mapping,
+    ):
+        raise UUCDContractError(
+            "UDUC metadata.boundary must "
+            "be a mapping."
+        )
+
+    document_id = _stable_document_id(
+        workspace_id=workspace_id,
+        source_type=source_type,
+        source_record_id=source_record_id,
+    )
+
+    content_ref = _stable_content_ref(
+        workspace_id=workspace_id,
+        document_id=document_id,
+    )
+
+    body_ref = _stable_body_ref(
+        workspace_id=workspace_id,
+        document_id=document_id,
+        title=title,
+    )
+
+    content_hash = (
+        compute_canonical_content_hash_v1(
+            content_body
+        )
+    )
+
+    body_length = len(
+        content_body
+    )
+
+    body_word_count = len(
+        content_body.split()
+    )
+
+    original_filename = validated[
+        "original_filename"
+    ]
+
+    stored_filename = validated[
+        "stored_filename"
+    ]
+
+    source_name = (
+        original_filename
+        or stored_filename
+        or source_record_id
+    )
+
+    source_identity = {
+        "source_record_id":
+            source_record_id,
+
+        "original_filename":
+            original_filename,
+
+        "stored_filename":
+            stored_filename,
+
+        "stored_path":
+            validated[
+                "stored_path"
+            ],
+    }
+
+    for optional_key in (
+        "source_snapshot_reference",
+        "version_asset_reference",
+    ):
+        optional_value = (
+            source_metadata.get(
+                optional_key
+            )
+        )
+
+        if (
+            isinstance(
+                optional_value,
+                str,
+            )
+            and optional_value.strip()
+        ):
+            source_identity[
+                optional_key
+            ] = optional_value
+
+    uucd_metadata = {
+        "uduc_schema_version":
+            validated[
+                "schema_version"
+            ],
+
+        "uduc_pipeline_version":
+            validated[
+                "pipeline_version"
+            ],
+
+        "uduc_created_at":
+            validated[
+                "created_at"
+            ],
+
+        "uduc_structure_version":
+            structure_in.get(
+                "structure_version"
+            ),
+
+        "complete_content_preserved":
+            True,
+
+        "content_body_in_uucd_record":
+            False,
+
+        "body_transport":
+            "UNIVERSAL_BODY_PAYLOAD",
+
+        "content_reduction_performed":
+            False,
+
+        "summarization_performed":
+            False,
+
+        "truncation_performed":
+            False,
+
+        "word_count_limit_applied":
+            False,
+
+        "semantic_processing_performed":
+            False,
+
+        "persistence_status":
+            "NOT_PERSISTED",
+
+        "source_metadata":
+            deepcopy(
+                dict(
+                    source_metadata
+                )
+            ),
+
+        "extraction": {
+            "status":
+                validated[
+                    "extraction_status"
+                ],
+
+            "confidence":
+                validated[
+                    "extraction_confidence"
+                ],
+
+            "created_at":
+                validated[
+                    "extraction_created_at"
+                ],
+
+            "method":
+                metadata_in.get(
+                    "extraction_method"
+                ),
+
+            "timestamp":
+                metadata_in.get(
+                    "extraction_timestamp"
+                ),
+
+            "source_format":
+                source_format,
+
+            "extension":
+                metadata_in.get(
+                    "extension"
+                ),
+
+            "file_size":
+                metadata_in.get(
+                    "file_size"
+                ),
+
+            "source_metadata":
+                deepcopy(
+                    dict(
+                        source_metadata
+                    )
+                ),
+        },
+
+        "normalization": {
+            "status":
+                validated[
+                    "normalization_status"
+                ],
+
+            "version":
+                validated[
+                    "normalization_version"
+                ],
+
+            "normalized_at":
+                validated[
+                    "normalized_at"
+                ],
+
+            "details":
+                deepcopy(
+                    dict(
+                        normalization_details
+                    )
+                ),
+
+            "boundary":
+                deepcopy(
+                    dict(
+                        metadata_boundary
+                    )
+                ),
+        },
+    }
+
+    uucd_record = {
+        "schema_version":
+            UUCD_SCHEMA_VERSION,
+
+        "engine_version":
+            UUCD_ENGINE_VERSION,
+
+        "document_id":
+            document_id,
+
+        "workspace_id":
+            workspace_id,
+
+        "source_id":
+            source_record_id,
+
+        "source_type":
+            source_type,
+
+        "source_name":
+            source_name,
+
+        "source_format":
+            source_format,
+
+        "source_identity":
+            source_identity,
+
+        "title":
+            title,
+
+        "h1":
+            validated[
+                "h1"
+            ],
+
+        "headings":
+            deepcopy(
+                validated[
+                    "headings"
+                ]
+            ),
+
+        "canonical_url":
+            "",
+
+        "structure":
+            deepcopy(
+                dict(
+                    structure_in
+                )
+            ),
+
+        "content_hash":
+            content_hash,
+
+        "content_ref":
+            content_ref,
+
+        "body_ref":
+            body_ref,
+
+        "body_status":
+            "PENDING_BODY_STORE_WRITE",
+
+        "body_length":
+            body_length,
+
+        "body_word_count":
+            body_word_count,
+
+        "metadata":
+            uucd_metadata,
+
+        "lifecycle": {
+            "authorization_status":
+                "PENDING_SOURCE_AUTHORIZATION",
+
+            "lifecycle_status":
+                "ACTIVE_PENDING_REGISTRY_ALIGNMENT",
+
+            "disconnect_behavior":
+                "PENDING_LIFECYCLE_POLICY",
+
+            "purge_status":
+                "NOT_REQUESTED",
+        },
+
+        "versioning": {
+            "source_snapshot_reference":
+                _optional_string(
+                    source_identity.get(
+                        "source_snapshot_reference"
+                    )
+                ),
+
+            "version_asset_reference":
+                _optional_string(
+                    source_identity.get(
+                        "version_asset_reference"
+                    )
+                ),
+
+            "version_status":
+                "PENDING_VERSION_REGISTRY_ALIGNMENT",
+        },
+
+        "provenance": {
+            "input_stage":
+                "uploaded_document_unified_content",
+
+            "input_content_id":
+                source_record_id,
+
+            "source_record_id":
+                source_record_id,
+
+            "full_body_received_from_uduc":
+                True,
+
+            "full_body_moved_to_body_payload":
+                True,
+
+            "body_hash_verified":
+                True,
+
+            "body_length_verified":
+                True,
+        },
+
+        "handoff": {
+            "next_stage":
+                "universal_article_body_store",
+
+            "eligible_for_body_store":
+                True,
+
+            "body_transport":
+                "body_payload",
+
+            "body_ref":
+                body_ref,
+
+            "content_ref":
+                content_ref,
+
+            "requires_verified_body_before_persistence":
+                True,
+        },
+    }
+
+    body_payload = {
+        "payload_schema_version":
+            BODY_PAYLOAD_SCHEMA_VERSION,
+
+        "document_id":
+            document_id,
+
+        "workspace_id":
+            workspace_id,
+
+        "source_type":
+            source_type,
+
+        "content_body":
+            content_body,
+
+        "content_hash":
+            content_hash,
+
+        "body_length":
+            body_length,
+
+        "body_word_count":
+            body_word_count,
+
+        "body_ref":
+            body_ref,
+
+        "content_encoding":
+            "utf-8",
+    }
+
+    if (
+        compute_canonical_content_hash_v1(
+            body_payload[
+                "content_body"
+            ]
+        )
+        != content_hash
+    ):
+        raise UUCDContractError(
+            "UDUC body hash verification failed."
+        )
+
+    if (
+        len(
+            body_payload[
+                "content_body"
+            ]
+        )
+        != body_length
+    ):
+        raise UUCDContractError(
+            "UDUC body length verification failed."
+        )
+
+    binding_values = {
+        field:
+            uucd_record[
+                field
+            ]
+        for field in BINDING_FIELD_NAMES
+    }
+
+    binding = {
+        **binding_values,
+
+        "binding_hash":
+            _binding_hash(
+                binding_values
+            ),
+
+        "binding_status":
+            "BOUND_AND_VERIFIED",
+    }
+
+    envelope = {
+        "envelope_schema_version":
+            HANDOFF_ENVELOPE_SCHEMA_VERSION,
+
+        "engine_version":
+            UUCD_ENGINE_VERSION,
+
+        "uucd_record":
+            uucd_record,
+
+        "body_payload":
+            body_payload,
+
+        "binding":
+            binding,
+
+        "envelope_status":
+            "READY_FOR_BODY_STORE",
+    }
+
+    validate_universal_handoff_envelope_v1(
+        envelope
+    )
+
+    return envelope
+
+[PASS] 3.4.1 | Canonical UDUC transformation located
+        {'file': 'backend/server/universal_unified_content_document/uucd_engine_v1.py', 'callable': 'build_transient_uucd_from_uduc_v1', 'signature': "(uduc_package: 'Mapping[str, Any]') -> 'dict[str, Any]'", 'sha256': 'f3cb71b0e367dce5543fcd0ddd888d499fb0fed0f8c04b1d720935671fe386d8'}
+
+NATIVE FUNCTION: validate_universal_handoff_envelope_v1
+FILE: C:\Users\HP\Documents\LinkCraftor\backend\server\universal_unified_content_document\uucd_engine_v1.py
+SIGNATURE: (envelope: 'Mapping[str, Any]') -> 'bool'
+def validate_universal_handoff_envelope_v1(
+    envelope: Mapping[str, Any],
+) -> bool:
+    """Validate the UUCD record, body payload, and binding."""
+
+    envelope_mapping = _require_mapping(
+        envelope,
+        field_name="envelope",
+    )
+
+    uucd_record = _require_mapping(
+        envelope_mapping.get(
+            "uucd_record"
+        ),
+        field_name="uucd_record",
+    )
+
+    body_payload = _require_mapping(
+        envelope_mapping.get(
+            "body_payload"
+        ),
+        field_name="body_payload",
+    )
+
+    binding = _require_mapping(
+        envelope_mapping.get(
+            "binding"
+        ),
+        field_name="binding",
+    )
+
+    missing_record_fields = sorted(
+        REQUIRED_UUCD_RECORD_FIELDS
+        - set(
+            uucd_record
+        )
+    )
+
+    if missing_record_fields:
+        raise UUCDContractError(
+            "UUCD record is missing fields: "
+            + ", ".join(
+                missing_record_fields
+            )
+        )
+
+    if "content_body" in uucd_record:
+        raise UUCDContractError(
+            "UUCD record must not contain content_body."
+        )
+
+    missing_payload_fields = sorted(
+        REQUIRED_BODY_PAYLOAD_FIELDS
+        - set(
+            body_payload
+        )
+    )
+
+    if missing_payload_fields:
+        raise UUCDContractError(
+            "Body payload is missing fields: "
+            + ", ".join(
+                missing_payload_fields
+            )
+        )
+
+    missing_binding_fields = sorted(
+        REQUIRED_BINDING_FIELDS
+        - set(
+            binding
+        )
+    )
+
+    if missing_binding_fields:
+        raise UUCDContractError(
+            "Binding is missing fields: "
+            + ", ".join(
+                missing_binding_fields
+            )
+        )
+
+    for field in BINDING_FIELD_NAMES:
+        record_value = uucd_record.get(
+            field
+        )
+
+        payload_value = body_payload.get(
+            field
+        )
+
+        binding_value = binding.get(
+            field
+        )
+
+        if not (
+            record_value
+            == payload_value
+            == binding_value
+        ):
+            raise UUCDContractError(
+                "Envelope binding mismatch for field: "
+                + field
+            )
+
+    calculated_body_hash = (
+        compute_canonical_content_hash_v1(
+            body_payload[
+                "content_body"
+            ]
+        )
+    )
+
+    if calculated_body_hash != body_payload[
+        "content_hash"
+    ]:
+        raise UUCDContractError(
+            "Body payload content_hash is invalid."
+        )
+
+    if len(
+        body_payload[
+            "content_body"
+        ]
+    ) != body_payload[
+        "body_length"
+    ]:
+        raise UUCDContractError(
+            "Body payload body_length is invalid."
+        )
+
+    expected_binding_hash = _binding_hash(
+        {
+            field:
+                binding[
+                    field
+                ]
+            for field in BINDING_FIELD_NAMES
+        }
+    )
+
+    if binding.get(
+        "binding_hash"
+    ) != expected_binding_hash:
+        raise UUCDContractError(
+            "Binding hash is invalid."
+        )
+
+    if binding.get(
+        "binding_status"
+    ) != "BOUND_AND_VERIFIED":
+        raise UUCDContractError(
+            "Binding status is invalid."
+        )
+
+    if uucd_record.get(
+        "body_status"
+    ) != "PENDING_BODY_STORE_WRITE":
+        raise UUCDContractError(
+            "UUCD body_status must be PENDING_BODY_STORE_WRITE."
+        )
+
+    if envelope_mapping.get(
+        "envelope_status"
+    ) != "READY_FOR_BODY_STORE":
+        raise UUCDContractError(
+            "Envelope status must be READY_FOR_BODY_STORE."
+        )
+
+    return True
+
+[PASS] 3.4.1 | Common native envelope validator located
+        {'file': 'backend/server/universal_unified_content_document/uucd_engine_v1.py', 'callable': 'validate_universal_handoff_envelope_v1', 'signature': "(envelope: 'Mapping[str, Any]') -> 'bool'", 'sha256': 'f3cb71b0e367dce5543fcd0ddd888d499fb0fed0f8c04b1d720935671fe386d8'}
+
+NATIVE FUNCTION: _validate_wuc_contract
+FILE: C:\Users\HP\Documents\LinkCraftor\backend\server\universal_unified_content_document\uucd_engine_v1.py
+SIGNATURE: (wuc_package: 'Mapping[str, Any]') -> 'dict[str, Any]'
+def _validate_wuc_contract(
+    wuc_package: Mapping[str, Any],
+) -> dict[str, Any]:
+    missing_fields = sorted(
+        REQUIRED_WUC_FIELDS
+        - set(
+            wuc_package
+        )
+    )
+
+    if missing_fields:
+        raise UUCDContractError(
+            "WUC package is missing fields: "
+            + ", ".join(
+                missing_fields
+            )
+        )
+
+    workspace_id = _require_non_empty_string(
+        wuc_package.get(
+            "workspace_id"
+        ),
+        field_name="workspace_id",
+    )
+
+    source_type = _require_non_empty_string(
+        wuc_package.get(
+            "source_type"
+        ),
+        field_name="source_type",
+    ).casefold()
+
+    if source_type not in SUPPORTED_SOURCE_TYPES:
+        raise UUCDContractError(
+            "Unsupported source_type: "
+            + source_type
+        )
+
+    source_format = _require_non_empty_string(
+        wuc_package.get(
+            "source_format"
+        ),
+        field_name="source_format",
+    )
+
+    content_id = _require_non_empty_string(
+        wuc_package.get(
+            "content_id"
+        ),
+        field_name="content_id",
+    )
+
+    title = _require_non_empty_string(
+        wuc_package.get(
+            "title"
+        ),
+        field_name="title",
+    )
+
+    content_body = _require_non_empty_string(
+        wuc_package.get(
+            "content_body"
+        ),
+        field_name="content_body",
+    )
+
+    source_identity = _require_mapping(
+        wuc_package.get(
+            "source_identity"
+        ),
+        field_name="source_identity",
+    )
+
+    source_record_id = _require_non_empty_string(
+        source_identity.get(
+            "source_record_id"
+        ),
+        field_name=(
+            "source_identity.source_record_id"
+        ),
+    )
+
+    structure = _require_mapping(
+        wuc_package.get(
+            "structure"
+        ),
+        field_name="structure",
+    )
+
+    metadata = _require_mapping(
+        wuc_package.get(
+            "metadata"
+        ),
+        field_name="metadata",
+    )
+
+    handoff = _require_mapping(
+        wuc_package.get(
+            "handoff"
+        ),
+        field_name="handoff",
+    )
+
+    missing_handoff = sorted(
+        REQUIRED_WUC_HANDOFF_FIELDS
+        - set(
+            handoff
+        )
+    )
+
+    if missing_handoff:
+        raise UUCDContractError(
+            "WUC handoff is missing fields: "
+            + ", ".join(
+                missing_handoff
+            )
+        )
+
+    if handoff.get(
+        "eligible_for_uucd"
+    ) is not True:
+        raise UUCDContractError(
+            "WUC package is not eligible for UUCD."
+        )
+
+    if handoff.get(
+        "full_body_handoff"
+    ) is not True:
+        raise UUCDContractError(
+            "WUC does not certify full-body handoff."
+        )
+
+    if handoff.get(
+        "body_field"
+    ) != "content_body":
+        raise UUCDContractError(
+            "WUC handoff body_field must be content_body."
+        )
+
+    if metadata.get(
+        "complete_content_preserved"
+    ) is not True:
+        raise UUCDContractError(
+            "WUC does not certify complete content."
+        )
+
+    for field in (
+        "content_reduction_performed",
+        "summarization_performed",
+        "truncation_performed",
+        "word_count_limit_applied",
+    ):
+        if metadata.get(
+            field
+        ) is not False:
+            raise UUCDContractError(
+                "WUC metadata violates frozen rule: "
+                + field
+            )
+
+    supplied_hash = _require_non_empty_string(
+        wuc_package.get(
+            "content_hash"
+        ),
+        field_name="content_hash",
+    )
+
+    calculated_hash = (
+        compute_canonical_content_hash_v1(
+            content_body
+        )
+    )
+
+    if supplied_hash != calculated_hash:
+        raise UUCDContractError(
+            "WUC content_hash does not match content_body."
+        )
+
+    body_length = wuc_package.get(
+        "body_length"
+    )
+
+    if (
+        not isinstance(
+            body_length,
+            int,
+        )
+        or body_length
+        != len(
+            content_body
+        )
+    ):
+        raise UUCDContractError(
+            "WUC body_length is invalid."
+        )
+
+    body_word_count = wuc_package.get(
+        "body_word_count"
+    )
+
+    if (
+        not isinstance(
+            body_word_count,
+            int,
+        )
+        or body_word_count
+        <= 0
+    ):
+        raise UUCDContractError(
+            "WUC body_word_count is invalid."
+        )
+
+    return {
+        "workspace_id":
+            workspace_id,
+
+        "source_type":
+            source_type,
+
+        "source_format":
+            source_format,
+
+        "content_id":
+            content_id,
+
+        "title":
+            title,
+
+        "content_body":
+            content_body,
+
+        "content_hash":
+            calculated_hash,
+
+        "body_length":
+            body_length,
+
+        "body_word_count":
+            body_word_count,
+
+        "source_identity":
+            source_identity,
+
+        "source_record_id":
+            source_record_id,
+
+        "structure":
+            structure,
+
+        "metadata":
+            metadata,
+    }
+
+[PASS] 3.3.2 | Native WUC source contract
+        {'file': 'backend/server/universal_unified_content_document/uucd_engine_v1.py', 'callable': '_validate_wuc_contract', 'signature': "(wuc_package: 'Mapping[str, Any]') -> 'dict[str, Any]'", 'sha256': 'f3cb71b0e367dce5543fcd0ddd888d499fb0fed0f8c04b1d720935671fe386d8'}
+
+NATIVE FUNCTION: _validate_uduc_contract_v1
+FILE: C:\Users\HP\Documents\LinkCraftor\backend\server\universal_unified_content_document\uucd_engine_v1.py
+SIGNATURE: (uduc_package: 'Mapping[str, Any]') -> 'dict[str, Any]'
+def _validate_uduc_contract_v1(
+    uduc_package: Mapping[str, Any],
+) -> dict[str, Any]:
+    """
+    Validate the canonical Uploaded Document UDUC input
+    before convergence into the Current Canonical
+    Option-3 UUCD handoff envelope.
+
+    This validator does not reread the source file,
+    rerun extraction, rerun normalization, or mutate
+    the supplied UDUC mapping.
+    """
+
+    uduc = _require_mapping(
+        uduc_package,
+        field_name="uduc_package",
+    )
+
+    expected_schema = (
+        "uploaded_document_unified_content_v2"
+    )
+
+    expected_pipeline = (
+        "uploaded_document_uduc_pipeline_v2"
+    )
+
+    if uduc.get(
+        "schema_version"
+    ) != expected_schema:
+        raise UUCDContractError(
+            "UDUC schema_version is invalid."
+        )
+
+    if uduc.get(
+        "pipeline_version"
+    ) != expected_pipeline:
+        raise UUCDContractError(
+            "UDUC pipeline_version is invalid."
+        )
+
+    if uduc.get(
+        "source_type"
+    ) != "uploaded_document":
+        raise UUCDContractError(
+            "UDUC source_type must be "
+            "'uploaded_document'."
+        )
+
+    required_strings = (
+        "workspace_id",
+        "document_id",
+        "source_format",
+        "original_filename",
+        "stored_filename",
+        "stored_path",
+        "title",
+        "content_body",
+        "extraction_status",
+        "extraction_created_at",
+        "normalization_status",
+        "normalization_version",
+        "normalized_at",
+        "created_at",
+    )
+
+    for field in required_strings:
+        value = uduc.get(
+            field
+        )
+
+        if (
+            not isinstance(
+                value,
+                str,
+            )
+            or not value
+        ):
+            raise UUCDContractError(
+                f"UDUC {field} must be a "
+                "non-empty string."
+            )
+
+    confidence = uduc.get(
+        "extraction_confidence"
+    )
+
+    if (
+        not isinstance(
+            confidence,
+            (int, float),
+        )
+        or isinstance(
+            confidence,
+            bool,
+        )
+    ):
+        raise UUCDContractError(
+            "UDUC extraction_confidence must "
+            "be numeric."
+        )
+
+    headings = uduc.get(
+        "headings"
+    )
+
+    if not isinstance(
+        headings,
+        list,
+    ):
+        raise UUCDContractError(
+            "UDUC headings must be a list."
+        )
+
+    if not all(
+        isinstance(
+            heading,
+            str,
+        )
+        for heading in headings
+    ):
+        raise UUCDContractError(
+            "UDUC headings must contain "
+            "strings only."
+        )
+
+    h1 = uduc.get(
+        "h1"
+    )
+
+    if not isinstance(
+        h1,
+        str,
+    ):
+        raise UUCDContractError(
+            "UDUC h1 must be a string."
+        )
+
+    structure = _require_mapping(
+        uduc.get(
+            "structure"
+        ),
+        field_name="uduc.structure",
+    )
+
+    metadata = _require_mapping(
+        uduc.get(
+            "metadata"
+        ),
+        field_name="uduc.metadata",
+    )
+
+    expected_structure_version = (
+        "uduc_structure_v1_2"
+    )
+
+    if structure.get(
+        "structure_version"
+    ) != expected_structure_version:
+        raise UUCDContractError(
+            "UDUC structure_version is invalid."
+        )
+
+    return dict(
+        uduc
+    )
+
+[PASS] 3.3.3 | Native UDUC source contract
+        {'file': 'backend/server/universal_unified_content_document/uucd_engine_v1.py', 'callable': '_validate_uduc_contract_v1', 'signature': "(uduc_package: 'Mapping[str, Any]') -> 'dict[str, Any]'", 'sha256': 'f3cb71b0e367dce5543fcd0ddd888d499fb0fed0f8c04b1d720935671fe386d8'}
+
+B. CONVERGENCE OWNERSHIP INVENTORY
+[
+  {
+    "file": "backend/server/universal_unified_content_document/uucd_engine_v1.py",
+    "function": "build_transient_uucd_from_uduc_v1",
+    "line": 752,
+    "signature": "uduc_package: Mapping[str, Any]",
+    "native_calls": [
+      "UUCDContractError",
+      "_binding_hash",
+      "_optional_string",
+      "_require_mapping",
+      "_stable_body_ref",
+      "_stable_content_ref",
+      "_stable_document_id",
+      "_validate_uduc_contract_v1",
+      "compute_canonical_content_hash_v1",
+      "content_body.split",
+      "deepcopy",
+      "dict",
+      "isinstance",
+      "len",
+      "metadata_in.get",
+      "optional_value.strip",
+      "source_identity.get",
+      "source_metadata.get",
+      "structure_in.get",
+      "validate_universal_handoff_envelope_v1"
+    ]
+  },
+  {
+    "file": "backend/server/universal_unified_content_document/uucd_engine_v1.py",
+    "function": "build_transient_uucd_from_wuc_v1",
+    "line": 1334,
+    "signature": "wuc_package: Mapping[str, Any]",
+    "native_calls": [
+      "_binding_hash",
+      "_optional_string",
+      "_require_mapping",
+      "_stable_body_ref",
+      "_stable_content_ref",
+      "_stable_document_id",
+      "_validate_wuc_contract",
+      "deepcopy",
+      "dict",
+      "list",
+      "source_identity.get",
+      "validate_universal_handoff_envelope_v1",
+      "wuc.get"
+    ]
+  },
+  {
+    "file": "backend/server/universal_unified_content_document/uucd_engine_v1.py",
+    "function": "_stable_version_document_id_v1",
+    "line": 1879,
+    "signature": "*, workspace_id, source_type, source_record_id, content_hash",
+    "native_calls": [
+      "'\\x00'.join",
+      "ValueError",
+      "any",
+      "hashlib.sha256",
+      "hashlib.sha256(identity.encode('utf-8')).hexdigest",
+      "identity.encode",
+      "isinstance",
+      "re.fullmatch",
+      "value.strip"
+    ]
+  },
+  {
+    "file": "backend/server/universal_unified_content_document/uucd_engine_v1.py",
+    "function": "resolve_canonical_version_identity_v1",
+    "line": 1928,
+    "signature": "*, workspace_id, source_type, source_record_id, content_hash, registered_source",
+    "native_calls": [
+      "ValueError",
+      "_inspect_source_version_registry_v1",
+      "_stable_version_document_id_v1",
+      "isinstance",
+      "len",
+      "re.fullmatch",
+      "registered_source.get"
+    ]
+  },
+  {
+    "file": "backend/server/universal_unified_content_document/uucd_engine_v1.py",
+    "function": "prepare_version_aware_uucd_envelope_v1",
+    "line": 2360,
+    "signature": "envelope, *, project_root",
+    "native_calls": [
+      "ValueError",
+      "_binding_hash",
+      "_stable_body_ref",
+      "compute_canonical_content_hash_v1",
+      "deepcopy",
+      "dict",
+      "payload.update",
+      "record.update",
+      "record['handoff'].update",
+      "resolve_physical_canonical_identity_v1",
+      "validate_universal_handoff_envelope_v1"
+    ]
+  },
+  {
+    "file": "backend/server/universal_unified_content_document/uucd_persistence_v1.py",
+    "function": "_build_persisted_record",
+    "line": 633,
+    "signature": "*, validated: Mapping[str, Any], persisted_at: str",
+    "native_calls": [
+      "deepcopy",
+      "dict",
+      "handoff.update",
+      "record.get"
+    ]
+  },
+  {
+    "file": "backend/server/universal_unified_content_document/uucd_persistence_v1.py",
+    "function": "_verify_persisted_record",
+    "line": 765,
+    "signature": "*, target_path: Path, expected_record: Mapping[str, Any]",
+    "native_calls": [
+      "UUCDPersistenceVerificationError",
+      "_load_existing_record",
+      "dict",
+      "hashlib.sha256",
+      "hashlib.sha256(raw).hexdigest",
+      "len",
+      "target_path.read_bytes"
+    ]
+  },
+  {
+    "file": "backend/server/universal_unified_content_document/uucd_persistence_v1.py",
+    "function": "persist_finalized_uucd_v1",
+    "line": 840,
+    "signature": "finalized_uucd_record: Mapping[str, Any], *, project_root: str | Path, overwrite: bool=False",
+    "native_calls": [
+      "UUCDPersistenceConflictError",
+      "UUCDPersistenceContractError",
+      "UUCDPersistenceVerificationError",
+      "_atomic_write",
+      "_build_persisted_record",
+      "_canonical_json_bytes",
+      "_exact_persisted_retry_matches_v1",
+      "_load_existing_record",
+      "_project_root",
+      "_resolve_canonical_uucd_path",
+      "_timestamp_only_retry_matches",
+      "_utc_now_iso",
+      "_validate_finalized_record",
+      "_verify_body_prerequisite",
+      "_verify_persisted_record",
+      "existing.get",
+      "isinstance",
+      "persistence_verification.get",
+      "str",
+      "target_path.exists",
+      "target_path.read_bytes"
+    ]
+  },
+  {
+    "file": "backend/server/universal_unified_content_document/uucd_persistence_v1.py",
+    "function": "explain_uucd_persistence_v1",
+    "line": 885,
+    "signature": "",
+    "native_calls": [
+      "UUCD_STORE_ROOT_RELATIVE.as_posix"
+    ]
+  },
+  {
+    "file": "backend/server/universal_unified_content_document/uucd_persistence_v1.py",
+    "function": "load_persisted_uucd_for_runtime_v1",
+    "line": 945,
+    "signature": "*, project_root: str | Path, workspace_id: str, document_id: str, content_ref: str, content_hash: str, source_type: str, body_ref: str, persistence_fingerprint: str",
+    "native_calls": [
+      "Path",
+      "Path(project_root).resolve",
+      "UUCDPersistenceVerificationError",
+      "_load_existing_record",
+      "_require_document_id",
+      "_require_non_empty_string",
+      "_require_sha256",
+      "_require_workspace_id",
+      "_resolve_canonical_uucd_path",
+      "isinstance",
+      "persistence.get",
+      "record.get",
+      "verify_persisted_record_integrity_v1"
+    ]
+  },
+  {
+    "file": "backend/server/universal_unified_content_document/uucd_persistence_v1.py",
+    "function": "_exact_persisted_retry_matches_v1",
+    "line": 1056,
+    "signature": "existing, validated",
+    "native_calls": [
+      "_build_persisted_record",
+      "_canonical_json_bytes",
+      "dict",
+      "existing.get",
+      "information.get",
+      "isinstance",
+      "persisted_at.strip"
+    ]
+  },
+  {
+    "file": "backend/server/universal_unified_content_document/uucd_persistence_v1.py",
+    "function": "_strict_persistence_json_v1",
+    "line": 1085,
+    "signature": "decoded",
+    "native_calls": [
+      "json.loads"
+    ]
+  },
+  {
+    "file": "backend/server/universal_unified_content_document/uucd_persistence_v1.py",
+    "function": "_require_safe_uucd_persistence_path_v1",
+    "line": 1101,
+    "signature": "path, *, directory=False, allow_missing=False",
+    "native_calls": [
+      "UUCDPersistencePathError",
+      "_require_safe_recovery_journal_path_v1"
+    ]
+  },
+  {
+    "file": "backend/server/universal_unified_content_document/uucd_persistence_v1.py",
+    "function": "verify_persisted_record_integrity_v1",
+    "line": 1123,
+    "signature": "existing: Mapping[str, Any]",
+    "native_calls": [
+      "SHA256_PATTERN.fullmatch",
+      "UUCDPersistenceVerificationError",
+      "_exact_persisted_retry_matches_v1",
+      "_validate_finalized_record",
+      "deepcopy",
+      "existing.get",
+      "existing['persistence'].get",
+      "finalized.pop",
+      "finalized['handoff'].pop",
+      "finalized['handoff'].update",
+      "finalized['metadata'].pop",
+      "isinstance"
+    ]
+  },
+  {
+    "file": "backend/server/universal_unified_content_document/uucd_persistence_v1.py",
+    "function": "persist_version_aware_envelope_v1",
+    "line": 1192,
+    "signature": "envelope, *, project_root, require_existing=False",
+    "native_calls": [
+      "UUCDPersistenceConflictError",
+      "UUCDPersistenceContractError",
+      "UUCDPersistenceVerificationError",
+      "_project_root",
+      "any",
+      "body_result.get",
+      "body_result['write_certificate'].get",
+      "deepcopy",
+      "engine.prepare_version_aware_uucd_envelope_v1",
+      "existing.get",
+      "incoming.get",
+      "isinstance",
+      "persist_finalized_uucd_v1",
+      "persisted.get",
+      "record.get",
+      "verify_persisted_record_integrity_v1",
+      "writer.write_verified_body_from_envelope_v1"
+    ]
+  },
+  {
+    "file": "backend/server/universal_article_body_store/body_store_permanent_deletion_tombstone_manager_v1.py",
+    "function": "persist_tombstone_contract_v1",
+    "line": 509,
+    "signature": "*, project_root: Path, tombstone_contract: Mapping[str, Any]",
+    "native_calls": [
+      "', '.join",
+      "PermanentDeletionTombstoneManagerError",
+      "_freeze",
+      "_json_ready",
+      "_require_mapping",
+      "_require_string",
+      "build_tombstone_index_entry_v1",
+      "calculate_tombstone_repository_checksum_v1",
+      "certify_permanent_deletion_tombstone_contract_v1",
+      "entry.get",
+      "existing_payload.get",
+      "index_path.as_posix",
+      "index_path.is_file",
+      "index_path.parent.mkdir",
+      "index_path.write_text",
+      "isinstance",
+      "json.dumps",
+      "json.loads",
+      "len",
+      "load_tombstone_index_v1",
+      "next",
+      "record_path.as_posix",
+      "record_path.exists",
+      "record_path.is_file",
+      "record_path.parent.mkdir",
+      "record_path.read_text",
+      "record_path.unlink",
+      "record_path.write_text",
+      "resolve_tombstone_index_path_v1",
+      "resolve_tombstone_record_path_v1",
+      "sorted",
+      "str",
+      "updated_entries.sort",
+      "validate_permanent_deletion_tombstone_contract_v1"
+    ]
+  },
+  {
+    "file": "backend/server/universal_article_body_store/body_store_permanent_deletion_tombstone_manager_v1.py",
+    "function": "load_persisted_tombstone_v1",
+    "line": 822,
+    "signature": "*, project_root: Path, workspace_id: str, tombstone_id: str",
+    "native_calls": [
+      "PermanentDeletionTombstoneManagerError",
+      "_freeze",
+      "isinstance",
+      "json.loads",
+      "record_path.is_file",
+      "record_path.read_text",
+      "resolve_tombstone_record_path_v1",
+      "validate_permanent_deletion_tombstone_contract_v1"
+    ]
+  },
+  {
+    "file": "backend/server/universal_article_body_store/body_store_permanent_deletion_tombstone_manager_v1.py",
+    "function": "verify_persisted_tombstone_v1",
+    "line": 874,
+    "signature": "*, project_root: Path, workspace_id: str, tombstone_id: str",
+    "native_calls": [
+      "_freeze",
+      "all",
+      "any",
+      "calculate_tombstone_repository_checksum_v1",
+      "entry.get",
+      "index_path.as_posix",
+      "index_path.is_file",
+      "isinstance",
+      "load_persisted_tombstone_v1",
+      "load_tombstone_index_v1",
+      "matching_entry.get",
+      "next",
+      "record_path.as_posix",
+      "record_path.is_file",
+      "resolve_tombstone_index_path_v1",
+      "resolve_tombstone_record_path_v1"
+    ]
+  },
+  {
+    "file": "backend/server/pipelines/connect_domain/website_knowledge_pipeline/knowledge_acquisition_merge_preview.py",
+    "function": "preview_knowledge_acquisition_merge",
+    "line": 13,
+    "signature": "inventory, existing_store, *, workspace_id, expected_domain, fetch_html",
+    "native_calls": [
+      "ValueError",
+      "_validate_record",
+      "_validate_workspace",
+      "assemble_knowledge_raw_html_batch",
+      "batch.get",
+      "batch.get('counts', {}).get",
+      "callable",
+      "existing_store.get",
+      "existing_store['pages'].items",
+      "inventory.get",
+      "isinstance",
+      "plan_knowledge_raw_html_merge"
+    ]
+  },
+  {
+    "file": "backend/server/pipelines/connect_domain/website_knowledge_pipeline/raw_html_merge_planner.py",
+    "function": "plan_knowledge_raw_html_merge",
+    "line": 27,
+    "signature": "existing_store, acquisition_batch, *, expected_workspace_id, expected_domain",
+    "native_calls": [
+      "', '.join",
+      "ValueError",
+      "_equivalent",
+      "acquisition_batch.get",
+      "any",
+      "conflicts.append",
+      "copy.deepcopy",
+      "current_pages.items",
+      "duplicates.append",
+      "existing_store.get",
+      "html_id_for_url_v1",
+      "inserts.append",
+      "isinstance",
+      "len",
+      "prepare_and_classify_knowledge_batch",
+      "re.fullmatch",
+      "record.get",
+      "result.get",
+      "results.values",
+      "set",
+      "sorted"
+    ]
+  },
+  {
+    "file": "backend/server/pipelines/connect_domain/website_knowledge_pipeline/site_sources_inventory_handoff.py",
+    "function": "persist_website_knowledge_inventory_from_site_sources",
+    "line": 239,
+    "signature": "site_sources, *, workspace_id: str, domain: str, data_root=None",
+    "native_calls": [
+      "Path",
+      "SiteSourcesInventoryHandoffError",
+      "__import__",
+      "__import__('hashlib').sha256",
+      "__import__('hashlib').sha256(__import__('json').dumps(persisted, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False).encode('utf-8')).hexdigest",
+      "__import__('json').dumps",
+      "__import__('json').dumps(persisted, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False).encode",
+      "_inventory_transaction_lock",
+      "build_website_knowledge_url_inventory",
+      "destination.exists",
+      "destination.resolve",
+      "dict",
+      "domain.strip",
+      "existing.get",
+      "inventory.get",
+      "inventory_path",
+      "isinstance",
+      "load_inventory",
+      "save_inventory",
+      "site_sources.get",
+      "str",
+      "type",
+      "workspace_id.strip",
+      "written_path.resolve"
+    ]
+  },
+  {
+    "file": "backend/server/pipelines/connect_domain/website_knowledge_pipeline/website_knowledge_uucd_adapter_v1.py",
+    "function": "_converge_certified_website_article_v1",
+    "line": 26,
+    "signature": "*, certified_source: Mapping[str, Any], project_root: str | Path, storage_enabled: bool=False",
+    "native_calls": [
+      "Path",
+      "Path(project_root).resolve",
+      "PermissionError",
+      "RuntimeError",
+      "TypeError",
+      "_require_workspace_id",
+      "any",
+      "build_transient_uucd_from_wuc_v1",
+      "build_transient_website_unified_content_v1",
+      "existing.get",
+      "finalized.get",
+      "finalized.get('metadata', {}).get",
+      "isinstance",
+      "lifecycle._source_key",
+      "lifecycle.lifecycle_control_path",
+      "lifecycle.lifecycle_control_path(workspace).absolute",
+      "lifecycle.lifecycle_transaction_lock",
+      "lifecycle.load_lifecycle_control",
+      "persist_version_aware_envelope_v1",
+      "persisted.get",
+      "persisted.get('persisted_uucd_record', {}).get",
+      "registry.get",
+      "shared.get",
+      "stored.get",
+      "validate_universal_handoff_envelope_v1",
+      "version.get"
+    ]
+  },
+  {
+    "file": "backend/server/pipelines/connect_domain/website_knowledge_pipeline/website_knowledge_uucd_adapter_v1.py",
+    "function": "converge_certified_wuc_descriptor_v1",
+    "line": 89,
+    "signature": "*, workspace_id: str, descriptor: Mapping[str, Any], project_root: str | Path, storage_enabled: bool=False",
+    "native_calls": [
+      "PermissionError",
+      "RuntimeError",
+      "TypeError",
+      "ValueError",
+      "_converge_certified_website_article_v1",
+      "authoritative_descriptor.get",
+      "certified_source.get",
+      "contract.get",
+      "descriptor.get",
+      "dict",
+      "isinstance",
+      "item.get",
+      "len",
+      "load_article_validation_pass_contract_v1",
+      "load_transient_certified_wuc_source_v1",
+      "loaded_descriptor.get",
+      "result.get",
+      "workspace_id.strip"
+    ]
+  },
+  {
+    "file": "backend/server/pipelines/upload_document/uploaded_document_uucd_convergence_v1.py",
+    "function": "converge_uploaded_document_uucd_v1",
+    "line": 61,
+    "signature": "envelope: Mapping[str, Any], *, project_root: str | Path=DEFAULT_PROJECT_ROOT, overwrite: bool=False, authorized_by: str='system'",
+    "native_calls": [
+      "Path",
+      "Path(project_root).resolve",
+      "UploadedDocumentUUCDConvergenceError",
+      "any",
+      "body_store_result.get",
+      "bool",
+      "dict",
+      "envelope.get",
+      "existing_source.get",
+      "finalized_handoff.get",
+      "finalized_metadata.get",
+      "finalized_uucd_record.get",
+      "govern_persisted_uucd_source_v1",
+      "governance_result.get",
+      "isinstance",
+      "lifecycle._source_key",
+      "lifecycle.lifecycle_control_path",
+      "lifecycle.lifecycle_control_path(workspace_id).absolute",
+      "lifecycle.lifecycle_transaction_lock",
+      "lifecycle.load_lifecycle_control",
+      "persist_version_aware_envelope_v1",
+      "persisted_uucd_record.get",
+      "persistence.get",
+      "persistence_result.get",
+      "registry.get",
+      "shared_result.get",
+      "sources.get",
+      "validate_universal_handoff_envelope_v1",
+      "version.get"
+    ]
+  }
+]
+Ownership inventory entries: 24
+
+C. SYNTHETIC INPUT BASELINE
+[PASS] 3.SAFETY | Batch A1 qualification evidence verified
+        {'evidence': 'C:\\Users\\HP\\Documents\\LinkCraftor\\qualification_evidence\\part3\\LC_PART3_BATCH_A1_EVIDENCE_20261213_204935.json', 'sha256': '2dca612b75d2cda70f78694a4c223b5eb6c1ddaf947d9be5c1d6cfb0d0e1feef'}
+Fixture origin: QUALIFIED_BATCH_A1_INPUTS
+
+D. INDEPENDENT SOURCE BEHAVIOR
+[PASS] 3.3.4 | WUC works independently
+        {'source_type': 'website', 'document_id': 'uucd_946ed37bb7c54a6c4d3494437b98a92c'}
+[PASS] 3.3.4 | UDUC works independently
+        {'source_type': 'uploaded_document', 'document_id': 'uucd_98f27ed6aae1bee393e05b8540ae8562'}
+
+E. SOURCE-SPECIFIC RULES
+[PASS] 3.3.2 | WUC source-specific transformation rules
+        {'input_stage': 'website_unified_content', 'input_content_id': 'wuc_part3_website_a', 'source_record_id': 'website_document_part3_a', 'full_body_received_from_wuc': True, 'full_body_moved_to_body_payload': True, 'body_hash_verified': True, 'body_length_verified': True}
+[PASS] 3.3.3 | UDUC source-specific transformation rules
+        {'input_stage': 'uploaded_document_unified_content', 'input_content_id': 'part3_upload_a', 'source_record_id': 'part3_upload_a', 'full_body_received_from_uduc': True, 'full_body_moved_to_body_payload': True, 'body_hash_verified': True, 'body_length_verified': True}
+
+F. DUAL-SOURCE BEHAVIOR
+[PASS] 3.3.5 | Dual-source universal representation
+        {'source_inputs': 2, 'valid_native_envelopes': 2, 'distinct_document_identities': 2, 'distinct_content_fingerprints': 1}
+[PASS] 3.4.2 | Compatible transient record population
+        {'native_record_count': 2, 'collection_owner': 'TEST_HARNESS', 'native_corpus_merge_tested': False}
+
+G. INCREMENTAL CONTENT CHANGES
+[PASS] 3.3.6 | WUC incremental transformation
+        {'document_id': 'uucd_946ed37bb7c54a6c4d3494437b98a92c', 'previous_content_hash': '390935ba42c869b554f2893d1faadcb91f1f7a0fea35b518e7b0e6fca65fafe5', 'updated_content_hash': 'f0f352c001577bd3f6ca49b04f6250f8b3ab27d0ecdb09709ebaecd612ec8dcf', 'previous_body_length': 115, 'updated_body_length': 171, 'permanent_version_created': False}
+[PASS] 3.3.6 | UDUC incremental transformation
+        {'document_id': 'uucd_98f27ed6aae1bee393e05b8540ae8562', 'previous_content_hash': '390935ba42c869b554f2893d1faadcb91f1f7a0fea35b518e7b0e6fca65fafe5', 'updated_content_hash': 'f0f352c001577bd3f6ca49b04f6250f8b3ab27d0ecdb09709ebaecd612ec8dcf', 'previous_body_length': 115, 'updated_body_length': 171, 'permanent_version_created': False}
+
+H. TRANSIENT ARTICLE IDENTITY
+[PASS] 3.4.3 | WUC deterministic transient identity
+        uucd_946ed37bb7c54a6c4d3494437b98a92c
+[PASS] 3.4.3 | UDUC deterministic transient identity
+        uucd_98f27ed6aae1bee393e05b8540ae8562
+
+I. METADATA COMPLETENESS
+[PASS] 3.4.4 | WUC metadata and structure completeness
+        {'required_fields': 25, 'metadata_fields': ['body_transport', 'complete_content_preserved', 'content_body_in_uucd_record', 'content_reduction_performed', 'persistence_status', 'semantic_processing_performed', 'summarization_performed', 'truncation_performed', 'word_count_limit_applied', 'wuc_content_id', 'wuc_engine_version', 'wuc_schema_version'], 'preservation_flags': {'complete_content_preserved': True, 'content_reduction_performed': False, 'summarization_performed': False, 'truncation_performed': False, 'word_count_limit_applied': False}}
+[PASS] 3.4.4 | UDUC metadata and structure completeness
+        {'required_fields': 25, 'metadata_fields': ['body_transport', 'complete_content_preserved', 'content_body_in_uucd_record', 'content_reduction_performed', 'extraction', 'normalization', 'persistence_status', 'semantic_processing_performed', 'source_metadata', 'summarization_performed', 'truncation_performed', 'uduc_created_at', 'uduc_pipeline_version', 'uduc_schema_version', 'uduc_structure_version', 'word_count_limit_applied'], 'preservation_flags': {'complete_content_preserved': True, 'content_reduction_performed': False, 'summarization_performed': False, 'truncation_performed': False, 'word_count_limit_applied': False}}
+
+J. TRANSIENT LIFECYCLE
+[PASS] 3.4.5 | WUC transient lifecycle boundary
+        {'body_status': 'PENDING_BODY_STORE_WRITE', 'persistence_status': 'NOT_PERSISTED', 'authorization_status': 'PENDING_SOURCE_AUTHORIZATION', 'version_status': 'PENDING_VERSION_REGISTRY_ALIGNMENT'}
+[PASS] 3.4.5 | UDUC transient lifecycle boundary
+        {'body_status': 'PENDING_BODY_STORE_WRITE', 'persistence_status': 'NOT_PERSISTED', 'authorization_status': 'PENDING_SOURCE_AUTHORIZATION', 'version_status': 'PENDING_VERSION_REGISTRY_ALIGNMENT'}
+
+K. CONVERGENCE CONTRACT REJECTION
+[PASS] 3.3.2 | WUC rejects empty_body
+        content_body must not be empty.
+[PASS] 3.3.2 | WUC rejects invalid_source_type
+        Unsupported source_type: unsupported_source
+[PASS] 3.3.2 | WUC rejects missing_workspace
+        WUC package is missing fields: workspace_id
+[PASS] 3.3.3 | UDUC rejects empty_body
+        UDUC content_body must be a non-empty string.
+[PASS] 3.3.3 | UDUC rejects invalid_source_type
+        UDUC source_type must be 'uploaded_document'.
+[PASS] 3.3.3 | UDUC rejects missing_workspace
+        UDUC workspace_id must be a non-empty string.
+
+L. SAFETY AND PRESERVATION
+[PASS] 3.4.5 | Temporary test fixtures removed
+[PASS] 3.4.5 | Permanent content storage inventory unchanged
+        {'tracked_artifacts': 4624, 'storage_inventory_unchanged': True}
+[PASS] 3.SAFETY | Application sources preserved
+        {'unchanged_source_files': 12}
+
+M. CONVERGENCE QUALIFICATION BOUNDARY
+[REVIEW] 3.3.7 | Native corpus ownership reconciliation
+        Determine whether the existing architecture uses a standalone corpus merge or shared per-document convergence and persistence.
+[REVIEW] 3.4.6 | Native transient corpus ownership
+        The tested record collection belongs to the qualification harness. Do not certify it as a native corpus-construction engine.
+
+========================================================================
+PART 3 - BATCH B SUMMARY
+========================================================================
+[PASS] 3.3.1 | Canonical WUC transformation located
+[PASS] 3.4.1 | Canonical UDUC transformation located
+[PASS] 3.4.1 | Common native envelope validator located
+[PASS] 3.3.2 | Native WUC source contract
+[PASS] 3.3.3 | Native UDUC source contract
+[PASS] 3.SAFETY | Batch A1 qualification evidence verified
+[PASS] 3.3.4 | WUC works independently
+[PASS] 3.3.4 | UDUC works independently
+[PASS] 3.3.2 | WUC source-specific transformation rules
+[PASS] 3.3.3 | UDUC source-specific transformation rules
+[PASS] 3.3.5 | Dual-source universal representation
+[PASS] 3.4.2 | Compatible transient record population
+[PASS] 3.3.6 | WUC incremental transformation
+[PASS] 3.3.6 | UDUC incremental transformation
+[PASS] 3.4.3 | WUC deterministic transient identity
+[PASS] 3.4.3 | UDUC deterministic transient identity
+[PASS] 3.4.4 | WUC metadata and structure completeness
+[PASS] 3.4.4 | UDUC metadata and structure completeness
+[PASS] 3.4.5 | WUC transient lifecycle boundary
+[PASS] 3.4.5 | UDUC transient lifecycle boundary
+[PASS] 3.3.2 | WUC rejects empty_body
+[PASS] 3.3.2 | WUC rejects invalid_source_type
+[PASS] 3.3.2 | WUC rejects missing_workspace
+[PASS] 3.3.3 | UDUC rejects empty_body
+[PASS] 3.3.3 | UDUC rejects invalid_source_type
+[PASS] 3.3.3 | UDUC rejects missing_workspace
+[PASS] 3.4.5 | Temporary test fixtures removed
+[PASS] 3.4.5 | Permanent content storage inventory unchanged
+[PASS] 3.SAFETY | Application sources preserved
+[REVIEW] 3.3.7 | Native corpus ownership reconciliation
+        Determine whether the existing architecture uses a standalone corpus merge or shared per-document convergence and persistence.
+[REVIEW] 3.4.6 | Native transient corpus ownership
+        The tested record collection belongs to the qualification harness. Do not certify it as a native corpus-construction engine.
+
+PASS: 29
+FAIL: 0
+REVIEW: 2
+FIXTURE ORIGIN: QUALIFIED_BATCH_A1_INPUTS
+NATIVE OWNERSHIP ENTRIES: 24
+DECISION: NATIVE_TRANSFORMATION_PASS_CORPUS_OWNERSHIP_REVIEW_REQUIRED
+APPLICATION SOURCE PATCHES: NONE
+PERMANENT PERSISTENCE: NONE
+RUNTIME INTEGRATION: NONE
+PRODUCTION ACTIVATION: NO-GO
