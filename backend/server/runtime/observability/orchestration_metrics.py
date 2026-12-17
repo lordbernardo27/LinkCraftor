@@ -30,14 +30,14 @@ class OrchestrationMetricSnapshot:
     workspace_id: Optional[str]
     state: str
 
-    total_stages: int
-    ready_stages: int
-    running_stages: int
-    completed_stages: int
-    failed_stages: int
-    suspended_stages: int
+    total_stages: Optional[int]
+    ready_stages: Optional[int]
+    running_stages: Optional[int]
+    completed_stages: Optional[int]
+    failed_stages: Optional[int]
+    suspended_stages: Optional[int]
 
-    elapsed_seconds: float
+    elapsed_seconds: Optional[float]
 
     schema_version: str = field(
         default=ORCHESTRATION_METRICS_SCHEMA_VERSION,
@@ -45,55 +45,63 @@ class OrchestrationMetricSnapshot:
     )
 
     def __post_init__(self) -> None:
-        if not self.orchestration_id.strip():
-            raise ValueError(
-                "orchestration_id is required."
-            )
+        # LC_C09_W5_OPTIONAL_ORCHESTRATION_EVIDENCE_V1
+        if (
+            not isinstance(self.orchestration_id, str)
+            or not self.orchestration_id.strip()
+        ):
+            raise ValueError("orchestration_id is required.")
 
-        values = (
-            self.total_stages,
-            self.ready_stages,
-            self.running_stages,
-            self.completed_stages,
-            self.failed_stages,
-            self.suspended_stages,
-        )
+        for name, value in (
+            ("total_stages", self.total_stages),
+            ("ready_stages", self.ready_stages),
+            ("running_stages", self.running_stages),
+            ("completed_stages", self.completed_stages),
+            ("failed_stages", self.failed_stages),
+            ("suspended_stages", self.suspended_stages),
+        ):
+            if value is None:
+                continue
+            if type(value) is not int or value < 0:
+                raise ValueError(
+                    name + " must be nonnegative integer or None."
+                )
 
-        if any(value < 0 for value in values):
-            raise ValueError(
-                "Orchestration metric counts cannot be negative."
-            )
-
-        if self.elapsed_seconds < 0:
-            raise ValueError(
-                "elapsed_seconds cannot be negative."
-            )
+        value = self.elapsed_seconds
+        if value is not None:
+            from math import isfinite
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not isfinite(value)
+                or value < 0
+            ):
+                raise ValueError(
+                    "elapsed_seconds must be finite, nonnegative or None."
+                )
 
 
 def build_orchestration_metrics(
     snapshot: OrchestrationMetricSnapshot,
 ) -> tuple[RuntimeMetric, ...]:
-
     identity = RuntimeMetricIdentity(
         workspace_id=snapshot.workspace_id,
         orchestration_id=snapshot.orchestration_id,
     )
+    labels = {"state": snapshot.state}
+    metrics = []
 
-    labels = {
-        "state": snapshot.state,
-    }
-
-    mapping = (
+    for name, value in (
         ("runtime.orchestration.stages.total", snapshot.total_stages),
         ("runtime.orchestration.stages.ready", snapshot.ready_stages),
         ("runtime.orchestration.stages.running", snapshot.running_stages),
         ("runtime.orchestration.stages.completed", snapshot.completed_stages),
         ("runtime.orchestration.stages.failed", snapshot.failed_stages),
         ("runtime.orchestration.stages.suspended", snapshot.suspended_stages),
-    )
-
-    metrics = [
-        RuntimeMetric(
+    ):
+        if value is None:
+            continue
+        metrics.append(RuntimeMetric(
             name=name,
             metric_type=RuntimeMetricType.GAUGE,
             category=RuntimeMetricCategory.ORCHESTRATION,
@@ -101,12 +109,10 @@ def build_orchestration_metrics(
             unit="count",
             identity=identity,
             labels=labels,
-        )
-        for name, value in mapping
-    ]
+        ))
 
-    metrics.append(
-        RuntimeMetric(
+    if snapshot.elapsed_seconds is not None:
+        metrics.append(RuntimeMetric(
             name="runtime.orchestration.elapsed",
             metric_type=RuntimeMetricType.GAUGE,
             category=RuntimeMetricCategory.ORCHESTRATION,
@@ -114,8 +120,7 @@ def build_orchestration_metrics(
             unit="seconds",
             identity=identity,
             labels=labels,
-        )
-    )
+        ))
 
     return tuple(metrics)
 

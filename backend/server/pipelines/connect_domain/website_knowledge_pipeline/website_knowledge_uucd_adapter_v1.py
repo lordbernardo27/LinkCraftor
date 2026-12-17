@@ -225,3 +225,264 @@ def converge_certified_wuc_descriptor_v1(
         )
 
     return result
+
+
+# LC_WEBSITE_CORPUS_COMPLETION_CONNECTION_V1
+
+def converge_certified_website_population_v1(
+    *,
+    workspace_id: str,
+    project_root: str | Path,
+    article_validation_run_id: str,
+    article_validation_certificate_id: str,
+    storage_enabled: bool = False,
+) -> dict[str, Any]:
+    """Converge an authoritative certified website population.
+
+    Complete the workspace corpus once after all certified
+    articles have been persisted and governed.
+
+    No runtime submission or downstream execution.
+    """
+
+    import json
+
+    from backend.server.stores import (
+        source_lifecycle_control as lifecycle,
+    )
+
+    from backend.server.stores.persisted_uucd_source_governance_v1 import (
+        govern_persisted_uucd_source_v1,
+    )
+
+    from backend.server.website_unified_content.certified_wuc_input import (
+        load_article_validation_pass_contract_v1,
+    )
+
+    from backend.server.universal_unified_content_document.uucd_persistence_v1 import (
+        _require_workspace_id,
+        verify_persisted_record_integrity_v1,
+        complete_verified_uucd_corpus_v1,
+    )
+
+    if storage_enabled is not True:
+        raise PermissionError(
+            "Website population storage requires explicit authorization."
+        )
+
+    root = Path(project_root).resolve(strict=True)
+
+    if not (root / "backend/server/main.py").is_file():
+        raise ValueError("Invalid canonical project root.")
+
+    workspace_id = _require_workspace_id(workspace_id)
+
+    for identity in (
+        article_validation_run_id,
+        article_validation_certificate_id,
+    ):
+        if not isinstance(identity, str) or not identity.strip():
+            raise ValueError(
+                "Explicit validation provenance is required."
+            )
+
+    registry_path = (
+        root
+        / "backend/server/data/source_lifecycle_controls"
+        / workspace_id
+        / ("source_lifecycle_control_" + workspace_id + ".json")
+    )
+
+    if lifecycle.lifecycle_control_path(
+        workspace_id
+    ).absolute() != registry_path:
+
+        raise RuntimeError(
+            "Canonical lifecycle registry root conflict."
+        )
+
+    contract = load_article_validation_pass_contract_v1(
+        workspace_id,
+        article_validation_run_id=article_validation_run_id,
+        article_validation_certificate_id=article_validation_certificate_id,
+    )
+
+    if (
+        not isinstance(contract, Mapping)
+        or contract.get("workspace_id") != workspace_id
+        or contract.get("article_validation_run_id")
+            != article_validation_run_id
+        or contract.get("article_validation_certificate_id")
+            != article_validation_certificate_id
+    ):
+        raise RuntimeError(
+            "Authoritative population identity mismatch."
+        )
+
+    descriptors = contract.get("descriptors")
+
+    if (
+        not isinstance(descriptors, list)
+        or not descriptors
+        or contract.get("pass_count") != len(descriptors)
+        or contract.get("fail_count") != 0
+    ):
+        raise RuntimeError(
+            "Certified population is incomplete."
+        )
+
+    source_ids = set()
+
+    for descriptor in descriptors:
+
+        if not isinstance(descriptor, Mapping):
+            raise RuntimeError("Invalid certified descriptor.")
+
+        source_id = descriptor.get("source_record_id")
+
+        if (
+            not isinstance(source_id, str)
+            or not source_id
+            or source_id in source_ids
+            or descriptor.get("workspace_id") != workspace_id
+            or descriptor.get("article_validation_status") != "PASS"
+            or descriptor.get("article_validation_run_id")
+                != article_validation_run_id
+            or descriptor.get("article_validation_certificate_id")
+                != article_validation_certificate_id
+        ):
+            raise RuntimeError(
+                "Invalid or repeated population source identity."
+            )
+
+        source_ids.add(source_id)
+
+    documents = []
+
+    for descriptor in descriptors:
+
+        with lifecycle.lifecycle_transaction_lock(workspace_id):
+
+            result = converge_certified_wuc_descriptor_v1(
+                workspace_id=workspace_id,
+                descriptor=descriptor,
+                project_root=root,
+                storage_enabled=True,
+            )
+
+            if (
+                result.get("status") != "STORED_AND_PERSISTED"
+                or result.get("workspace_id") != workspace_id
+                or result.get("uucd_persistence_status")
+                    != "PERSISTED_AND_VERIFIED"
+            ):
+                raise RuntimeError(
+                    "Certified article convergence failed."
+                )
+
+            document_id = result["document_id"]
+
+            record_path = (
+                root
+                / "backend/server/data/universal_unified_content_documents"
+                / workspace_id
+                / "documents"
+                / (document_id + ".json")
+            )
+
+            if (
+                not record_path.resolve().is_relative_to(root)
+                or not record_path.is_file()
+                or record_path.resolve()
+                    != Path(result["uucd_path"]).resolve()
+            ):
+                raise RuntimeError(
+                    "Canonical permanent record path mismatch."
+                )
+
+            record = json.loads(
+                record_path.read_text(encoding="utf-8-sig")
+            )
+
+            verify_persisted_record_integrity_v1(record)
+
+            if (
+                record.get("workspace_id") != workspace_id
+                or record.get("source_type") != "website"
+                or record.get("source_id")
+                    != descriptor["source_record_id"]
+                or record.get("document_id") != document_id
+                or record.get("content_hash")
+                    != result["content_hash"]
+                or record.get("body_ref") != result["body_ref"]
+            ):
+                raise RuntimeError(
+                    "Persisted website source identity mismatch."
+                )
+
+            governed = govern_persisted_uucd_source_v1(
+                record,
+                authorized_by="system",
+            )
+
+            if governed.get("status") != "SOURCE_GOVERNANCE_COMPLETE":
+                raise RuntimeError(
+                    "Website source governance incomplete."
+                )
+
+            documents.append(document_id)
+
+    if len(documents) != len(set(documents)):
+        raise RuntimeError(
+            "Population document identity conflict."
+        )
+
+    with lifecycle.lifecycle_transaction_lock(workspace_id):
+
+        completion = complete_verified_uucd_corpus_v1(
+            workspace_id=workspace_id,
+            project_root=root,
+        )
+
+        if (
+            completion.get("status")
+            != "VERIFIED_UUCD_CORPUS_COMPLETION_COMPLETE"
+        ):
+            raise RuntimeError(
+                "Canonical corpus completion failed."
+            )
+
+        manifest = completion["manifest"]
+
+        if manifest.get("workspace_id") != workspace_id:
+            raise RuntimeError(
+                "Completed corpus workspace mismatch."
+            )
+
+        eligible_ids = {
+            member["document_id"]
+            for group in manifest["content_references"]
+            for member in group["source_members"]
+        }
+
+        if not set(documents).issubset(eligible_ids):
+            raise RuntimeError(
+                "Converged population is not fully corpus eligible."
+            )
+
+    return {
+        "schema_version": "website_uucd_population_result_v1",
+        "status": "WEBSITE_UUCD_POPULATION_COMPLETE",
+        "workspace_id": workspace_id,
+        "article_validation_run_id": article_validation_run_id,
+        "article_validation_certificate_id":
+            article_validation_certificate_id,
+        "expected_count": len(descriptors),
+        "converged_count": len(documents),
+        "document_ids": documents,
+        "corpus_manifest_sha256": completion["manifest_sha256"],
+        "corpus_completion": completion,
+        "runtime_job_submitted": False,
+        "runtime_executed": False,
+        "semantic_processing_performed": False,
+    }

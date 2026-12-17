@@ -178,6 +178,14 @@ def recover_upload_governance_v1(*, project_root, workspace_id, content_hash, tr
             ready = readiness()
             if ready.get('eligible') is not True or ready.get('version_role') != 'CURRENT':
                 raise UploadRecoveryExecutionError('Exact source governance verification failed.')
+            # LC_AUTOMATIC_CORPUS_COMPLETION_V1
+            from backend.server.universal_unified_content_document.uucd_persistence_v1 import complete_verified_uucd_corpus_v1
+            corpus_completion = complete_verified_uucd_corpus_v1(
+                workspace_id=workspace_id,
+                project_root=root,
+            )
+            if corpus_completion.get('status') != 'VERIFIED_UUCD_CORPUS_COMPLETION_COMPLETE':
+                raise RuntimeError('Canonical corpus completion failed.')
             if state == UDUC_COMMITTED:
                 state = advance(UDUC_COMMITTED, CONVERGENCE_COMPLETED)
             final_journal = read_upload_recovery_journal(**identity)

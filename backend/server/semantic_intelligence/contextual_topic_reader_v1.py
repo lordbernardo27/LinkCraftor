@@ -1542,3 +1542,162 @@ def analyze_native_topics_v1(
             "Native contextual topic analysis failed."
         ) from exc
 
+
+
+def initialize_topic_contracts_v1(
+    *,
+    title,
+    semantic_reading_model
+):
+    """Initialize native contracts without legacy topic scoring."""
+
+    from collections.abc import Mapping
+
+    from backend.server.semantic_intelligence.preliminary_domain_topic_orientation_v1 import (
+        PreliminaryDomainTopicOrientationError,
+    )
+
+    from backend.server.semantic_intelligence.final_domain_topic_reconciliation_v1 import (
+        FinalDomainTopicReconciliationError,
+    )
+
+    if not isinstance(title, str) or not title.strip():
+
+        raise PreliminaryDomainTopicOrientationError(
+            "A non-empty canonical title is required."
+        )
+
+    if not isinstance(semantic_reading_model, Mapping):
+
+        raise FinalDomainTopicReconciliationError(
+            "A semantic reading model is required."
+        )
+
+    validation = semantic_reading_model.get("validation")
+
+    if (
+        not isinstance(validation, Mapping)
+        or validation.get("valid") is not True
+    ):
+
+        raise FinalDomainTopicReconciliationError(
+            "The semantic reading model must be valid."
+        )
+
+    sections = semantic_reading_model.get("sections")
+
+    if not isinstance(sections, (list, tuple)):
+
+        raise PreliminaryDomainTopicOrientationError(
+            "Canonical sections are required."
+        )
+
+    headings = [
+        section["section_title"].strip()
+
+        for section in sections
+
+        if isinstance(section, Mapping)
+        and isinstance(section.get("section_title"), str)
+        and section["section_title"].strip()
+    ]
+
+    if not headings:
+
+        raise PreliminaryDomainTopicOrientationError(
+            "Canonical headings are required."
+        )
+
+    blocks = semantic_reading_model.get("blocks")
+
+    if (
+        not isinstance(blocks, (list, tuple))
+        or not any(
+            isinstance(block, Mapping)
+            and isinstance(block.get("text"), str)
+            and block["text"].strip()
+
+            for block in blocks
+        )
+    ):
+
+        raise FinalDomainTopicReconciliationError(
+            "Non-empty canonical article text is required."
+        )
+
+    flags = {
+        "entity_concept_intelligence_performed": False,
+        "topic_intent_intelligence_performed": False,
+        "reasoning_performed": False,
+        "ontology_alignment_performed": False,
+        "learning_performed": False,
+        "memory_written": False
+    }
+
+    preliminary = {
+        "schema_version":
+            "preliminary_domain_topic_orientation_result_v1",
+
+        "orientation_version":
+            "preliminary_domain_topic_orientation_v1",
+
+        "status":
+            "PRELIMINARY_ORIENTATION_COMPLETE",
+
+        "orientation_scope":
+            "title_and_canonical_headings_only",
+
+        "title":
+            title.strip(),
+
+        "canonical_heading_count":
+            len(headings),
+
+        "canonical_headings":
+            headings,
+
+        "primary_topic_hint": None,
+
+        "ranked_topic_terms": [],
+
+        "domain_hint": None,
+
+        "domain_classification_status":
+            "DEFERRED_TO_DEEPER_SEMANTIC_INTELLIGENCE",
+
+        **flags
+    }
+
+    final = {
+        "schema_version":
+            "final_domain_topic_reconciliation_result_v1",
+
+        "reconciliation_version":
+            "final_domain_topic_reconciliation_v1",
+
+        "status":
+            "FINAL_ORIENTATION_RECONCILED",
+
+        "evidence_scope":
+            "preliminary_orientation_plus_full_hierarchical_article",
+
+        "preliminary_primary_topic": None,
+
+        "final_primary_topic": None,
+
+        "primary_topic_confirmed": False,
+
+        "topic_reconciled": False,
+
+        "reconciled_topic_terms": [],
+
+        "domain_hint": None,
+
+        "domain_reconciliation_status":
+            "UNCLASSIFIED_NO_CANONICAL_DOMAIN_TAXONOMY",
+
+        **flags
+    }
+
+    return preliminary, final
+

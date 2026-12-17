@@ -1,0 +1,71 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: LinkCraftor Production Cognito user pool
+Parameters:
+  PasskeyRelyingPartyId:
+    Type: String
+    Description: Approved Production passkey hostname
+    Default: auth.linkcraftor.com
+    AllowedValues:
+      - auth.linkcraftor.com
+Resources:
+  ProductionUserPool:
+    Type: AWS::Cognito::UserPool
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      UserPoolName: linkcraftor-production-users
+      UserPoolTier: ESSENTIALS
+      DeletionProtection: ACTIVE
+
+      UsernameAttributes:
+        - email
+
+      AutoVerifiedAttributes:
+        - email
+
+      UsernameConfiguration:
+        CaseSensitive: false
+
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          PasswordHistorySize: 5
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+          TemporaryPasswordValidityDays: 1
+
+        SignInPolicy:
+          AllowedFirstAuthFactors:
+            - PASSWORD
+            - WEB_AUTHN
+
+      WebAuthnRelyingPartyID: !Ref PasskeyRelyingPartyId
+      WebAuthnUserVerification: required
+      WebAuthnFactorConfiguration: SINGLE_FACTOR
+
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+
+      UserAttributeUpdateSettings:
+        AttributesRequireVerificationBeforeUpdate:
+          - email
+
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: false
+
+      EmailConfiguration:
+        EmailSendingAccount: COGNITO_DEFAULT
+
+      VerificationMessageTemplate:
+        DefaultEmailOption: CONFIRM_WITH_CODE
+
+      UserPoolTags:
+        Application: LinkCraftor
+        Environment: production
+        ManagedBy: CloudFormation
+        SecurityDomain: identity-access-account-security
+        DataClassification: security-critical

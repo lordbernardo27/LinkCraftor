@@ -1760,33 +1760,154 @@ const TITLE_INDEX_KEY     = "linkcraftor_title_index_v2";
 })();
 
 
-async function loadAndRenderDocByIndex(idx){
-  if (idx < 0 || idx >= (docs || []).length) return;
-  const d = docs[idx] || {};
-  const docId = String(d.doc_id || "");
-  if (!docId) { renderDoc(idx); return; }
+// LC_PHASE12_CANONICAL_NAVIGATION_V1_BEGIN
 
-  try{
-    const API_BASE = (window.LINKCRAFTOR_API_BASE || "http://127.0.0.1:8001").replace(/\/+$/, "");
-    
-    const ws = getCurrentWorkspaceId("default");
-     const res = await fetch(`${API_BASE}/api/files/preview?workspace_id=${encodeURIComponent(ws)}&doc_id=${encodeURIComponent(docId)}`);
+function lcPhase12SyncNavigationControlV1(){
 
-    const data = await res.json().catch(()=>({}));
-    if (!res.ok) throw new Error(data?.detail || data?.error || `HTTP ${res.status}`);
+  if (allDocs) {
 
-    // merge preview into the placeholder doc
-    docs[idx] = Object.assign({}, docs[idx], data, data.doc || {});
-    renderDoc(idx);
-
-    // keep dropdown in sync
-    try { if (allDocs) allDocs.value = docId; } catch {}
-  } catch(e){
-    console.error("[preview] failed:", e);
-    showToast?.(errorBox, "Preview failed: " + (e?.message || e), 2200);
-    renderDoc(idx); // fallback
+    allDocs.value =
+      currentIndex >= 0 && docs[currentIndex]
+        ? String(
+            docs[currentIndex].doc_id ||
+            docs[currentIndex].docId ||
+            docs[currentIndex].document_id ||
+            ""
+          )
+        : "";
   }
+
+  updateDocNavButtons();
 }
+
+function lcPhase12NavigateDocumentV1(idx){
+
+  const reject = reason => {
+
+    lcPhase12SyncNavigationControlV1();
+
+    return {
+      ok:false,
+      reason
+    };
+  };
+
+  const runtime = lcPhase12RuntimeV2();
+
+  const context = lcPhase12ReadLifecycleV2();
+
+  const bridge = lcPhase12GetLiveBridgeV2();
+
+  if (
+    !context ||
+    !bridge ||
+    runtime.operation ||
+    runtime.hydrating ||
+    runtime.upload ||
+    lcPhase12StartupRecoveryV1() ||
+    bridge.inspect()?.conflict
+  ) {
+    return reject("navigation_context_unavailable");
+  }
+
+  if (
+    !Number.isInteger(idx) ||
+    !Array.isArray(docs) ||
+    idx < 0 ||
+    idx >= docs.length
+  ) {
+    return reject("invalid_document_selection");
+  }
+
+  let before;
+
+  try {
+
+    // Reuse the already qualified capture contract.
+    // This checks identity, aliases and document completeness.
+    before = lcPhase12CaptureSessionV2(
+      "after_article_edit",
+      context
+    );
+
+  } catch(error) {
+
+    return reject(
+      "invalid_working_collection"
+    );
+  }
+
+  const target = before.documents[idx];
+
+  if (
+    !target ||
+    typeof target.document_id !== "string" ||
+    typeof target.html !== "string" ||
+    typeof target.text !== "string"
+  ) {
+    return reject("incomplete_working_document");
+  }
+
+  if (
+    idx === currentIndex &&
+    window.LC_ACTIVE_DOC_ID === target.document_id
+  ) {
+
+    lcPhase12SyncNavigationControlV1();
+
+    return {
+      ok:true,
+      changed:false
+    };
+  }
+
+  // Navigation is deliberately synchronous.
+  // No original-file preview request and no content merge.
+  // The working collection is the authoritative article source.
+
+  renderDoc(idx);
+
+  lcPhase12SyncNavigationControlV1();
+
+  if (
+    !lcPhase12SameLifecycleV2(
+      context,
+      lcPhase12ReadLifecycleV2()
+    ) ||
+    currentIndex !== idx ||
+    window.LC_ACTIVE_DOC_ID !== target.document_id
+  ) {
+
+    return reject("selection_commit_failed");
+  }
+
+  const outcome = lcPhase12NoteEditorMutationV2(
+    "after_article_edit"
+  );
+
+  if (!outcome || outcome.ok !== true) {
+
+    // Do not discard working content on scheduling failure.
+    // The existing runtime retains and reports unsaved state.
+    return {
+      ok:false,
+      reason:"selection_persistence_not_confirmed"
+    };
+  }
+
+  return {
+    ok:true,
+    changed:true,
+    pending:!!outcome.pending
+  };
+}
+
+async function loadAndRenderDocByIndex(idx){
+
+  return lcPhase12NavigateDocumentV1(idx);
+}
+
+// LC_PHASE12_CANONICAL_NAVIGATION_V1_END
 
 
 
@@ -2602,32 +2723,27 @@ viewerEl?.addEventListener("input", () => {
   }
 });
 
-allDocs?.addEventListener("change", async () => {
-  const docId = allDocs.value;
-  if (!docId) return;
 
-  const idx = docs.findIndex(d => String(d.doc_id || "") === String(docId));
-  if (idx < 0) return;
+// LC_PHASE12_NAVIGATION_DROPDOWN_V1_BEGIN
 
-  try{
-    const API_BASE = (window.LINKCRAFTOR_API_BASE || "http://127.0.0.1:8001").replace(/\/+$/, "");
-    
-   const ws = getCurrentWorkspaceId("default");
-const res = await fetch(`${API_BASE}/api/files/preview?workspace_id=${encodeURIComponent(ws)}&doc_id=${encodeURIComponent(docId)}`);
+allDocs?.addEventListener("change", () => {
 
-    const data = await res.json().catch(()=>({}));
-    if (!res.ok) throw new Error(data?.detail || data?.error || `HTTP ${res.status}`);
+  const requested = String(allDocs.value || "");
 
-    // Update the placeholder doc with real preview content
-    docs[idx] = Object.assign({}, docs[idx], data, data.doc || {});
+  const idx = docs.findIndex(d =>
 
-    // Render using the new preview contract
-    renderDoc(idx);
-  } catch(e){
-    console.error("[preview] failed:", e);
-    showToast?.(errorBox, "Preview failed: " + (e?.message || e), 2200);
-  }
+    String(
+      d?.doc_id ||
+      d?.docId ||
+      d?.document_id ||
+      ""
+    ) === requested
+  );
+
+  lcPhase12NavigateDocumentV1(idx);
 });
+
+// LC_PHASE12_NAVIGATION_DROPDOWN_V1_END
 
 
 const btnClearSession = $("btnClearSession");
@@ -3300,40 +3416,8 @@ function paragraphContextSim01(sectionText, targetTitle){
 
 
 // ================================
-// loadAndRenderDocByIndex (declare-once; collision-safe)
-// ================================
-(function(){
-  const W = (typeof window !== "undefined") ? window : globalThis;
-
-  // If already defined, do nothing (prevents "already been declared")
-  if (typeof W.loadAndRenderDocByIndex === "function") return;
-
-  W.loadAndRenderDocByIndex = async function(idx){
-    if (idx < 0 || idx >= (docs || []).length) return;
-    const d = docs[idx] || {};
-    const docId = String(d.doc_id || "");
-    if (!docId) { renderDoc(idx); return; }
-
-    try{
-      const API_BASE = (window.LINKCRAFTOR_API_BASE || "http://127.0.0.1:8001").replace(/\/+$/, "");
-       
-      const ws = getCurrentWorkspaceId("default");
-      const res = await fetch(`${API_BASE}/api/files/preview?workspace_id=${encodeURIComponent(ws)}&doc_id=${encodeURIComponent(docId)}`);
-
-      const data = await res.json().catch(()=>({}));
-      if (!res.ok) throw new Error(data?.detail || data?.error || `HTTP ${res.status}`);
-
-      docs[idx] = Object.assign({}, docs[idx], data, data.doc || {});
-      renderDoc(idx);
-
-      try { if (allDocs) allDocs.value = docId; } catch {}
-    } catch(e){
-      console.error("[preview] failed:", e);
-      showToast?.(errorBox, "Preview failed: " + (e?.message || e), 2200);
-      renderDoc(idx);
-    }
-  };
-})();
+// Canonical document navigation compatibility entry
+window.loadAndRenderDocByIndex = loadAndRenderDocByIndex;
 
 
 
@@ -5179,14 +5263,12 @@ function renderDoc(i){
   renderDocInfo(
   docs,
   currentIndex,
-  (i) => {                 // onGoto
-    renderDoc(i);
-  },
+  (i) => lcPhase12NavigateDocumentV1(i),
   (i) => lcPhase12RemoveDocumentV2(i)
 );
 
   safeSetText(docCountMeta, `Doc ${i+1} of ${docs.length}`, "docCountMeta");
-  if (allDocs) allDocs.value = d.filename || "";
+  if (allDocs) allDocs.value = String(activeDocId || "");
 
   updateDocNavButtons();
   underlineLinkedPhrases();
@@ -8375,6 +8457,89 @@ function lcCreateChangeDrivenAutosaveV2(options){
     return value;
   }
   function snapshot(payload){
+
+    // LC_PHASE12_SNAPSHOT_INTEGRITY_V1_BEGIN
+
+    if (!payload || typeof payload !== "object") {
+      throw new Error("invalid_document_snapshot");
+    }
+
+    if (!Array.isArray(payload.documents)) {
+      throw new Error("document_collection_required");
+    }
+
+    if (
+      !Object.prototype.hasOwnProperty.call(
+        payload, "active_document_id"
+      ) ||
+      typeof payload.active_document_id !== "string"
+    ) {
+      throw new Error("active_document_identity_required");
+    }
+
+    const lcDocumentIdentities = new Set();
+
+    for (const document of payload.documents) {
+
+      if (!document || typeof document !== "object") {
+        throw new Error("document_must_be_an_object");
+      }
+
+      const identity = document.document_id;
+
+      if (
+        typeof identity !== "string" ||
+        !identity.trim()
+      ) {
+        throw new Error(
+          "canonical_document_identity_required"
+        );
+      }
+
+      for (const alias of ["doc_id", "docId"]) {
+
+        if (
+          Object.prototype.hasOwnProperty.call(
+            document, alias
+          ) &&
+          document[alias] !== identity
+        ) {
+          throw new Error(
+            "conflicting_document_identity_alias"
+          );
+        }
+      }
+
+      if (lcDocumentIdentities.has(identity)) {
+        throw new Error("duplicate_document_identity");
+      }
+
+      lcDocumentIdentities.add(identity);
+    }
+
+    if (
+      payload.documents.length > 0 &&
+      !lcDocumentIdentities.has(
+        payload.active_document_id
+      )
+    ) {
+      throw new Error(
+        "active_document_not_in_collection"
+      );
+    }
+
+    if (
+      payload.documents.length === 0 &&
+      payload.active_document_id !== ""
+    ) {
+      throw new Error(
+        "empty_collection_requires_empty_active_identity"
+      );
+    }
+
+    // LC_PHASE12_SNAPSHOT_INTEGRITY_V1_END
+
+
     const context = identity(payload);
     // A detached JSON snapshot prevents later caller mutations from changing
     // the content of an already scheduled or in-flight request.
@@ -8561,16 +8726,18 @@ function lcPhase12CaptureSessionV2(reason, context) {
   const documents = source.map(d=>{
     if (!d || typeof d !== 'object') throw new Error('Invalid document');
     const id = d.doc_id || d.docId || d.document_id;
-    if (typeof id !== 'string' || !id || typeof d.html !== 'string' ||
+    if (typeof id !== 'string' || !id.trim() || typeof d.html !== 'string' ||
         typeof d.text !== 'string') throw new Error('Incomplete working document');
-    if ([d.doc_id,d.docId,d.document_id].filter(Boolean).some(v=>v!==id))
+    if (["doc_id","docId","document_id"].some(key=>Object.prototype.hasOwnProperty.call(d,key) && d[key]!==id))
       throw new Error('Conflicting document identity');
     return {document_id:id,doc_id:id,docId:id,title:d.title||d.filename||'Untitled Document',
       filename:d.filename||'',ext:d.ext||((d.filename||'').match(/\.[^.]+$/)?.[0]||''),
       html:d.html,text:d.text,metadata:d.metadata||{},code:d.code||d.shortCode||''};
   });
+  if (new Set(documents.map(d => d.document_id)).size !== documents.length)
+    throw new Error('Duplicate document identity');
   const active = empty ? "" : documents[index].document_id;
-  if (window.LC_ACTIVE_DOC_ID && window.LC_ACTIVE_DOC_ID !== active)
+  if (window.LC_ACTIVE_DOC_ID !== active)
     throw new Error('Selected document identity mismatch');
   return {workspace_id:ws,session_id:sid,domain:window.LC_CONNECTED_DOMAIN||window.CURRENT_DOMAIN||'',
     title:window.LC_ACTIVE_SESSION_TITLE||'Autosaved Workspace Session',active_document_id:active,
@@ -10498,7 +10665,7 @@ function lcPhase12RemoveDocumentV2(index) {
     renderDocInfo(
       docs,
       -1,
-      i => renderDoc(i),
+      i => lcPhase12NavigateDocumentV1(i),
       i => lcPhase12RemoveDocumentV2(i)
     );
   } else {
@@ -10713,6 +10880,10 @@ function lcEnsureAutosaveStatusEl(){
   if (!el) {
     el = document.createElement("div");
     el.id = "lcAutosaveStatus";
+    el.setAttribute("role", "status");
+    el.setAttribute("aria-live", "polite");
+    el.setAttribute("aria-atomic", "true");
+    el.style.pointerEvents = "none";
     el.style.position = "fixed";
     el.style.right = "18px";
     el.style.bottom = "18px";
@@ -10724,8 +10895,8 @@ function lcEnsureAutosaveStatusEl(){
     el.style.fontSize = "12px";
     el.style.fontWeight = "600";
     el.style.boxShadow = "0 8px 24px rgba(0,0,0,0.18)";
-    el.style.display = "none";
-    el.textContent = "Saved";
+    el.style.display = "block"; el.style.opacity = "0"; el.textContent = "";
+    el.textContent = "";
     document.body.appendChild(el);
   }
 
@@ -10747,7 +10918,7 @@ function lcSetAutosaveStatus(status, detail){
       "to the saved server revision. " +
       "No unsafe save will be attempted.";
 
-    el.style.display = "block";
+    el.style.display = "block"; el.style.opacity = "1";
 
     return;
   }
@@ -10763,7 +10934,7 @@ function lcSetAutosaveStatus(status, detail){
       "Your changes remain unsaved. " +
       "Preserve your edits before resolving the conflict.";
 
-    el.style.display = "block";
+    el.style.display = "block"; el.style.opacity = "1";
 
     return;
   }
@@ -10771,25 +10942,25 @@ function lcSetAutosaveStatus(status, detail){
   el.title = "";
 
   if (status === "idle") {
-    el.style.display = "none";
+    el.style.display = "block"; el.style.opacity = "0"; el.textContent = "";
     return;
   }
 
   if (status === "pending" || status === "dirty") {
     el.textContent = "Unsaved changes";
-    el.style.display = "block";
+    el.style.display = "block"; el.style.opacity = "1";
     return;
   }
 
   if (status === "saving") {
     el.textContent = "Saving...";
-    el.style.display = "block";
+    el.style.display = "block"; el.style.opacity = "1";
     return;
   }
 
   if (status === "saved") {
     el.textContent = "Saved";
-    el.style.display = "block";
+    el.style.display = "block"; el.style.opacity = "1";
 
     const notificationToken = {};
     el.__lcSavedNotificationToken = notificationToken;
@@ -10797,7 +10968,7 @@ function lcSetAutosaveStatus(status, detail){
     setTimeout(function(){
       if (el.__lcSavedNotificationToken === notificationToken &&
           el.textContent === "Saved") {
-        el.style.display = "none";
+        el.style.display = "block"; el.style.opacity = "0"; el.textContent = "";
       }
     }, 2500);
 
@@ -10806,7 +10977,7 @@ function lcSetAutosaveStatus(status, detail){
 
   if (status === "error") {
     el.textContent = "Autosave failed";
-    el.style.display = "block";
+    el.style.display = "block"; el.style.opacity = "1";
     console.warn("[LinkCraftor Autosave Status]", detail || "");
   }
 }
@@ -11105,3 +11276,120 @@ window.LC_openWorkspaceFileInEditor = async function(workspaceId, sessionId){
   }
 };
 
+
+
+// LC_PHASE12_MANUAL_SAVE_V1_BEGIN
+
+async function lcPhase12ManualSaveV1() {
+
+  const context = lcPhase12ReadLifecycleV2();
+
+  if (!context || lcPhase12StartupRecoveryV1()) {
+    return {ok:false, reason:"manual_save_context_unavailable"};
+  }
+
+  const transition = lcPhase12BeginTransitionV2("manual_save");
+
+  if (!transition) {
+    return {ok:false, reason:"manual_save_operation_busy"};
+  }
+
+  try {
+
+    const captured = lcPhase12CaptureBeforeLeaveV2();
+
+    if (!captured || captured.ok !== true) {
+      return captured || {ok:false, reason:"capture_failed"};
+    }
+
+    const bridge = lcPhase12GetLiveBridgeV2();
+
+    if (!bridge) {
+      return {ok:false, reason:"manual_save_binding_unavailable"};
+    }
+
+    let state = bridge.inspect();
+
+    if (!state || state.saving || state.conflict) {
+      return {ok:false, reason:"manual_save_state_unavailable"};
+    }
+
+    if (!state.pending) {
+      return {ok:true, skipped:true, reason:"no_pending_changes"};
+    }
+
+    const result = await bridge.flush();
+
+    state = bridge.inspect();
+
+    if (
+      result?.ok !== true ||
+      !lcPhase12SameLifecycleV2(
+        context, lcPhase12ReadLifecycleV2()
+      ) ||
+      !state ||
+      state.pending ||
+      state.saving ||
+      state.conflict ||
+      state.confirmed !== true
+    ) {
+      return {
+        ok:false,
+        reason:"manual_save_not_confirmed",
+        detail:result || null
+      };
+    }
+
+    return {ok:true, saved:true, revision:state.revision};
+
+  } catch(error) {
+
+    return {
+      ok:false,
+      reason:"manual_save_failed",
+      detail:String(error?.message || error)
+    };
+
+  } finally {
+
+    lcPhase12EndTransitionV2(transition);
+
+  }
+}
+
+window.lcPhase12ManualSaveV1 = lcPhase12ManualSaveV1;
+
+document.addEventListener("keydown", event => {
+
+  if (
+    !(event.ctrlKey || event.metaKey) ||
+    event.altKey ||
+    event.shiftKey ||
+    String(event.key).toLowerCase() !== "s" ||
+    !lcPhase12ReadLifecycleV2()
+  ) {
+    return;
+  }
+
+  event.preventDefault();
+
+  if (!event.repeat) {
+    void lcPhase12ManualSaveV1();
+  }
+
+}, true);
+
+// LC_PHASE12_MANUAL_SAVE_V1_END
+
+
+// LC_PHASE12_ACCESSIBLE_SAVE_STATUS_V1_BEGIN
+if (document.readyState === "loading") {
+  document.addEventListener(
+    "DOMContentLoaded",
+    lcEnsureAutosaveStatusEl,
+    {once:true}
+  );
+} else {
+  lcEnsureAutosaveStatusEl();
+}
+// LC_PHASE12_ACCESSIBLE_SAVE_STATUS_V1_END

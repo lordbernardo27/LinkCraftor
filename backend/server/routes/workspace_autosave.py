@@ -61,8 +61,12 @@ class AutosaveDocument(BaseModel):
     filename: str = ""
     html: str = ""
     text: str = ""
+    ext: str = ""
+    code: str = ""
     metadata: Dict[str, Any] = Field(default_factory=dict)
 
+
+from pydantic import model_validator as _lc_phase12_model_validator
 
 class AutosavePayload(BaseModel):
     workspace_id: str
@@ -76,6 +80,94 @@ class AutosavePayload(BaseModel):
     engine_state: Dict[str, Any] = Field(default_factory=dict)
     decisions: List[Dict[str, Any]] = Field(default_factory=list)
     expected_revision: str | None = None
+
+
+    # LC_PHASE12_DOCUMENT_INTEGRITY_V1_BEGIN
+    @_lc_phase12_model_validator(mode="before")
+    @classmethod
+    def _lc_phase12_validate_document_integrity(cls, raw):
+
+        if not isinstance(raw, dict):
+            raise ValueError(
+                "autosave_payload_must_be_an_object"
+            )
+
+        if "documents" not in raw:
+            raise ValueError(
+                "document_collection_required"
+            )
+
+        documents = raw["documents"]
+
+        if not isinstance(documents, list):
+            raise ValueError(
+                "document_collection_must_be_an_array"
+            )
+
+        if "active_document_id" not in raw:
+            raise ValueError(
+                "active_document_identity_required"
+            )
+
+        active = raw["active_document_id"]
+
+        if not isinstance(active, str):
+            raise ValueError(
+                "active_document_identity_must_be_a_string"
+            )
+
+        identities = set()
+
+        for document in documents:
+
+            if not isinstance(document, dict):
+                raise ValueError(
+                    "document_must_be_an_object"
+                )
+
+            identity = document.get("document_id")
+
+            if (
+                not isinstance(identity, str)
+                or not identity.strip()
+            ):
+                raise ValueError(
+                    "canonical_document_identity_required"
+                )
+
+            for alias in ("doc_id", "docId"):
+
+                if (
+                    alias in document
+                    and document[alias] != identity
+                ):
+                    raise ValueError(
+                        "conflicting_document_identity_alias"
+                    )
+
+            if identity in identities:
+                raise ValueError(
+                    "duplicate_document_identity"
+                )
+
+            identities.add(identity)
+
+        if documents:
+
+            if active not in identities:
+                raise ValueError(
+                    "active_document_not_in_collection"
+                )
+
+        elif active != "":
+
+            raise ValueError(
+                "empty_collection_requires_empty_active_identity"
+            )
+
+        return raw
+    # LC_PHASE12_DOCUMENT_INTEGRITY_V1_END
+
 
 
 
@@ -759,6 +851,18 @@ def _lc_revision_write_marker(root, state, nonce):
 
 def _lc_revision_fingerprint(root, ws, sid, nonce):
 
+    # LC_PHASE12_REQUIRED_STORAGE_V1_BEGIN
+    for relative in ('manifest.json', 'documents/documents.json', 'imports/imported_sitemaps.json', 'drafts/draft_topics.json', 'engine/session_state.json', 'decisions/decisions.json'):
+        if not (root / relative).is_file():
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": "session_storage_incomplete",
+                    "message": "Required session storage is missing",
+                    "file": relative
+                }
+            )
+    # LC_PHASE12_REQUIRED_STORAGE_V1_END
     digest = _lc_revision_hashlib.sha256()
 
     def include(value):
@@ -883,6 +987,7 @@ def autosave_workspace_session(
 
     with _lc_revision_lock(root):
 
+        _lc_tx_recover_v1(root, ws, sid)
         actual = _lc_revision_current(
             root, ws, sid
         )
@@ -905,46 +1010,47 @@ def autosave_workspace_session(
         # Invalidate the preceding revision before native writes.
         # A failed write leaves the session recovery-blocked.
 
-        _lc_revision_write_marker(
-            root,
-            "writing",
-            nonce
-        )
-
-        result = _lc_phase12_native_save_unlocked(
-            payload
-        )
-
-        if (
-            not isinstance(result,dict)
-            or result.get("ok") is not True
-            or result.get("workspace_id") != ws
-            or result.get("session_id") != sid
-            or not result.get("saved_at")
-        ):
-
-            raise HTTPException(
-                status_code=503,
-                detail={
-                    "code":"native_save_unconfirmed"
-                }
+        with _lc_tx_transaction_v1(root, ws, sid, actual):
+            _lc_revision_write_marker(
+                root,
+                "writing",
+                nonce
             )
 
-        revision = _lc_revision_fingerprint(
-            root, ws, sid, nonce
-        )
+            result = _lc_phase12_native_save_unlocked(
+                payload
+            )
 
-        _lc_revision_write_marker(
-            root,
-            "ready",
-            nonce
-        )
+            if (
+                not isinstance(result,dict)
+                or result.get("ok") is not True
+                or result.get("workspace_id") != ws
+                or result.get("session_id") != sid
+                or not result.get("saved_at")
+            ):
 
-        return {
-            **result,
-            "previous_revision":actual,
-            "revision":revision
-        }
+                raise HTTPException(
+                    status_code=503,
+                    detail={
+                        "code":"native_save_unconfirmed"
+                    }
+                )
+
+            revision = _lc_revision_fingerprint(
+                root, ws, sid, nonce
+            )
+
+            _lc_revision_write_marker(
+                root,
+                "ready",
+                nonce
+            )
+
+            return {
+                **result,
+                "previous_revision":actual,
+                "revision":revision
+            }
 
 
 @router.get("/saved-session")
@@ -962,6 +1068,7 @@ def load_saved_workspace_session(
 
     with _lc_revision_lock(root):
 
+        _lc_tx_recover_v1(root, ws, sid)
         revision = _lc_revision_current(
             root, ws, sid
         )
@@ -985,3 +1092,259 @@ def load_saved_workspace_session(
 
 
 # LC_PHASE12_REVISION_CONTROL_V1_END
+
+
+
+# LC_PHASE12_TRANSACTION_RECOVERY_V1_BEGIN
+
+from contextlib import contextmanager as _lc_tx_contextmanager_v1
+
+_LC_TX_FILES_V1 = (
+    "manifest.json",
+    "documents/documents.json",
+    "imports/imported_sitemaps.json",
+    "drafts/draft_topics.json",
+    "engine/session_state.json",
+    "decisions/decisions.json",
+    ".lc_autosave_revision_v1.json",
+)
+
+def _lc_tx_error_v1(code):
+    return HTTPException(
+        status_code=503,
+        detail={"code": code}
+    )
+
+def _lc_tx_journal_v1(root):
+    return root.parent / (
+        ".lc_recovery_v1_" + root.name + ".json"
+    )
+
+def _lc_tx_file_v1(root, relative):
+    if relative not in _LC_TX_FILES_V1:
+        raise _lc_tx_error_v1("invalid_recovery_file")
+
+    path = root / relative
+
+    for component in (path, *path.parents):
+        if component == root.parent:
+            break
+        if component.is_symlink():
+            raise _lc_tx_error_v1("unsafe_recovery_path")
+
+    if not path.resolve().is_relative_to(root.resolve()):
+        raise _lc_tx_error_v1("unsafe_recovery_path")
+
+    return path
+
+def _lc_tx_digest_v1(value):
+    import hashlib
+    import json
+
+    raw = json.dumps(
+        value,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True
+    ).encode("utf-8")
+
+    return hashlib.sha256(raw).hexdigest()
+
+def _lc_tx_write_bytes_v1(path, raw):
+    from pathlib import Path
+    import os
+    import tempfile
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(path.parent),
+            prefix="." + path.name + ".recovery.",
+            suffix=".tmp",
+            delete=False
+        ) as handle:
+            temporary = Path(handle.name)
+            handle.write(raw)
+            handle.flush()
+            os.fsync(handle.fileno())
+
+        os.replace(temporary, path)
+
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+def _lc_tx_prepare_v1(root, ws, sid, base_revision):
+    import base64
+
+    journal = _lc_tx_journal_v1(root)
+
+    if journal.exists() or journal.is_symlink():
+        raise _lc_tx_error_v1("recovery_journal_already_exists")
+
+    files = {}
+
+    for relative in _LC_TX_FILES_V1:
+        path = _lc_tx_file_v1(root, relative)
+
+        files[relative] = (
+            base64.b64encode(path.read_bytes()).decode("ascii")
+            if path.is_file() else None
+        )
+
+    if base_revision == "new":
+        if root.exists() or any(v is not None for v in files.values()):
+            raise _lc_tx_error_v1("unexpected_existing_session")
+    else:
+        if any(files[key] is None for key in _LC_TX_FILES_V1[:-1]):
+            raise _lc_tx_error_v1("incomplete_recovery_baseline")
+
+    body = {
+        "version": 1,
+        "workspace_id": ws,
+        "session_id": sid,
+        "base_revision": base_revision,
+        "files": files
+    }
+
+    write_json(journal, {
+        "body": body,
+        "sha256": _lc_tx_digest_v1(body)
+    })
+
+    return journal
+
+def _lc_tx_recover_v1(root, ws, sid):
+    import base64
+    import json
+    import re
+
+    journal = _lc_tx_journal_v1(root)
+
+    if journal.is_symlink():
+        raise _lc_tx_error_v1("unsafe_recovery_journal")
+
+    if not journal.exists():
+        return
+
+    # Validate the complete journal before changing session files.
+    try:
+        data = json.loads(journal.read_text(encoding="utf-8"))
+        body = data["body"]
+
+        if (
+            data["sha256"] != _lc_tx_digest_v1(body)
+            or body["version"] != 1
+            or body["workspace_id"] != ws
+            or body["session_id"] != sid
+            or set(body["files"]) != set(_LC_TX_FILES_V1)
+        ):
+            raise ValueError("Invalid recovery journal")
+
+        revision = body["base_revision"]
+
+        if revision != "new" and not (
+            isinstance(revision, str)
+            and re.fullmatch(r"r1-[0-9a-f]{64}", revision)
+        ):
+            raise ValueError("Invalid base revision")
+
+        decoded = {
+            key: (
+                None if value is None
+                else base64.b64decode(value, validate=True)
+            )
+            for key, value in body["files"].items()
+        }
+
+        if revision == "new":
+            if any(value is not None for value in decoded.values()):
+                raise ValueError("Invalid new-session journal")
+        else:
+            for key in _LC_TX_FILES_V1[:-1]:
+                if decoded[key] is None:
+                    raise ValueError("Incomplete recovery snapshot")
+
+                if not isinstance(json.loads(decoded[key]), dict):
+                    raise ValueError("Invalid recovered storage")
+
+        paths = {
+            key: _lc_tx_file_v1(root, key)
+            for key in _LC_TX_FILES_V1
+        }
+
+    except Exception as error:
+        raise _lc_tx_error_v1(
+            "invalid_session_recovery_journal"
+        ) from error
+
+    try:
+        if revision == "new":
+
+            # Never recursively delete unknown session content.
+            if root.exists():
+                entries = list(root.rglob("*"))
+                known = set(paths.values())
+
+                for entry in entries:
+                    if entry.is_symlink():
+                        raise ValueError("Unsafe recovery entry")
+
+                    if not entry.is_dir() and entry not in known:
+                        raise ValueError("Unexpected session file")
+
+                for path in paths.values():
+                    path.unlink(missing_ok=True)
+
+                for entry in sorted(
+                    entries,
+                    key=lambda p: len(p.parts),
+                    reverse=True
+                ):
+                    if entry.is_dir():
+                        entry.rmdir()
+
+                root.rmdir()
+
+        else:
+            # Restore the previous revision marker LAST.
+            # The journal survives any interrupted rollback.
+            for key in _LC_TX_FILES_V1:
+                path = paths[key]
+                previous = decoded[key]
+
+                if previous is None:
+                    path.unlink(missing_ok=True)
+                elif not path.is_file() or path.read_bytes() != previous:
+                    _lc_tx_write_bytes_v1(path, previous)
+
+        if _lc_revision_current(root, ws, sid) != revision:
+            raise ValueError("Recovered revision mismatch")
+
+        journal.unlink()
+
+    except Exception as error:
+        raise _lc_tx_error_v1(
+            "session_recovery_incomplete"
+        ) from error
+
+@_lc_tx_contextmanager_v1
+def _lc_tx_transaction_v1(root, ws, sid, base_revision):
+
+    journal = _lc_tx_prepare_v1(
+        root, ws, sid, base_revision
+    )
+
+    # An exception leaves the journal available for recovery.
+    # The original session lock covers this entire operation.
+    yield
+
+    # A successful response cannot leave this boundary until
+    # the new revision is committed and the undo journal removed.
+    journal.unlink()
+
+# LC_PHASE12_TRANSACTION_RECOVERY_V1_END
+

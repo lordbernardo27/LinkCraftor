@@ -41,6 +41,8 @@ class UniversalRuntimeWorkerService:
         ),
         authorization_check: Callable[..., bool] | None = None,
         metric_sink: Callable[[dict[str, Any]], None] | None = None,
+        execution_handoff_provider: Callable[..., Any] | None = None,
+        orchestration_evidence_provider: Callable[..., Any] | None = None,
     ) -> None:
         if not isinstance(kernel, UniversalRuntimeKernel):
             raise TypeError("Canonical runtime kernel required.")
@@ -88,6 +90,14 @@ class UniversalRuntimeWorkerService:
         self.allowed_job_ids = allowed_job_ids
         self.authorization_check = authorization_check
         self.metric_sink = metric_sink
+        for provider in (
+            execution_handoff_provider,
+            orchestration_evidence_provider,
+        ):
+            if provider is not None and not callable(provider):
+                raise TypeError('C09 evidence provider must be callable.')
+        self.execution_handoff_provider = execution_handoff_provider
+        self.orchestration_evidence_provider = orchestration_evidence_provider
         self.last_metric_error: str | None = None
 
         self._task: asyncio.Task | None = None
@@ -228,6 +238,91 @@ class UniversalRuntimeWorkerService:
                 + type(exc).__name__
             )
 
+
+    # LC_C09_W4_W5_AUTHORIZED_EVIDENCE_HOOK_V1
+    def _emit_c09_result_metrics(self, result: dict[str, Any]) -> None:
+        """Optional scoped observations; never controls execution."""
+        if self.metric_sink is None or not isinstance(result, dict):
+            return
+        if result.get("job_claimed") is not True:
+            return
+
+        job_id = result.get("job_id")
+        scope = self.allowed_job_ids
+        if (
+            type(job_id) is not str or not job_id.strip()
+            or type(scope) is not frozenset or not scope
+            or job_id not in scope
+        ):
+            return
+
+        from backend.server.runtime.observability.c09_authorized_metric_bridge_v1 import (
+            emit_authorized_execution_metrics_v1,
+            emit_authorized_orchestration_metrics_v1,
+        )
+
+        execution_provider = self.execution_handoff_provider
+        if execution_provider is not None:
+            try:
+                from backend.server.runtime.execution_engine.execution_evidence_state_handoff import (
+                    ObservabilityHandoff,
+                )
+                handoff = execution_provider(result)
+                if type(handoff) is not ObservabilityHandoff:
+                    raise ValueError("Canonical execution handoff required.")
+                if handoff.job_id != job_id:
+                    raise ValueError("Execution job mismatch.")
+                outcomes = emit_authorized_execution_metrics_v1(
+                    handoff=handoff,
+                    allowed_job_ids=scope,
+                    sink=self.metric_sink,
+                )
+                for outcome in outcomes:
+                    if not outcome.emitted:
+                        self.last_metric_error = (
+                            "c09_w4_metric_failure:" + outcome.reason_code
+                        )
+                        break
+            except Exception as exc:
+                self.last_metric_error = (
+                    "c09_w4_evidence_failure:" + type(exc).__name__
+                )
+
+        orchestration_provider = self.orchestration_evidence_provider
+        if orchestration_provider is not None:
+            try:
+                from backend.server.runtime.universal_orchestration.run_identity import (
+                    UniversalOrchestrationRunIdentity,
+                )
+                from backend.server.runtime.observability.orchestration_metrics import (
+                    OrchestrationMetricSnapshot,
+                )
+                supplied = orchestration_provider(result)
+                if type(supplied) is not tuple or len(supplied) != 2:
+                    raise ValueError("Orchestration evidence tuple required.")
+                identity, snapshot = supplied
+                if type(identity) is not UniversalOrchestrationRunIdentity:
+                    raise ValueError("Canonical orchestration identity required.")
+                if type(snapshot) is not OrchestrationMetricSnapshot:
+                    raise ValueError("Canonical orchestration snapshot required.")
+                outcomes = emit_authorized_orchestration_metrics_v1(
+                    identity=identity,
+                    snapshot=snapshot,
+                    job_id=job_id,
+                    allowed_job_ids=scope,
+                    sink=self.metric_sink,
+                )
+                for outcome in outcomes:
+                    if not outcome.emitted:
+                        self.last_metric_error = (
+                            "c09_w5_metric_failure:" + outcome.reason_code
+                        )
+                        break
+            except Exception as exc:
+                self.last_metric_error = (
+                    "c09_w5_evidence_failure:" + type(exc).__name__
+                )
+
     # LC_C09_W2_SCOPED_JOB_RUNTIME_METRIC_V1
     def _emit_job_result_metric(self, result: dict[str, Any]) -> None:
         """Optional, scoped and read-only persisted Job Metrics."""
@@ -307,6 +402,73 @@ class UniversalRuntimeWorkerService:
                 + type(exc).__name__
             )
 
+    # LC_C09_W3_AUTHORIZED_QUEUE_RUNTIME_HOOK_V1
+    def _emit_scoped_queue_result_metric(self, result: dict[str, Any]) -> None:
+        """Emit scoped queue measurements without claiming or changing jobs."""
+        if self.metric_sink is None:
+            return
+
+        try:
+            if not isinstance(result, dict):
+                return
+            if result.get("job_claimed") is not True:
+                return
+
+            job_id = result.get("job_id")
+            scope = self.allowed_job_ids
+
+            if (
+                not isinstance(job_id, str)
+                or not job_id.strip()
+                or not isinstance(scope, frozenset)
+                or not scope
+                or job_id not in scope
+            ):
+                return
+
+            from datetime import datetime, timezone
+            from backend.server.orchestration.job_store import load_jobs
+            from backend.server.runtime.observability.queue_metrics import (
+                build_scoped_queue_metric_snapshot_v1,
+                emit_queue_metrics,
+            )
+
+            # Current store loads globally; never pass its unrestricted
+            # records into the workspace-scoped classifier.
+            persisted = load_jobs()
+            if not isinstance(persisted, dict):
+                return
+            if not scope.issubset(persisted.keys()):
+                return
+
+            scoped_jobs = {
+                scoped_id: persisted[scoped_id]
+                for scoped_id in scope
+            }
+
+            snapshot = build_scoped_queue_metric_snapshot_v1(
+                jobs=scoped_jobs,
+                allowed_job_ids=scope,
+                evaluation_time=datetime.now(timezone.utc).isoformat(),
+            )
+
+            outcomes = emit_queue_metrics(
+                snapshot=snapshot,
+                sink=self.metric_sink,
+                sink_reference="universal_runtime_worker_service",
+            )
+            for outcome in outcomes:
+                if not outcome.emitted:
+                    self.last_metric_error = outcome.reason_code
+                    return
+
+        except Exception as exc:
+            self.last_metric_error = (
+                "queue_metric_integration_failure:"
+                + type(exc).__name__
+            )
+
+
 
     async def _poll_loop(self) -> None:
         """Use the existing worker and queue-claim authorization."""
@@ -344,6 +506,8 @@ class UniversalRuntimeWorkerService:
                     self.executions += 1
                     self._emit_runner_result_metric()
                     self._emit_job_result_metric(result)
+                    self._emit_scoped_queue_result_metric(result)
+                    self._emit_c09_result_metrics(result)
 
                     if result.get("worker_status") == "FAILED":
                         self.last_error = (

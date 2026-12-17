@@ -78,8 +78,39 @@ def ensure_session_dirs(workspace_id: str, session_id: str) -> Dict[str, Any]:
 
 
 def write_json(path: Path, data: Dict[str, Any] | List[Any]) -> None:
+    import os
+    import tempfile
+
+    # Serialize before changing any destination storage.
+    encoded = json.dumps(
+        data, indent=2, ensure_ascii=False
+    ).encode("utf-8")
+
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    temporary = None
+
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            prefix="." + path.name + ".",
+            suffix=".tmp",
+            dir=str(path.parent),
+            delete=False
+        ) as handle:
+            temporary = Path(handle.name)
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+
+        # Same-directory replacement preserves the old file
+        # if persistence fails before this commit operation.
+        os.replace(temporary, path)
+
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def read_json(path: Path) -> Dict[str, Any] | List[Any] | None:

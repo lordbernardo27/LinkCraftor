@@ -24,62 +24,23 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+
 def _require_safe_recovery_journal_path_v1(
     path, *, directory=False, allow_missing=False
 ):
-    import stat
+    from backend.server.common.canonical_storage_integrity_v1 import (
+        require_safe_canonical_storage_path_v1,
+        CanonicalStoragePathError,
+    )
 
-    path = Path(path).absolute()
-
-    if ".." in path.parts:
-        raise UploadRecoveryStoreError(
-            "Recovery journal path traversal prohibited."
+    try:
+        return require_safe_canonical_storage_path_v1(
+            path,
+            directory=directory,
+            allow_missing=allow_missing,
         )
-
-    for component in (*reversed(path.parents), path):
-
-        try:
-            info = component.lstat()
-
-        except FileNotFoundError:
-
-            if allow_missing:
-                continue
-
-            raise UploadRecoveryStoreError(
-                "Required recovery journal path missing."
-            ) from None
-
-        except OSError as exc:
-
-            raise UploadRecoveryStoreError(
-                "Recovery journal path inaccessible."
-            ) from exc
-
-        if (
-            stat.S_ISLNK(info.st_mode)
-            or getattr(info, "st_file_attributes", 0) & 0x400
-        ):
-
-            raise UploadRecoveryStoreError(
-                "Recovery journal storage redirection prohibited."
-            )
-
-        if component != path or directory:
-
-            if not stat.S_ISDIR(info.st_mode):
-
-                raise UploadRecoveryStoreError(
-                    "Invalid recovery journal directory."
-                )
-
-        elif not stat.S_ISREG(info.st_mode):
-
-            raise UploadRecoveryStoreError(
-                "Recovery journal is not a regular file."
-            )
-
-    return path
+    except CanonicalStoragePathError as exc:
+        raise UploadRecoveryStoreError(str(exc)) from exc
 
 
 def _journal_path(*, project_root: str | Path, workspace_id: str, content_hash: str) -> Path:
@@ -95,41 +56,24 @@ def _journal_path(*, project_root: str | Path, workspace_id: str, content_hash: 
 
 
 def _strict_recovery_journal_pairs_v1(pairs):
-
-    result = {}
-
-    for key, value in pairs:
-
-        if key in result:
-            raise ValueError(
-                "Duplicate recovery journal JSON key."
-            )
-
-        result[key] = value
-
-    return result
+    from backend.server.common.canonical_storage_integrity_v1 import (
+        _strict_recovery_journal_pairs_v1 as implementation,
+    )
+    return implementation(pairs)
 
 
 def _reject_recovery_journal_constant_v1(value):
-
-    raise ValueError(
-        "Invalid recovery journal numeric constant."
+    from backend.server.common.canonical_storage_integrity_v1 import (
+        _reject_recovery_journal_constant_v1 as implementation,
     )
+    return implementation(value)
 
 
 def _strict_recovery_journal_float_v1(value):
-
-    import math
-
-    number = float(value)
-
-    if not math.isfinite(number):
-
-        raise ValueError(
-            "Non-finite recovery journal numeric value."
-        )
-
-    return number
+    from backend.server.common.canonical_storage_integrity_v1 import (
+        _strict_recovery_journal_float_v1 as implementation,
+    )
+    return implementation(value)
 
 
 def _read_path(path: Path) -> dict | None:

@@ -417,8 +417,6 @@ def evaluate_runtime_registration_queue_candidate(
         return RuntimeRegistrationQueueAdmission(
             action=(
                 RuntimeRegistrationQueueAction.DEFER
-                if job_type == "udare_reconstruction"
-                else RuntimeRegistrationQueueAction.CLAIM
             ),
             reason="no_runtime_registration",
             registration_job_type=job_type,

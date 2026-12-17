@@ -261,6 +261,11 @@ def build_scoped_queue_metric_snapshot_v1(
         raise ValueError("Queue metrics must be single-workspace scoped.")
 
     workspace_id = next(iter(workspace_ids))
+
+    # LC_C09_W3_SCOPED_DEPENDENCIES_V1
+    # Dependency evidence must not cross the job scope.
+    scoped_jobs = {job.job_id: job for job in scoped}
+
     queued = [
         job for job in scoped
         if getattr(job, "status", None) == JOB_STATUS_QUEUED
@@ -276,7 +281,7 @@ def build_scoped_queue_metric_snapshot_v1(
             dependency_ok = (
                 _are_job_dependencies_satisfied(
                     job,
-                    jobs=jobs,
+                    jobs=scoped_jobs,
                 ) if time_ok else False
             )
         except Exception:

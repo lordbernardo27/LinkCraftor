@@ -258,19 +258,18 @@ def read_semantic_ready_article_v1(
             "Semantic Reading Model failed structural validation."
         )
 
-    preliminary_orientation = (
-        build_preliminary_domain_topic_orientation_v1(
+    from backend.server.semantic_intelligence.contextual_topic_reader_v1 import (
+        initialize_topic_contracts_v1,
+    )
+
+    preliminary_orientation, final_orientation = (
+        initialize_topic_contracts_v1(
             title=_require_text(
                 persisted_uucd_record.get("title"),
                 field_name="persisted_uucd_record.title",
             ),
-            sections=semantic_reading_model.get("sections") or [],
+            semantic_reading_model=semantic_reading_model,
         )
-    )
-
-    final_orientation = reconcile_final_domain_topic_v1(
-        preliminary_orientation=preliminary_orientation,
-        semantic_reading_model=semantic_reading_model,
     )
 
     # Apply qualified contextual topic analysis only after

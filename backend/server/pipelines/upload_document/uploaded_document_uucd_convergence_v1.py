@@ -152,6 +152,14 @@ def converge_uploaded_document_uucd_v1(envelope: Mapping[str, Any], *, project_r
             raise UploadedDocumentUUCDConvergenceError('Source governance returned a non-mapping result.')
         if governance_result.get('status') != 'SOURCE_GOVERNANCE_COMPLETE':
             raise UploadedDocumentUUCDConvergenceError('Source governance did not complete successfully.')
+        # LC_AUTOMATIC_CORPUS_COMPLETION_V1
+        from backend.server.universal_unified_content_document.uucd_persistence_v1 import complete_verified_uucd_corpus_v1
+        corpus_completion = complete_verified_uucd_corpus_v1(
+            workspace_id=workspace_id,
+            project_root=root,
+        )
+        if corpus_completion.get('status') != 'VERIFIED_UUCD_CORPUS_COMPLETION_COMPLETE':
+            raise RuntimeError('Canonical corpus completion failed.')
         return {'schema_version': 'uploaded_document_uucd_convergence_result_v1', 'convergence_version': UPLOADED_DOCUMENT_UUCD_CONVERGENCE_VERSION, 'status': 'UPLOADED_DOCUMENT_UUCD_CONVERGENCE_COMPLETE', 'workspace_id': persisted_uucd_record.get('workspace_id'), 'source_type': persisted_uucd_record.get('source_type'), 'source_id': persisted_uucd_record.get('source_id'), 'document_id': persisted_uucd_record.get('document_id'), 'content_hash': persisted_uucd_record.get('content_hash'), 'body_ref': persisted_uucd_record.get('body_ref'), 'content_ref': persisted_uucd_record.get('content_ref'), 'body_store_result': dict(body_store_result), 'persistence_result': dict(persistence_result), 'governance_result': dict(governance_result), 'runtime_executed': False, 'queue_job_created': False, 'semantic_processing_performed': False, 'next_stage': 'semantic_readiness_gate'}
 
 

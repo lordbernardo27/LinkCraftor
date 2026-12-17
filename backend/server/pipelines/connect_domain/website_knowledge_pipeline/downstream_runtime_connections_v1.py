@@ -254,6 +254,26 @@ def downstream_registration_definitions_v1():
                 "expected_pass_count",
             ),
         },
+
+        {
+            "job_type": UUCD_JOB,
+            "handler": execute_website_uucd_population_job_v1,
+            "pipeline": PIPELINE,
+            "stage": UUCD_STAGE,
+            "predecessor_stages": (
+                WUC_STAGE,
+            ),
+            "successor_stages": (),
+            "required_payload_fields": (
+                "workspace_id",
+                "article_validation_run_id",
+                "article_validation_certificate_id",
+                "wuc_run_id",
+                "wuc_certificate_id",
+                "expected_pass_count",
+                "storage_enabled",
+            ),
+        },
     )
 
 
@@ -406,6 +426,15 @@ def resolve_downstream_successor_v1(
     next_payload["stage"] = next_stage
     next_payload["job_type"] = next_type
 
+    # LC_UUCD_STORAGE_PERMISSION_PROPAGATION_V1
+    if next_type == UUCD_JOB:
+        if payload.get('storage_enabled') is not True:
+            return {
+                'ok': True,
+                'created': False,
+                'status': 'STORAGE_AUTHORIZATION_REQUIRED',
+            }
+        next_payload['storage_enabled'] = payload['storage_enabled']
     return submit_authorized(
         predecessor_job_id=parent_id,
         workspace_id=workspace,
@@ -413,3 +442,116 @@ def resolve_downstream_successor_v1(
         stage=next_stage,
         payload=next_payload,
     )
+
+
+# LC_WEBSITE_UUCD_POPULATION_HANDLER_V1
+
+def execute_website_uucd_population_job_v1(job):
+    """Execute an authorized website UUCD population.
+
+    Invocation is owned by the existing downstream execution
+    boundary. No successor submission occurs here.
+    """
+
+    from pathlib import Path
+
+    from backend.server.pipelines.connect_domain.website_knowledge_pipeline.website_knowledge_uucd_adapter_v1 import (
+        converge_certified_website_population_v1,
+    )
+
+    payload = _payload(job, UUCD_JOB)
+
+    workspace = _identity(
+        payload.get("workspace_id"),
+        "workspace_id",
+    )
+
+    _require(
+        job.get("workspace_id") == workspace,
+        "Website UUCD job workspace mismatch.",
+    )
+
+    expected = _count(
+        payload.get("expected_pass_count"),
+        "expected_pass_count",
+    )
+
+    validation_run = _identity(
+        payload.get("article_validation_run_id"),
+        "article_validation_run_id",
+    )
+
+    validation_certificate = _identity(
+        payload.get("article_validation_certificate_id"),
+        "article_validation_certificate_id",
+    )
+
+    _identity(
+        payload.get("wuc_run_id"),
+        "wuc_run_id",
+    )
+
+    _identity(
+        payload.get("wuc_certificate_id"),
+        "wuc_certificate_id",
+    )
+
+    # Preserve explicit storage authorization.
+    _require(
+        payload.get("storage_enabled") is True,
+        "Website UUCD storage authorization required.",
+    )
+
+    root = Path(__file__).resolve().parents[5]
+
+    _require(
+        (root / "backend/server/main.py").is_file(),
+        "Canonical website project root is invalid.",
+    )
+
+    from backend.server.website_unified_content.certified_wuc_input import (
+        load_article_validation_pass_contract_v1,
+    )
+
+    contract = load_article_validation_pass_contract_v1(
+        workspace,
+        expected_pass_count=expected,
+        article_validation_run_id=validation_run,
+        article_validation_certificate_id=validation_certificate,
+    )
+
+    _require(
+        contract.get("pass_count") == expected
+        and contract.get("workspace_id") == workspace
+        and contract.get("fail_count") == 0,
+        "Website UUCD certified population mismatch.",
+    )
+
+    result = converge_certified_website_population_v1(
+        workspace_id=workspace,
+        project_root=root,
+        article_validation_run_id=validation_run,
+        article_validation_certificate_id=validation_certificate,
+        storage_enabled=True,
+    )
+
+    _require(
+        isinstance(result, Mapping)
+        and result.get("status")
+            == "WEBSITE_UUCD_POPULATION_COMPLETE"
+        and result.get("workspace_id") == workspace
+        and result.get("expected_count") == expected
+        and result.get("converged_count") == expected,
+        "Website UUCD population completion failed.",
+    )
+
+    completion = result.get("corpus_completion")
+
+    _require(
+        isinstance(completion, Mapping)
+        and completion.get("status")
+            == "VERIFIED_UUCD_CORPUS_COMPLETION_COMPLETE",
+        "Automatic corpus completion evidence missing.",
+    )
+
+    return dict(result)

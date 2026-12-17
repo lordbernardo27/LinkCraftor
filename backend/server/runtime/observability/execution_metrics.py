@@ -40,11 +40,11 @@ class ExecutionMetricSnapshot:
 
     duration_ms: Optional[float] = None
     handler_duration_ms: Optional[float] = None
-    retry_count: int = 0
+    retry_count: Optional[int] = None
 
-    succeeded: bool = False
-    failed: bool = False
-    cancelled: bool = False
+    succeeded: Optional[bool] = None
+    failed: Optional[bool] = None
+    cancelled: Optional[bool] = None
 
     schema_version: str = field(
         default=EXECUTION_METRICS_SCHEMA_VERSION,
@@ -63,16 +63,33 @@ class ExecutionMetricSnapshot:
                 "attempt_number must be >= 1."
             )
 
-        if self.retry_count < 0:
-            raise ValueError(
-                "retry_count cannot be negative."
-            )
+        # LC_C09_W4_OPTIONAL_EXECUTION_EVIDENCE_V1
+        if self.retry_count is not None:
+            if (type(self.retry_count) is not int
+                    or self.retry_count < 0):
+                raise ValueError(
+                    'retry_count must be nonnegative or None.'
+                )
+
+        for name, value in (
+            ('succeeded', self.succeeded),
+            ('failed', self.failed),
+            ('cancelled', self.cancelled),
+        ):
+            if value is not None and type(value) is not bool:
+                raise ValueError(
+                    name + ' must be boolean or None.'
+                )
+
+        if sum(value is True for value in (
+            self.succeeded, self.failed, self.cancelled
+        )) > 1:
+            raise ValueError('Conflicting execution outcomes.')
 
 
 def build_execution_metrics(
     snapshot: ExecutionMetricSnapshot,
 ) -> tuple[RuntimeMetric, ...]:
-
     identity = RuntimeMetricIdentity(
         workspace_id=snapshot.workspace_id,
         job_id=snapshot.job_id,
@@ -88,8 +105,10 @@ def build_execution_metrics(
         "attempt_number": str(snapshot.attempt_number),
     }
 
-    metrics = [
-        RuntimeMetric(
+    metrics = []
+
+    if snapshot.retry_count is not None:
+        metrics.append(RuntimeMetric(
             name="runtime.execution.retries",
             metric_type=RuntimeMetricType.GAUGE,
             category=RuntimeMetricCategory.EXECUTION,
@@ -97,61 +116,43 @@ def build_execution_metrics(
             unit="count",
             identity=identity,
             labels=labels,
-        ),
-        RuntimeMetric(
-            name="runtime.execution.succeeded",
-            metric_type=RuntimeMetricType.GAUGE,
-            category=RuntimeMetricCategory.EXECUTION,
-            value=1 if snapshot.succeeded else 0,
-            unit="boolean",
-            identity=identity,
-            labels=labels,
-        ),
-        RuntimeMetric(
-            name="runtime.execution.failed",
-            metric_type=RuntimeMetricType.GAUGE,
-            category=RuntimeMetricCategory.EXECUTION,
-            value=1 if snapshot.failed else 0,
-            unit="boolean",
-            identity=identity,
-            labels=labels,
-        ),
-        RuntimeMetric(
-            name="runtime.execution.cancelled",
-            metric_type=RuntimeMetricType.GAUGE,
-            category=RuntimeMetricCategory.EXECUTION,
-            value=1 if snapshot.cancelled else 0,
-            unit="boolean",
-            identity=identity,
-            labels=labels,
-        ),
-    ]
+        ))
 
-    if snapshot.duration_ms is not None:
-        metrics.append(
-            RuntimeMetric(
-                name="runtime.execution.duration",
-                metric_type=RuntimeMetricType.HISTOGRAM,
-                category=RuntimeMetricCategory.EXECUTION,
-                value=snapshot.duration_ms,
-                unit="milliseconds",
-                identity=identity,
-                labels=labels,
-            )
-        )
+    for name, value in (
+        ("runtime.execution.succeeded", snapshot.succeeded),
+        ("runtime.execution.failed", snapshot.failed),
+        ("runtime.execution.cancelled", snapshot.cancelled),
+    ):
+        if value is None:
+            continue
+        metrics.append(RuntimeMetric(
+            name=name,
+            metric_type=RuntimeMetricType.GAUGE,
+            category=RuntimeMetricCategory.EXECUTION,
+            value=1 if value else 0,
+            unit="boolean",
+            identity=identity,
+            labels=labels,
+        ))
 
-    if snapshot.handler_duration_ms is not None:
-        metrics.append(
-            RuntimeMetric(
-                name="runtime.execution.handler_duration",
-                metric_type=RuntimeMetricType.HISTOGRAM,
-                category=RuntimeMetricCategory.EXECUTION,
-                value=snapshot.handler_duration_ms,
-                unit="milliseconds",
-                identity=identity,
-                labels=labels,
-            )
-        )
+    for name, value in (
+        ("runtime.execution.duration", snapshot.duration_ms),
+        (
+            "runtime.execution.handler_duration",
+            snapshot.handler_duration_ms,
+        ),
+    ):
+        if value is None:
+            continue
+        metrics.append(RuntimeMetric(
+            name=name,
+            metric_type=RuntimeMetricType.HISTOGRAM,
+            category=RuntimeMetricCategory.EXECUTION,
+            value=value,
+            unit="milliseconds",
+            identity=identity,
+            labels=labels,
+        ))
 
     return tuple(metrics)
 
@@ -191,6 +192,8 @@ def certify_execution_metrics_v1() -> Mapping[str, Any]:
         handler_duration_ms=110.0,
         retry_count=1,
         succeeded=True,
+        failed=False,
+        cancelled=False,
     )
 
     results = emit_execution_metrics(

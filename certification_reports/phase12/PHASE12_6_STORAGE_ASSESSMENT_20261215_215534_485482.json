@@ -1,0 +1,160 @@
+{
+  "phase": "12.6",
+  "status": "STORAGE_CORRECTION_REQUIRED",
+  "previous_gate": "PHASE12_5_FINAL_INTEGRATION_GATE_20261215_214914_793222.json",
+  "previous_gate_sha256": "43c546d0a9c520ee7dd03e774066287212ba10854cd17709be23e1fc00a2cb19",
+  "previous_successful_checks": 903,
+  "checks_executed": 18,
+  "checks_passed": 16,
+  "checks_failed": 2,
+  "checks_require_review": 0,
+  "checks": [
+    {
+      "name": "S01 JSON write/read round trip",
+      "status": "PASS",
+      "evidence": null
+    },
+    {
+      "name": "S02 Serialization failure preserves existing file",
+      "status": "PASS",
+      "evidence": null
+    },
+    {
+      "name": "S03 Interrupted write preserves committed JSON",
+      "status": "FAIL",
+      "evidence": {
+        "fault_mode": "direct_destination_write",
+        "error": "Simulated interrupted write",
+        "file_content": "{\"incomplete\":"
+      }
+    },
+    {
+      "name": "S04 Storage remains writable after failure",
+      "status": "PASS",
+      "evidence": null
+    },
+    {
+      "name": "S05 Unicode content preserved",
+      "status": "PASS",
+      "evidence": null
+    },
+    {
+      "name": "S06 Independent native session directories",
+      "status": "PASS",
+      "evidence": null
+    },
+    {
+      "name": "S07 Native HTML and text round trip",
+      "status": "PASS",
+      "evidence": null
+    },
+    {
+      "name": "S08 Native document metadata preserved",
+      "status": "PASS",
+      "evidence": null
+    },
+    {
+      "name": "S09 Revision receipt matches stored session",
+      "status": "PASS",
+      "evidence": null
+    },
+    {
+      "name": "S10 All native JSON files are readable",
+      "status": "PASS",
+      "evidence": null
+    },
+    {
+      "name": "S11 Successful update advances revision",
+      "status": "PASS",
+      "evidence": null
+    },
+    {
+      "name": "S12 Other session remains byte-identical",
+      "status": "PASS",
+      "evidence": null
+    },
+    {
+      "name": "S13 Corrupt document storage rejected",
+      "status": "PASS",
+      "evidence": {
+        "http_status": 503
+      }
+    },
+    {
+      "name": "S14 Save cannot silently replace corruption",
+      "status": "PASS",
+      "evidence": {
+        "http_status": 503
+      }
+    },
+    {
+      "name": "S15 Missing document storage rejected",
+      "status": "FAIL",
+      "evidence": {
+        "http_status": 200
+      }
+    },
+    {
+      "name": "S16 Restore does not silently recreate missing storage",
+      "status": "PASS",
+      "evidence": null
+    },
+    {
+      "name": "S17 Valid fixture restoration remains operational",
+      "status": "PASS",
+      "evidence": null
+    },
+    {
+      "name": "S18 Unrelated session survives fault scenarios",
+      "status": "PASS",
+      "evidence": null
+    }
+  ],
+  "source_inventory": {
+    "backend/server/stores/workspace_session_store.py": {
+      "sha256": "0b7de2db01d36f21d64c2ddf9ba3d712ee7c1881ee5109cbe25a43dfec85d77c",
+      "functions": {
+        "safe_slug": "def safe_slug(value: str) -> str:\n    text = str(value or \"default\").strip().lower()\n    text = re.sub(r\"[^a-z0-9]+\", \"_\", text)\n    text = re.sub(r\"^_+|_+$\", \"\", text)\n    return text or \"default\"",
+        "session_root": "def session_root(workspace_id: str, session_id: str) -> Path:\n    return saved_sessions_root(workspace_id) / safe_slug(session_id)",
+        "write_json": "def write_json(path: Path, data: Dict[str, Any] | List[Any]) -> None:\n    path.parent.mkdir(parents=True, exist_ok=True)\n    path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding=\"utf-8\")",
+        "read_json": "def read_json(path: Path) -> Dict[str, Any] | List[Any] | None:\n    if not path.exists():\n        return None\n    try:\n        return json.loads(path.read_text(encoding=\"utf-8\"))\n    except Exception:\n        return None",
+        "create_session_manifest": "def create_session_manifest(\n    workspace_id: str,\n    session_id: str,\n    domain: str = \"\",\n    title: str = \"\",\n) -> Dict[str, Any]:\n    ensure_session_dirs(workspace_id, session_id)\n    create_default_session_files(workspace_id, session_id, domain)\n\n    manifest = {\n        \"workspace_id\": workspace_id,\n        \"session_id\": session_id,\n        \"domain\": domain,\n        \"title\": title or session_id,\n        \"created_at\": utc_now_iso(),\n        \"updated_at\": utc_now_iso(),\n        \"version\": \"workspace_session_snapshot_v1\",\n        \"contains\": {\n            \"documents\": True,\n            \"imported_sitemaps\": True,\n            \"draft_topics\": True,\n            \"engine_state\": True,\n            \"decisions\": True,\n        },\n        \"files\": {\n            \"documents\": \"documents/documents.json\",\n            \"imported_sitemaps\": \"imports/imported_sitemaps.json\",\n            \"draft_topics\": \"drafts/draft_topics.json\",\n            \"engine_state\": \"engine/session_state.json\",\n            \"decisions\": \"decisions/decisions.json\",\n        },\n    }\n\n    write_json(session_root(workspace_id, session_id) / \"manifest.json\", manifest)\n    return manifest"
+      }
+    },
+    "backend/server/routes/workspace_autosave.py": {
+      "sha256": "aab7d0f59d8ef8e8cb72e3b0fdddb3feb5c2489d708738188e26126132198830",
+      "functions": {
+        "_lc_phase12_native_save_unlocked": "def _lc_phase12_native_save_unlocked(payload: AutosavePayload) -> Dict[str, Any]:\n    workspace_id = payload.workspace_id.strip()\n    session_id = payload.session_id.strip()\n\n    if not workspace_id:\n        raise HTTPException(status_code=400, detail=\"workspace_id is required\")\n\n    if not session_id:\n        raise HTTPException(status_code=400, detail=\"session_id is required\")\n\n    create_session_manifest(\n        workspace_id=workspace_id,\n        session_id=session_id,\n        domain=payload.domain,\n        title=payload.title or session_id,\n    )\n\n    root = session_root(workspace_id, session_id)\n    now = utc_now_iso()\n\n    clean_documents = deep_fix_mojibake([doc.model_dump() for doc in payload.documents])\n\n    documents_data = {\n        \"workspace_id\": workspace_id,\n        \"session_id\": session_id,\n        \"active_document_id\": payload.active_document_id,\n        \"documents\": clean_documents,\n        \"updated_at\": now,\n    }\n\n    imports_data = {\n        \"workspace_id\": workspace_id,\n        \"session_id\": session_id,\n        \"domain\": payload.domain,\n        \"imported_urls\": deep_fix_mojibake(payload.imported_urls),\n        \"import_stats\": {\n            \"total_urls\": len(payload.imported_urls),\n            \"source\": \"autosave\",\n        },\n        \"updated_at\": now,\n    }\n\n    drafts_data = {\n        \"workspace_id\": workspace_id,\n        \"session_id\": session_id,\n        \"draft_topics\": deep_fix_mojibake(payload.draft_topics),\n        \"updated_at\": now,\n    }\n\n    engine_data = {\n        \"workspace_id\": workspace_id,\n        \"session_id\": session_id,\n        \"domain\": payload.domain,\n        \"active_document_id\": payload.active_document_id,\n        \"last_engine_run\": payload.engine_state.get(\"last_engine_run\"),\n        \"accepted_links\": payload.engine_state.get(\"accepted_links\", []),\n        \"rejected_links\": payload.engine_state.get(\"rejected_links\", []),\n        \"manual_links\": payload.engine_state.get(\"manual_links\", []),\n        \"raw_state\": deep_fix_mojibake(payload.engine_state),\n        \"updated_at\": now,\n    }\n\n    decisions_data = {\n        \"workspace_id\": workspace_id,\n        \"session_id\": session_id,\n        \"decisions\": deep_fix_mojibake(payload.decisions),\n        \"updated_at\": now,\n    }\n\n    write_json(root / \"documents\" / \"documents.json\", documents_data)\n    write_json(root / \"imports\" / \"imported_sitemaps.json\", imports_data)\n    write_json(root / \"drafts\" / \"draft_topics.json\", drafts_data)\n    write_json(root / \"engine\" / \"session_state.json\", engine_data)\n    write_json(root / \"decisions\" / \"decisions.json\", decisions_data)\n\n    manifest_path = root / \"manifest.json\"\n    manifest = read_json(manifest_path) or {}\n    if isinstance(manifest, dict):\n        manifest[\"updated_at\"] = now\n        manifest[\"domain\"] = payload.domain\n        manifest[\"title\"] = payload.title or manifest.get(\"title\") or session_id\n        manifest[\"active_document_id\"] = payload.active_document_id\n        write_json(manifest_path, manifest)\n\n    return {\n        \"ok\": True,\n        \"workspace_id\": workspace_id,\n        \"session_id\": session_id,\n        \"saved_at\": now,\n        \"saved\": {\n            \"documents\": len(payload.documents),\n            \"imported_urls\": len(payload.imported_urls),\n            \"draft_topics\": len(payload.draft_topics),\n            \"decisions\": len(payload.decisions),\n            \"engine_state\": True,\n        },\n        \"session_path\": str(root),\n    }",
+        "_lc_phase12_native_restore_unlocked": "def _lc_phase12_native_restore_unlocked(workspace_id: str, session_id: str) -> Dict[str, Any]:\n    workspace_id = workspace_id.strip()\n    session_id = session_id.strip()\n\n    if not workspace_id:\n        raise HTTPException(status_code=400, detail=\"workspace_id is required\")\n\n    if not session_id:\n        raise HTTPException(status_code=400, detail=\"session_id is required\")\n\n    root = session_root(workspace_id, session_id)\n\n    if not root.exists():\n        raise HTTPException(status_code=404, detail=\"saved session not found\")\n\n    manifest = read_json(root / \"manifest.json\") or {}\n    documents = read_json(root / \"documents\" / \"documents.json\") or {}\n    imported_sitemaps = read_json(root / \"imports\" / \"imported_sitemaps.json\") or {}\n    draft_topics = read_json(root / \"drafts\" / \"draft_topics.json\") or {}\n    engine_state = read_json(root / \"engine\" / \"session_state.json\") or {}\n    decisions = read_json(root / \"decisions\" / \"decisions.json\") or {}\n\n    return {\n        \"ok\": True,\n        \"workspace_id\": workspace_id,\n        \"session_id\": session_id,\n        \"manifest\": manifest,\n        \"documents\": documents,\n        \"imported_sitemaps\": imported_sitemaps,\n        \"draft_topics\": draft_topics,\n        \"engine_state\": engine_state,\n        \"decisions\": decisions,\n    }",
+        "_lc_revision_identity": "def _lc_revision_identity(workspace_id, session_id):\n\n    ws = workspace_id.strip()\n    sid = session_id.strip()\n\n    for value in (ws, sid):\n\n        if (\n            not _lc_revision_re.fullmatch(\n                r\"[A-Za-z0-9_][A-Za-z0-9_-]{0,127}\",\n                value\n            )\n            or value.lower() in {\n                \"default\",\n                \"null\",\n                \"undefined\",\n                \"autosave_fallback_session\"\n            }\n        ):\n\n            raise HTTPException(\n                status_code=400,\n                detail=\"Invalid revision session identity\"\n            )\n\n    return ws, sid",
+        "_lc_revision_root": "def _lc_revision_root(ws, sid):\n\n    root = session_root(ws, sid).resolve()\n    base = _lc_revision_store.DATA_DIR.resolve()\n\n    if base not in root.parents:\n\n        raise HTTPException(\n            status_code=400,\n            detail=\"Invalid revision storage boundary\"\n        )\n\n    return root",
+        "_lc_revision_lock": "def _lc_revision_lock(root):\n\n    # Lock file is separate from the session directory.\n    # Its identity is based on the resolved storage path.\n    # Never delete a lock file while workers may hold it.\n\n    root.parent.mkdir(parents=True, exist_ok=True)\n\n    lock_identity = _lc_revision_os.path.normcase(\n        str(root)\n    )\n\n    lock_name = (\n        \".lc_autosave_\" +\n        _lc_revision_hashlib.sha256(\n            lock_identity.encode(\"utf-8\")\n        ).hexdigest() +\n        \".lock\"\n    )\n\n    lock_path = root.parent / lock_name\n\n    with lock_path.open(\"a+b\") as handle:\n\n        handle.seek(0, 2)\n\n        if handle.tell() == 0:\n            handle.write(b\"\\x00\")\n            handle.flush()\n\n        acquired = False\n\n        deadline = (\n            _lc_revision_time.monotonic() + 10\n        )\n\n        try:\n\n            while not acquired:\n\n                handle.seek(0)\n\n                try:\n\n                    if _lc_revision_os.name == \"nt\":\n\n                        import msvcrt\n\n                        msvcrt.locking(\n                            handle.fileno(),\n                            msvcrt.LK_NBLCK,\n                            1\n                        )\n\n                    else:\n\n                        import fcntl\n\n                        fcntl.flock(\n                            handle.fileno(),\n                            fcntl.LOCK_EX |\n                            fcntl.LOCK_NB\n                        )\n\n                    acquired = True\n\n                except OSError:\n\n                    if (\n                        _lc_revision_time.monotonic()\n                        >= deadline\n                    ):\n\n                        raise HTTPException(\n                            status_code=503,\n                            detail={\n                                \"code\":\"session_lock_unavailable\"\n                            }\n                        )\n\n                    _lc_revision_time.sleep(0.025)\n\n            yield\n\n        finally:\n\n            if acquired:\n\n                handle.seek(0)\n\n                if _lc_revision_os.name == \"nt\":\n\n                    import msvcrt\n\n                    msvcrt.locking(\n                        handle.fileno(),\n                        msvcrt.LK_UNLCK,\n                        1\n                    )\n\n                else:\n\n                    import fcntl\n\n                    fcntl.flock(\n                        handle.fileno(),\n                        fcntl.LOCK_UN\n                    )",
+        "_lc_revision_marker": "def _lc_revision_marker(root):\n\n    return root / \".lc_autosave_revision_v1.json\"",
+        "_lc_revision_read_marker": "def _lc_revision_read_marker(root):\n\n    path = _lc_revision_marker(root)\n\n    if not path.exists():\n\n        # Existing legacy sessions need no destructive migration.\n        return None\n\n    try:\n\n        value = _lc_revision_json.loads(\n            path.read_text(encoding=\"utf-8\")\n        )\n\n        assert isinstance(value, dict)\n\n        assert value[\"state\"] in {\n            \"writing\", \"ready\"\n        }\n\n        assert _lc_revision_re.fullmatch(\n            r\"[0-9a-f]{32}\",\n            value[\"nonce\"]\n        )\n\n        return value\n\n    except Exception:\n\n        raise HTTPException(\n            status_code=503,\n            detail={\n                \"code\":\"revision_state_invalid\"\n            }\n        )",
+        "_lc_revision_write_marker": "def _lc_revision_write_marker(root, state, nonce):\n\n    root.mkdir(parents=True, exist_ok=True)\n\n    destination = _lc_revision_marker(root)\n\n    temp_name = None\n\n    try:\n\n        with _lc_revision_tempfile.NamedTemporaryFile(\n            mode=\"w\",\n            encoding=\"utf-8\",\n            dir=root,\n            prefix=\".lc_revision_\",\n            suffix=\".tmp\",\n            delete=False\n        ) as handle:\n\n            temp_name = handle.name\n\n            _lc_revision_json.dump(\n                {\n                    \"state\":state,\n                    \"nonce\":nonce\n                },\n                handle\n            )\n\n            handle.flush()\n\n            _lc_revision_os.fsync(\n                handle.fileno()\n            )\n\n        _lc_revision_os.replace(\n            temp_name,\n            destination\n        )\n\n    finally:\n\n        if (\n            temp_name is not None\n            and _lc_revision_os.path.exists(temp_name)\n        ):\n\n            _lc_revision_os.unlink(temp_name)",
+        "_lc_revision_fingerprint": "def _lc_revision_fingerprint(root, ws, sid, nonce):\n\n    digest = _lc_revision_hashlib.sha256()\n\n    def include(value):\n\n        digest.update(\n            len(value).to_bytes(8,\"big\")\n        )\n\n        digest.update(value)\n\n    include(ws.encode(\"utf-8\"))\n    include(sid.encode(\"utf-8\"))\n    include(nonce.encode(\"utf-8\"))\n\n    try:\n\n        for relative in _LC_REVISION_FILES:\n\n            include(relative.encode(\"utf-8\"))\n\n            path = root / relative\n\n            if not path.is_file():\n\n                if relative == \"manifest.json\":\n                    raise ValueError(\"Missing manifest\")\n\n                include(b\"missing\")\n                continue\n\n            data = path.read_bytes()\n\n            value = _lc_revision_json.loads(\n                data.decode(\"utf-8-sig\")\n            )\n\n            if not isinstance(value,dict):\n                raise ValueError(\"Invalid session record\")\n\n            include(b\"present\")\n            include(data)\n\n    except Exception:\n\n        raise HTTPException(\n            status_code=503,\n            detail={\n                \"code\":\"revision_snapshot_unavailable\"\n            }\n        )\n\n    return \"r1-\" + digest.hexdigest()",
+        "_lc_revision_current": "def _lc_revision_current(root, ws, sid):\n\n    if not root.exists():\n        return \"new\"\n\n    marker = _lc_revision_read_marker(root)\n\n    if marker is not None:\n\n        if marker[\"state\"] != \"ready\":\n\n            # Interrupted writes are never silently accepted.\n            raise HTTPException(\n                status_code=503,\n                detail={\n                    \"code\":\"session_write_recovery_required\"\n                }\n            )\n\n        nonce = marker[\"nonce\"]\n\n    else:\n\n        nonce = \"legacy\"\n\n    return _lc_revision_fingerprint(\n        root, ws, sid, nonce\n    )",
+        "autosave_workspace_session": "def autosave_workspace_session(\n    payload: AutosavePayload\n) -> Dict[str, Any]:\n\n    ws, sid = _lc_revision_identity(\n        payload.workspace_id,\n        payload.session_id\n    )\n\n    expected = payload.expected_revision\n\n    if expected is None:\n\n        raise HTTPException(\n            status_code=428,\n            detail={\n                \"code\":\"expected_revision_required\"\n            }\n        )\n\n    if (\n        expected != \"new\"\n        and not _lc_revision_re.fullmatch(\n            r\"r1-[0-9a-f]{64}\",\n            expected\n        )\n    ):\n\n        raise HTTPException(\n            status_code=400,\n            detail={\n                \"code\":\"expected_revision_invalid\"\n            }\n        )\n\n    root = _lc_revision_root(ws, sid)\n\n    with _lc_revision_lock(root):\n\n        actual = _lc_revision_current(\n            root, ws, sid\n        )\n\n        if expected != actual:\n\n            raise HTTPException(\n                status_code=409,\n                detail={\n                    \"code\":\"revision_conflict\",\n                    \"workspace_id\":ws,\n                    \"session_id\":sid,\n                    \"expected_revision\":expected,\n                    \"current_revision\":actual\n                }\n            )\n\n        nonce = _lc_revision_uuid.uuid4().hex\n\n        # Invalidate the preceding revision before native writes.\n        # A failed write leaves the session recovery-blocked.\n\n        _lc_revision_write_marker(\n            root,\n            \"writing\",\n            nonce\n        )\n\n        result = _lc_phase12_native_save_unlocked(\n            payload\n        )\n\n        if (\n            not isinstance(result,dict)\n            or result.get(\"ok\") is not True\n            or result.get(\"workspace_id\") != ws\n            or result.get(\"session_id\") != sid\n            or not result.get(\"saved_at\")\n        ):\n\n            raise HTTPException(\n                status_code=503,\n                detail={\n                    \"code\":\"native_save_unconfirmed\"\n                }\n            )\n\n        revision = _lc_revision_fingerprint(\n            root, ws, sid, nonce\n        )\n\n        _lc_revision_write_marker(\n            root,\n            \"ready\",\n            nonce\n        )\n\n        return {\n            **result,\n            \"previous_revision\":actual,\n            \"revision\":revision\n        }",
+        "load_saved_workspace_session": "def load_saved_workspace_session(\n    workspace_id: str,\n    session_id: str\n) -> Dict[str, Any]:\n\n    ws, sid = _lc_revision_identity(\n        workspace_id,\n        session_id\n    )\n\n    root = _lc_revision_root(ws, sid)\n\n    with _lc_revision_lock(root):\n\n        revision = _lc_revision_current(\n            root, ws, sid\n        )\n\n        if revision == \"new\":\n\n            raise HTTPException(\n                status_code=404,\n                detail=\"Saved session not found\"\n            )\n\n        result = _lc_phase12_native_restore_unlocked(\n            ws,\n            sid\n        )\n\n        return {\n            **result,\n            \"revision\":revision\n        }"
+      }
+    }
+  },
+  "protected_files": {
+    "backend/server/routes/files.py": "ded543bfe049714de5b801250331135db583a4aadc00802c4b14ec6327dabd20",
+    "backend/server/stores/workspace_session_store.py": "0b7de2db01d36f21d64c2ddf9ba3d712ee7c1881ee5109cbe25a43dfec85d77c",
+    "frontend/public/assets/js/features/il-modal.js": "eece24760a8d82ca5dd2fdc09abcbd2f5998d13807dfe21a1a3c752aec08ec69",
+    "frontend/public/assets/js/ui/rejections.js": "5579b79edcb1dc2fa98c6a1a8ad8bda904eb3e618181475ef23fbfab2cee6cef",
+    "frontend/public/assets/js/app/api.js": "2762b5783c3aae1c41a2d74da0646216db0b1bf5135b835fdba6bf23af563eb2",
+    "frontend/public/index.html": "e4fcd4e62cd514d4f4a39def38882835d6038fd141f459e15eb4023735359270",
+    "backend/server/pipelines/connect_domain/four_pipeline_activation_coordinator.py": "7f1fc58d1e7f64408b1fefb0d2b0bbfe9a001f7cef6bcffb30c0e5bae161d418",
+    "backend/server/routes/workspace_autosave.py": "aab7d0f59d8ef8e8cb72e3b0fdddb3feb5c2489d708738188e26126132198830",
+    "frontend/public/assets/js/app.js": "3a1725951d058f81fcf619498c5c35cf7703bfa399968d95237cabbfef0e45a1",
+    "frontend/public/assets/js/sidebar/docinfo.js": "afeb5ed04fc6fb25c952679d8c5b25320335974be3cd860b8af5c8e73c1cbc19"
+  },
+  "isolated_native_storage": true,
+  "temporary_storage_released": true,
+  "application_files_modified": 0,
+  "customer_data_modified": false,
+  "phase12_6_integration_gate_passed": false,
+  "production_activation": false
+}

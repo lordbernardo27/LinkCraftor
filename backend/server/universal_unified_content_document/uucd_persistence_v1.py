@@ -1084,7 +1084,7 @@ def _exact_persisted_retry_matches_v1(existing, validated):
 
 def _strict_persistence_json_v1(decoded):
 
-    from backend.server.pipelines.upload_document.upload_recovery_journal_store import (
+    from backend.server.common.canonical_storage_integrity_v1 import (
         _strict_recovery_journal_pairs_v1,
         _reject_recovery_journal_constant_v1,
         _strict_recovery_journal_float_v1,
@@ -1098,23 +1098,22 @@ def _strict_persistence_json_v1(decoded):
     )
 
 
+
 def _require_safe_uucd_persistence_path_v1(
     path, *, directory=False, allow_missing=False
 ):
-
-    from backend.server.pipelines.upload_document.upload_recovery_journal_store import (
-        _require_safe_recovery_journal_path_v1,
-        UploadRecoveryStoreError,
+    from backend.server.common.canonical_storage_integrity_v1 import (
+        require_safe_canonical_storage_path_v1,
+        CanonicalStoragePathError,
     )
 
     try:
-        return _require_safe_recovery_journal_path_v1(
+        return require_safe_canonical_storage_path_v1(
             path,
             directory=directory,
             allow_missing=allow_missing,
         )
-
-    except UploadRecoveryStoreError as exc:
+    except CanonicalStoragePathError as exc:
         raise UUCDPersistencePathError(
             "Unsafe canonical UUCD persistence storage."
         ) from exc
