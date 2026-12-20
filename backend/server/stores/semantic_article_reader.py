@@ -44,11 +44,12 @@ def _line_offsets(article_text: str) -> List[Dict[str, int]]:
     offsets = []
     cursor = 0
 
-    for line in article_text.splitlines():
+    for line, physical in zip(article_text.splitlines(),
+                              article_text.splitlines(keepends=True)):
         start = cursor
         end = cursor + len(line)
         offsets.append({"start_char": start, "end_char": end})
-        cursor = end + 1
+        cursor += len(physical)
 
     return offsets
 
@@ -249,6 +250,7 @@ def read_semantic_article_v1(
 
     canonical_heading_by_char: Dict[int, Dict[str, Any]] = {}
     canonical_structure_used = False
+    canonical_paragraph_by_char: Dict[int, str] = {}
 
     if isinstance(canonical_structure, dict):
         heading_map = canonical_structure.get("heading_map")
@@ -376,6 +378,70 @@ def read_semantic_article_v1(
                     canonical_heading_by_char
                 )
 
+        # UDUC v1.2 explicitly describes paragraph-only documents.
+        # Canonical status requires exact ordered, complete body correspondence.
+        if (
+            not canonical_structure_used
+            and canonical_structure.get("structure_version") == "uduc_structure_v1_2"
+            and heading_map == []
+            and canonical_structure.get("blocks") in (None, [])
+        ):
+            paragraphs = canonical_structure.get("paragraphs")
+            document_order = canonical_structure.get("document_order")
+            nonempty = [
+                (line, line_offsets[index])
+                for index, line in enumerate(normalized_lines)
+                if line.strip()
+            ]
+            if (
+                not isinstance(paragraphs, list) or not paragraphs
+                or not isinstance(document_order, list)
+                or type(canonical_structure.get("paragraph_count")) is not int
+                or canonical_structure["paragraph_count"] != len(paragraphs)
+                or canonical_structure.get("section_count") != 0
+                or len(paragraphs) != len(nonempty)
+                or len(document_order) != len(paragraphs)
+            ):
+                raise ValueError("Canonical UDUC paragraph inventory mismatch.")
+
+            for index, (paragraph, order, line_record) in enumerate(
+                zip(paragraphs, document_order, nonempty), start=1
+            ):
+                line, offsets = line_record
+                if not isinstance(paragraph, dict) or not isinstance(order, dict):
+                    raise ValueError("Invalid canonical UDUC paragraph record.")
+                text = paragraph.get("text")
+                start = paragraph.get("start_char")
+                end = paragraph.get("end_char")
+                if (
+                    type(paragraph.get("index")) is not int
+                    or paragraph["index"] != index
+                    or type(start) is not int or type(end) is not int
+                    or not isinstance(text, str) or not text
+                    or not 0 <= start < end <= len(article_text)
+                    or start != offsets["start_char"] or end != offsets["end_char"]
+                    or text != line or article_text[start:end] != text
+                    or type(paragraph.get("char_count")) is not int
+                    or paragraph["char_count"] != len(text)
+                    or type(paragraph.get("word_count")) is not int
+                    or paragraph["word_count"] != len(text.split())
+                ):
+                    raise ValueError("Canonical UDUC paragraph source mismatch.")
+                preview = order.get("text_preview")
+                if (
+                    type(order.get("index")) is not int or order["index"] != index
+                    or type(order.get("start_char")) is not int or order["start_char"] != start
+                    or order.get("type") != "paragraph"
+                    or type(order.get("word_count")) is not int
+                    or order["word_count"] != paragraph["word_count"]
+                    or not isinstance(preview, str) or not preview
+                    or not text.startswith(preview)
+                ):
+                    raise ValueError("Canonical UDUC paragraph order mismatch.")
+                canonical_paragraph_by_char[start] = text
+
+            canonical_structure_used = True
+
     indexed_lines = [
         {
             "original_line_index": index,
@@ -421,6 +487,13 @@ def read_semantic_article_v1(
                 "heading_level": canonical_heading["heading_level"],
                 "list_type": None,
                 "text": canonical_heading["text"],
+            }
+        elif item["start_char"] in canonical_paragraph_by_char:
+            classified = {
+                "block_type": "paragraph",
+                "heading_level": None,
+                "list_type": None,
+                "text": canonical_paragraph_by_char[item["start_char"]],
             }
         else:
             classified = _classify_line(line)
@@ -694,6 +767,33 @@ def read_semantic_article_v1(
         ),
     }
 
+    # Source text is always the exact suffix of the physical line after
+    # the existing classifier removes markup and surrounding whitespace.
+    # Bound the mapping to the physical line, never search the whole body.
+    source_spans = {}
+    for block in blocks:
+        index = block["source_line_index"]
+        line_span = line_offsets[index]
+        raw = article_text[line_span["start_char"]:line_span["end_char"]]
+        text = block["text"]
+        trimmed = raw.rstrip()
+        if not text or not trimmed.endswith(text):
+            raise ValueError("Cannot establish exact canonical block source span")
+        end = line_span["start_char"] + len(trimmed)
+        start = end - len(text)
+        if article_text[start:end] != text:
+            raise ValueError("Canonical block source mismatch")
+        source_spans[block["block_id"]] = {
+            "start_char": start, "end_char": end,
+            "source_line_index": index,
+        }
+    model["canonical_source_offsets"] = {
+        "schema_version": "canonical_source_offsets_v1",
+        "coordinate_system": "UNICODE_CODEPOINT_ZERO_BASED_END_EXCLUSIVE",
+        "body_sha256": hashlib.sha256(article_text.encode("utf-8")).hexdigest(),
+        "body_length": len(article_text),
+        "block_spans": source_spans,
+    }
     model["validation"] = _validate_semantic_reading_model_v1(model)
 
     return model

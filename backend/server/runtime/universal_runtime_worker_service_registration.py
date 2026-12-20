@@ -12,11 +12,22 @@ from backend.server.runtime.universal_runtime_worker_service import (
     UniversalRuntimeWorkerService,
 )
 from backend.server.runtime.universal_runtime_worker_scope_contract import validate_trusted_worker_scope
+from backend.server.runtime.c11_canonical_failure_evidence_v1 import (
+    recovery_evidence_from_canonical_worker,
+)
 
 WORKER_SERVICE_KEY = "universal_runtime_worker_service"
 
 
-def register_universal_runtime_worker_service(composition, *, trusted_scope=None):
+# LC_C09_C11_EXPLICIT_BINDINGS_V1
+def register_universal_runtime_worker_service(
+    composition, *, trusted_scope=None,
+    metric_sink=None,
+    execution_handoff_provider=None,
+    orchestration_evidence_provider=None,
+    recovery_evidence_provider=None,
+    recovery_decision_sink=None,
+):
     verified_scope = (
         validate_trusted_worker_scope(trusted_scope)
         if trusted_scope is not None
@@ -29,7 +40,19 @@ def register_universal_runtime_worker_service(composition, *, trusted_scope=None
         ),
         enabled=False,
         allowed_job_ids=verified_scope,
+        metric_sink=metric_sink,
+        execution_handoff_provider=execution_handoff_provider,
+        orchestration_evidence_provider=orchestration_evidence_provider,
     )
+    # Observation only; never grants recovery authority.
+    service.recovery_evidence_provider = (
+        recovery_evidence_provider
+        if recovery_evidence_provider is not None
+        else recovery_evidence_from_canonical_worker
+    )
+    service.recovery_decision_sink = recovery_decision_sink
+    service.last_recovery_decision = None
+    service.last_recovery_error = None
 
     composition.service_registry.register(
         WORKER_SERVICE_KEY,

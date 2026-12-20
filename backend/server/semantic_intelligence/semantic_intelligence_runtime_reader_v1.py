@@ -272,23 +272,51 @@ def read_semantic_ready_article_v1(
         )
     )
 
-    # Apply qualified contextual topic analysis only after
-    # readiness, canonical integrity and structural validation.
-    from backend.server.semantic_intelligence.contextual_topic_reader_v1 import (
-        analyze_native_topics_v1,
+    # Prepare linguistic evidence after canonical validation.
+
+    from backend.server.semantic_intelligence.article_linguistic_evidence_v2 import (
+        build_article_linguistic_evidence_v2,
     )
 
-    preliminary_orientation, final_orientation = (
-        analyze_native_topics_v1(
-            title=_require_text(
-                persisted_uucd_record.get("title"),
-                field_name="persisted_uucd_record.title",
-            ),
-            semantic_reading_model=semantic_reading_model,
-            preliminary_contract=preliminary_orientation,
-            final_contract=final_orientation,
-        )
+    reader_evidence = build_article_linguistic_evidence_v2(
+        title=_require_text(
+            persisted_uucd_record.get("title"),
+            field_name="persisted_uucd_record.title",
+        ),
+        semantic_reading_model=semantic_reading_model,
     )
+
+    if (
+        semantic_reading_model["canonical_source_offsets"]["body_sha256"] != content_hash
+        or reader_evidence["canonical_offset_evidence"]["body_sha256"] != content_hash
+    ):
+        raise SemanticBodyVerificationError("Canonical offset body identity mismatch.")
+
+    # Preserve legacy compatibility containers.
+    # No primary topic or semantic conclusion is asserted.
+
+    for orientation in (
+        preliminary_orientation,
+        final_orientation,
+    ):
+        orientation["interpretation_status"] = (
+            "DEFERRED_TO_INTELLIGENCE_LAYERS"
+        )
+        orientation["semantic_understanding_completed"] = False
+        orientation["semantic_accuracy_confirmed"] = False
+
+    preliminary_orientation["status"] = (
+        "PRELIMINARY_INTERPRETATION_DEFERRED"
+    )
+    preliminary_orientation["primary_topic_hint"] = None
+
+    final_orientation["status"] = (
+        "FINAL_INTERPRETATION_DEFERRED"
+    )
+    final_orientation["topic_reconciled"] = False
+    final_orientation["primary_topic_confirmed"] = False
+    final_orientation["preliminary_primary_topic"] = None
+    final_orientation["final_primary_topic"] = None
 
     return {
         "schema_version":
@@ -317,6 +345,10 @@ def read_semantic_ready_article_v1(
             body_verification,
         "semantic_reading_model":
             semantic_reading_model,
+        "article_linguistic_evidence":
+            reader_evidence,
+        "semantic_understanding_completed":
+            False,
         "preliminary_domain_topic_orientation":
             preliminary_orientation,
         "final_domain_topic_reconciliation":

@@ -1073,7 +1073,9 @@ def build_native_units(title, model):
     heading_mappings = []
     blank_blocks = []
 
-    canonical_title = normalized(title)
+    exact_source_mode = "canonical_source_offsets" in model
+    heading_identity = (lambda text: text) if exact_source_mode else normalized
+    canonical_title = heading_identity(title)
 
     # First inspect explicitly classified native heading
     # blocks. Their validity does not depend on whether
@@ -1103,7 +1105,7 @@ def build_native_units(title, model):
 
         section_title = section.get("section_title")
 
-        if normalized(text) == canonical_title:
+        if heading_identity(text) == canonical_title:
 
             unit_id = "TITLE"
 
@@ -1117,7 +1119,7 @@ def build_native_units(title, model):
 
             key = (
                 section_id,
-                normalized(text)
+                heading_identity(text)
             )
 
             if key not in heading_units:
@@ -1171,9 +1173,9 @@ def build_native_units(title, model):
         if not text.strip():
             continue
 
-        key = (sid, normalized(text))
+        key = (sid, heading_identity(text))
 
-        if normalized(text) == canonical_title:
+        if heading_identity(text) == canonical_title:
             continue
 
         if key in heading_units:

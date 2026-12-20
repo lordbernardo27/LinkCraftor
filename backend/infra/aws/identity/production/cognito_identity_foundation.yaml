@@ -69,3 +69,34 @@ Resources:
         ManagedBy: CloudFormation
         SecurityDomain: identity-access-account-security
         DataClassification: security-critical
+
+  ProductionWebClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: linkcraftor-production-web
+      UserPoolId: !Ref ProductionUserPool
+      GenerateSecret: false
+      ExplicitAuthFlows: [ALLOW_USER_AUTH]
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows: [code]
+      AllowedOAuthScopes: [openid, email, profile]
+      CallbackURLs:
+        - 'https://app.linkcraftor.com/auth/callback'
+      LogoutURLs:
+        - 'https://app.linkcraftor.com/'
+      SupportedIdentityProviders: [COGNITO]
+      PreventUserExistenceErrors: ENABLED
+      EnableTokenRevocation: true
+      AuthSessionValidity: 5
+      AccessTokenValidity: 15
+      IdTokenValidity: 15
+      RefreshTokenValidity: 1
+      TokenValidityUnits:
+        AccessToken: minutes
+        IdToken: minutes
+        RefreshToken: days
+      RefreshTokenRotation:
+        Feature: ENABLED
+        RetryGracePeriodSeconds: 10
+      ReadAttributes: [email, email_verified, name]
+      WriteAttributes: [email, name]

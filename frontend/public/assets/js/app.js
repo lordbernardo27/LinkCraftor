@@ -7124,6 +7124,7 @@ document.addEventListener("DOMContentLoaded", () => {
         connectAttemptUncertain = false;
 
         localStorage.setItem("lc_workspace_id", workspaceId);
+        localStorage.setItem("workspace_id", workspaceId);
         localStorage.setItem("lc_domain", cleanDomain);
         localStorage.setItem(
           "lc_workspace_name_" + workspaceId,
@@ -8711,6 +8712,10 @@ function lcPhase12CaptureSessionV2(reason, context) {
     if (index !== -1 ||
         window.LC_ACTIVE_DOC_ID !== "" ||
         (!confirmedEmptyRestore &&
+         !(reason==="durable_review_baseline" &&
+           lcPhase12DurableReviewEmptyProofV1(context)) &&
+         !(reason==="durable_review_resolution" &&
+           lcPhase12C4ResolutionEmptyV1(context)) &&
          !lcPhase12GetDeletionGateV2().permitsEmpty(
            context, source, window.LC_ACTIVE_DOC_ID
          ))) {
@@ -8858,7 +8863,7 @@ function lcCreateAutosaveTransportBindingV2({fetchImpl, readContext, capture, on
   const same = (a,b) => !!a && !!b && a.workspace_id === b.workspace_id && a.session_id === b.session_id;
   const current = ctx => same(ctx,bound) && same(ctx,readContext());
 
-  async function persist(payload) {
+  async function persist(payload, recoveryResolution=false) {
 
     if (!current(payload)) {
       throw new Error("Autosave context changed");
@@ -8892,7 +8897,8 @@ function lcCreateAutosaveTransportBindingV2({fetchImpl, readContext, capture, on
           "Content-Type":"application/json"
         },
         body:JSON.stringify(request)
-      }
+      },
+      recoveryResolution
     );
 
     if (
@@ -9053,6 +9059,31 @@ function lcCreateAutosaveTransportBindingV2({fetchImpl, readContext, capture, on
     return true;
   }
 
+  async function resolveRecovery(review) {
+    const record=review?.record;
+    const state=inspect();
+    if(!lcPhase12C4ResolutionAuthorityV1(review) ||
+       !bound || !current(bound) ||
+       !same(record,bound) || !same(record?.payload,bound) ||
+       state.confirmed!==true || state.pending || state.saving ||
+       state.conflict || state.revision!==record.base_revision ||
+       review.nativeRevision!==record.base_revision) {
+      throw new Error("Recovery resolution authority unavailable");
+    }
+
+    // This one deliberate transaction uses the existing native CAS and
+    // exact receipt validator. The original durable checkpoint is retained
+    // until the acknowledged snapshot becomes the scheduler baseline.
+    const payload=lcPhase12DurableCopyV1(record.payload);
+    const receipt=await persist(payload,record);
+    if(!lcPhase12C4ResolutionAuthorityV1(review) ||
+       !current(bound) ||
+       scheduler.seedConfirmed(payload,receipt)!==true) {
+      throw new Error("Recovery acknowledgement could not establish working baseline");
+    }
+    return receipt;
+  }
+
   function flush() { return bound ? scheduler.flush(bound) : Promise.resolve({ok:false,reason:'inactive_context'}); }
   function inspectBase() { return bound ? scheduler.inspect(bound) : {pending:false,saving:false,scheduled:false,confirmed:false}; }
   function inspect() {
@@ -9073,7 +9104,7 @@ function lcCreateAutosaveTransportBindingV2({fetchImpl, readContext, capture, on
     lcResetRevisionOwnership();
     bound = null; return {ok:true};
   }
-  return Object.freeze({bind,note,seedConfirmed,flush,inspect,unbind});
+  return Object.freeze({bind,note,seedConfirmed,flush,inspect,unbind,resolveRecovery});
 }
 // LC_PHASE12_TRANSPORT_BINDING_V2_END
 
@@ -9689,12 +9720,55 @@ async function lcPhase12LogoutPersistenceV2(workspaceId) {
 // No browser instance is created by this declaration.
 
 function lcPhase12CreateActivationV2(options = {}) {
-  const fetchImpl =
+  const nativeFetch =
     options.fetchImpl ||
     ((url, init) => window.fetch(url, init));
 
-  const capture =
+  // Preserve existing injected qualification adapters.
+  // Enable durable recovery on the actual live activation.
+
+  const durable =
+    !options.fetchImpl && !options.capture
+      ? lcPhase12CreateDurableCoordinatorV1()
+      : null;
+
+  const fetchImpl = durable
+    ? (url,init,resolution)=>durable.transport(nativeFetch,url,init,resolution)
+    : nativeFetch;
+
+  const canonicalCapture =
     options.capture || lcPhase12CaptureSessionV2;
+
+  let capturingCheckpoint=false;
+  let checkpointCapture=null;
+
+  const capture=(reason,ctx)=>{
+
+    const payload=canonicalCapture(reason,ctx);
+
+    if(durable && capturingCheckpoint){
+
+      try{
+
+        checkpointCapture=
+          lcPhase12DurableCopyV1(payload);
+
+      }catch{
+
+        checkpointCapture=null;
+
+        lcPhase12DurableStatusV1(
+          ctx,
+          "Local recovery checkpoint failed."
+        );
+
+      }
+
+    }
+
+    return payload;
+
+  };
 
   const display =
     options.display || lcSetAutosaveStatus;
@@ -9708,6 +9782,8 @@ function lcPhase12CreateActivationV2(options = {}) {
 
   let owned = null;
   let adapter = null;
+
+  let confirmedReviewBaseline=null;
 
   function readOwnedContext() {
     const current = lcPhase12ReadLifecycleV2();
@@ -9729,7 +9805,23 @@ function lcPhase12CreateActivationV2(options = {}) {
     readContext:lcPhase12ReadLifecycleV2,
     capture,
     permitsEmpty,
-    onStatus:statusHandler,
+    onStatus:(status,ctx,detail)=>{
+
+      const handled=statusHandler(
+        status,ctx,detail
+      );
+
+      if(durable && adapter){
+
+        durable.acknowledge(
+          ctx,adapter.inspect()
+        );
+
+      }
+
+      return handled;
+
+    },
     now:options.now,
     schedule:options.schedule,
     cancel:options.cancel
@@ -9763,6 +9855,9 @@ function lcPhase12CreateActivationV2(options = {}) {
   }
 
   function seedRestored() {
+
+    confirmedReviewBaseline=null;
+
     const ctx = readOwnedContext();
 
     if (!ctx) {
@@ -9781,6 +9876,36 @@ function lcPhase12CreateActivationV2(options = {}) {
         lcPhase12SeedRestoreBaselineV2(
           adapter, payload
         );
+
+      if(seeded===true){
+
+        const state=adapter.inspect();
+
+        if(
+          state?.confirmed===true &&
+          !state.pending &&
+          !state.saving &&
+          !state.conflict &&
+          /^r1-[0-9a-f]{64}$/.test(
+            state.revision || ""
+          )
+        ){
+
+          confirmedReviewBaseline={
+
+            context:{...ctx},
+
+            revision:state.revision,
+
+            payload:lcPhase12DurableCopyV1(
+              payload
+            )
+
+          };
+
+        }
+
+      }
 
       return seeded === true
         ? {ok:true, seeded:true}
@@ -9810,7 +9935,36 @@ function lcPhase12CreateActivationV2(options = {}) {
       };
     }
 
-    const result = adapter.note(reason);
+    let result;
+
+    checkpointCapture=null;
+    capturingCheckpoint=true;
+
+    try{
+
+      result=adapter.note(reason);
+
+    }finally{
+
+      capturingCheckpoint=false;
+
+    }
+
+    if(
+      durable &&
+      result?.ok===true &&
+      checkpointCapture
+    ){
+
+      durable.observe(
+        ctx,
+        checkpointCapture,
+        adapter.inspect()
+      );
+
+    }
+
+    checkpointCapture=null;
 
     if (!result || result.ok !== true) {
       statusHandler("error", ctx, result);
@@ -9827,7 +9981,18 @@ function lcPhase12CreateActivationV2(options = {}) {
       };
     }
 
-    return adapter.flush();
+    const result=await adapter.flush();
+
+    if(durable){
+
+      durable.acknowledge(
+        readOwnedContext(),
+        adapter.inspect()
+      );
+
+    }
+
+    return result;
   }
 
   function inspect() {
@@ -9838,7 +10003,11 @@ function lcPhase12CreateActivationV2(options = {}) {
     const result = adapter.unbind();
 
     if (result && result.ok === true) {
+
+      confirmedReviewBaseline=null;
+
       owned = null;
+
     }
 
     return result;
@@ -9872,6 +10041,52 @@ function lcPhase12CreateActivationV2(options = {}) {
     return adapter.flush();
   }
 
+  function reviewBaseline(){
+
+    const ctx=readOwnedContext();
+
+    const proof=confirmedReviewBaseline;
+
+    const state=adapter.inspect();
+
+    if(
+      !ctx ||
+      !proof ||
+      !lcPhase12SameLifecycleV2(
+        ctx,proof.context
+      ) ||
+      state?.confirmed!==true ||
+      state.pending ||
+      state.saving ||
+      state.conflict ||
+      state.revision!==proof.revision
+    ){
+
+      return null;
+
+    }
+
+    return lcPhase12DurableCopyV1(proof);
+
+  }
+
+  async function resolveRecovery(review){
+    if(!durable || !lcPhase12C4ResolutionAuthorityV1(review)){
+      throw new Error("Live durable recovery authority unavailable");
+    }
+    const receipt=await adapter.resolveRecovery(review);
+    const ctx=readOwnedContext();
+    if(!ctx || !lcPhase12SameLifecycleV2(ctx,receipt)){
+      throw new Error("Recovery acknowledgement context changed");
+    }
+    confirmedReviewBaseline={
+      context:{...ctx},
+      revision:receipt.revision,
+      payload:lcPhase12DurableCopyV1(review.record.payload)
+    };
+    return receipt;
+  }
+
   function context() {
     const ctx = readOwnedContext();
     return ctx ? {...ctx} : null;
@@ -9885,7 +10100,9 @@ function lcPhase12CreateActivationV2(options = {}) {
     flush,
     inspect,
     unbind,
-    context
+    context,
+    reviewBaseline,
+    resolveRecovery
   });
 }
 
@@ -9996,6 +10213,16 @@ function lcPhase12GetLiveBridgeV2() {
   }
 
   function unbind() {
+
+    if(lcPhase12DurableReviewStateV1()){
+
+      return {
+        ok:false,
+        reason:"durable_recovery_review_active"
+      };
+
+    }
+
     if (!current()) {
       return {ok:false,reason:"stale_runtime_binding"};
     }
@@ -10014,17 +10241,53 @@ function lcPhase12GetLiveBridgeV2() {
     note,
     compatibility,
     unbind,
-    inspect:()=>api.inspect(),
-    flush:()=>current()
-      ? api.flush()
-      : Promise.resolve({
+    inspect:()=>{
+
+      const state=api.inspect();
+
+      if(lcPhase12DurableReviewStateV1()){
+
+        return {
+          ...state,
+          confirmed:false,
+          recoveryReview:true,
+          nativeConfirmedRevision:state.revision
+        };
+
+      }
+
+      return state;
+
+    },
+
+    flush:()=>lcPhase12DurableReviewStateV1()
+      ? Promise.resolve({
           ok:false,
-          reason:"stale_runtime_binding"
+          reason:"durable_recovery_review_active"
         })
+      : current()
+        ? api.flush()
+        : Promise.resolve({
+            ok:false,
+            reason:"stale_runtime_binding"
+          })
   };
 }
 
 function lcPhase12BeginTransitionV2(operation) {
+
+  if(
+    window.LC_PHASE12_DURABLE_REVIEW_V1 &&
+    arguments[0]!=="durable_recovery_return" &&
+    arguments[0]!=="durable_recovery_resolve" &&
+    arguments[0]!=="durable_recovery_export" &&
+    arguments[0]!=="durable_recovery_reconcile"
+  ){
+
+    return null;
+
+  }
+
   const rt = lcPhase12RuntimeV2();
 
   if (rt.operation ||
@@ -10326,13 +10589,34 @@ function lcPhase12RecoveryPreflightV1(target) {
   return true;
 }
 
-function lcPhase12ReleaseStartupRecoveryV1(
+function lcPhase12AssertStartupCacheUnchangedV1(recovery,target) {
+  let unchanged=false;
+  try {
+    unchanged=!!recovery &&
+      lcPhase12StartupRecoveryV1()===recovery &&
+      !recovery.loading && !recovery.dirty &&
+      lcPhase12SameLifecycleV2(recovery.context,target) &&
+      localStorage.getItem(lcPhase12RecoveryKeyV2(target))===recovery.raw;
+  } catch {}
+  if(!unchanged){
+    lcSetAutosaveStatus("recovery_conflict");
+    throw new Error(
+      "Local recovery differs from the saved server revision. " +
+      "Local documents were preserved; no overwrite was attempted."
+    );
+  }
+  return true;
+}
+
+async function lcPhase12ReleaseStartupRecoveryV1(
     target, verifiedBaseline
 ) {
 
   lcPhase12RecoveryPreflightV1(target);
 
   const recovery = lcPhase12StartupRecoveryV1();
+  lcPhase12AssertStartupCacheUnchangedV1(recovery,target);
+  const originalRaw = recovery.raw;
 
   const working = lcPhase12RecoveryDocumentViewV1(
     window.LC_getDocsSnapshot(),
@@ -10384,6 +10668,18 @@ function lcPhase12ReleaseStartupRecoveryV1(
 
   if (!matching) {
 
+    matching=await lcPhase12DurableStartupHandoffV1(
+      target,
+      verifiedBaseline,
+      recovery,
+      working,
+      native
+    );
+
+  }
+
+  if (!matching) {
+
     lcSetAutosaveStatus("recovery_conflict");
 
     throw new Error(
@@ -10395,8 +10691,13 @@ function lcPhase12ReleaseStartupRecoveryV1(
   // The native snapshot was verified before releasing
   // this clean, unconfirmed startup binding.
 
+  lcPhase12RecoveryPreflightV1(target);
+  if (recovery.raw !== originalRaw) {
+    lcSetAutosaveStatus("recovery_conflict");
+    throw new Error("Local recovery differs from the saved server revision. Local documents were preserved; no overwrite was attempted.");
+  }
+  lcPhase12AssertStartupCacheUnchangedV1(recovery,target);
   const bridge = lcPhase12GetLiveBridgeV2();
-
   return bridge.unbind();
 }
 
@@ -10419,6 +10720,12 @@ function lcPhase12FinishStartupRecoveryV1() {
 
     lcSetAutosaveStatus("recovery_conflict");
 
+    return false;
+  }
+
+  try {
+    lcPhase12AssertStartupCacheUnchangedV1(recovery,recovery.context);
+  } catch {
     return false;
   }
 
@@ -11109,13 +11416,18 @@ window.LC_openWorkspaceFileInEditor = async function(workspaceId, sessionId){
     }
 
     const release = startupRecovery
-      ? lcPhase12ReleaseStartupRecoveryV1(
+      ? await lcPhase12ReleaseStartupRecoveryV1(
           target,verifiedBaseline
         )
       : lcPhase12PrepareReplacementV2();
 
     if (!release || release.ok !== true) {
       throw new Error("Current workspace cannot be safely replaced");
+    }
+    if (startupRecovery) {
+      lcPhase12AssertStartupCacheUnchangedV1(
+        lcPhase12StartupRecoveryV1(),target
+      );
     }
 
     lcPhase12RuntimeV2().hydrating = true;
@@ -11125,7 +11437,7 @@ window.LC_openWorkspaceFileInEditor = async function(workspaceId, sessionId){
     window.LC_WORKSPACE_ID = workspaceId;
     window.LC_ACTIVE_SESSION_ID = sessionId;
 
-    try { localStorage.setItem("lc_workspace_id", workspaceId); localStorage.setItem("lc_active_session_id_" + workspaceId, sessionId); } catch {}
+    try { localStorage.setItem("lc_workspace_id", workspaceId); localStorage.setItem("workspace_id", workspaceId); localStorage.setItem("lc_active_session_id_" + workspaceId, sessionId); } catch {}
 
     const binding =
       lcPhase12RecordLifecycleV2(workspaceId, sessionId);
@@ -11393,3 +11705,3069 @@ if (document.readyState === "loading") {
   lcEnsureAutosaveStatusEl();
 }
 // LC_PHASE12_ACCESSIBLE_SAVE_STATUS_V1_END
+
+
+
+
+// LC_PHASE12_DURABLE_CHECKPOINT_STORE_V1_BEGIN
+
+function lcCreateDurableRecoveryStoreV1(options={}){
+
+  const factory=options.indexedDB || globalThis.indexedDB;
+
+  const databaseName=
+    options.databaseName ||
+    "linkcraftor_durable_recovery_v1";
+
+  const storeName="checkpoints";
+
+  let opening=null;
+
+  const clone=value=>
+    JSON.parse(JSON.stringify(value));
+
+  function requireValue(condition,message){
+
+    if(!condition) throw new Error(message);
+
+  }
+
+  function validId(value){
+
+    return typeof value==="string" &&
+      /^[A-Za-z0-9_][A-Za-z0-9_-]*$/.test(value) &&
+      ![
+        "default",
+        "null",
+        "undefined",
+        "autosave_fallback_session"
+      ].includes(value);
+
+  }
+
+  function validRevision(value){
+
+    return value==="new" ||
+      (
+        typeof value==="string" &&
+        /^r1-[0-9a-f]{64}$/.test(value)
+      );
+
+  }
+
+  function scope(context){
+
+    requireValue(
+      context &&
+      validId(context.workspace_id) &&
+      validId(context.session_id),
+      "Invalid checkpoint lifecycle"
+    );
+
+    return [
+      context.workspace_id,
+      context.session_id
+    ];
+
+  }
+
+  function key(context,writer){
+
+    requireValue(
+      validId(writer),
+      "Invalid checkpoint writer"
+    );
+
+    return [...scope(context),writer];
+
+  }
+
+  function docId(document){
+
+    requireValue(
+      document && typeof document==="object",
+      "Invalid checkpoint document"
+    );
+
+    const aliases=[
+      document.document_id,
+      document.doc_id,
+      document.docId
+    ].filter(value=>value!==undefined);
+
+    requireValue(
+      aliases.length>0 &&
+      aliases.every(
+        value=>validId(value) && value===aliases[0]
+      ),
+      "Invalid document identity"
+    );
+
+    return aliases[0];
+
+  }
+
+  function validate(input){
+
+    const record=clone(input);
+
+    requireValue(
+      record &&
+      record.version===1 &&
+      record.kind==="checkpoint",
+      "Invalid checkpoint schema"
+    );
+
+    key(record,record.writer_id);
+
+    requireValue(
+      Number.isSafeInteger(record.sequence) &&
+      record.sequence>0,
+      "Invalid checkpoint sequence"
+    );
+
+    requireValue(
+      validRevision(record.base_revision),
+      "Invalid checkpoint base revision"
+    );
+
+    requireValue(
+      typeof record.cache_key==="string" &&
+      record.cache_key.length>0 &&
+      typeof record.raw==="string",
+      "Invalid recovery cache"
+    );
+
+    const cached=JSON.parse(record.raw);
+    const payload=record.payload;
+
+    requireValue(
+      cached.version===2 &&
+      cached.workspace_id===record.workspace_id &&
+      cached.session_id===record.session_id &&
+      Array.isArray(cached.docs),
+      "Recovery cache identity mismatch"
+    );
+
+    requireValue(
+      payload &&
+      payload.workspace_id===record.workspace_id &&
+      payload.session_id===record.session_id &&
+      Array.isArray(payload.documents),
+      "Canonical payload identity mismatch"
+    );
+
+    requireValue(
+      Array.isArray(payload.imported_urls) &&
+      Array.isArray(payload.draft_topics) &&
+      Array.isArray(payload.decisions) &&
+      payload.engine_state &&
+      Array.isArray(payload.engine_state.accepted_links) &&
+      Array.isArray(payload.engine_state.rejected_links) &&
+      Array.isArray(payload.engine_state.manual_links),
+      "Incomplete supported session snapshot"
+    );
+
+    const identifiers=payload.documents.map(docId);
+
+    requireValue(
+      new Set(identifiers).size===identifiers.length,
+      "Duplicate checkpoint document identity"
+    );
+
+    requireValue(
+      cached.docs.length===payload.documents.length,
+      "Checkpoint document count mismatch"
+    );
+
+    for(let i=0;i<identifiers.length;i++){
+
+      const document=payload.documents[i];
+      const recovered=cached.docs[i];
+
+      requireValue(
+        docId(recovered)===identifiers[i] &&
+        typeof document.html==="string" &&
+        typeof document.text==="string" &&
+        recovered.html===document.html &&
+        recovered.text===document.text,
+        "Checkpoint document content mismatch"
+      );
+
+      requireValue(
+        typeof document.title==="string" &&
+        typeof document.filename==="string" &&
+        typeof document.ext==="string" &&
+        typeof document.code==="string" &&
+        document.metadata &&
+        typeof document.metadata==="object" &&
+        !Array.isArray(document.metadata),
+        "Incomplete canonical document fields"
+      );
+
+    }
+
+    const index=cached.currentIndex;
+
+    requireValue(
+      Number.isInteger(index) &&
+      (
+        identifiers.length
+          ? index>=0 && index<identifiers.length
+          : index===-1
+      ),
+      "Invalid checkpoint selection"
+    );
+
+    requireValue(
+      payload.active_document_id===
+        (identifiers.length ? identifiers[index] : ""),
+      "Checkpoint active document mismatch"
+    );
+
+    return record;
+
+  }
+
+  function open(){
+
+    if(opening) return opening;
+
+    opening=new Promise((resolve,reject)=>{
+
+      try{
+
+        const request=factory.open(databaseName,1);
+
+        let blocked=false;
+
+        request.onupgradeneeded=()=>{
+
+          const db=request.result;
+
+          if(!db.objectStoreNames.contains(storeName)){
+
+            const store=db.createObjectStore(
+              storeName,
+              {
+                keyPath:[
+                  "workspace_id",
+                  "session_id",
+                  "writer_id"
+                ]
+              }
+            );
+
+            store.createIndex(
+              "scope",
+              ["workspace_id","session_id"],
+              {unique:false}
+            );
+
+          }
+
+        };
+
+        request.onblocked=()=>{
+
+          blocked=true;
+
+          reject(
+            new Error("Checkpoint database blocked")
+          );
+
+        };
+
+        request.onerror=()=>reject(
+          request.error ||
+          new Error("Checkpoint database open failed")
+        );
+
+        request.onsuccess=()=>{
+
+          const db=request.result;
+
+          if(blocked){
+
+            db.close();
+
+            return;
+
+          }
+
+          db.onversionchange=()=>{
+
+            db.close();
+
+            opening=null;
+
+          };
+
+          resolve(db);
+
+        };
+
+      }catch(error){
+
+        reject(error);
+
+      }
+
+    }).catch(error=>{
+
+      opening=null;
+
+      throw error;
+
+    });
+
+    return opening;
+
+  }
+
+  async function transaction(mode,operation){
+
+    const db=await open();
+
+    return new Promise((resolve,reject)=>{
+
+      let tx;
+
+      try{
+
+        tx=mode==="readwrite"
+          ? db.transaction(
+              [storeName],
+              mode,
+              {durability:"strict"}
+            )
+          : db.transaction([storeName],mode);
+
+      }catch(error){
+
+        reject(error);
+
+        return;
+
+      }
+
+      let output=null;
+      let failure=null;
+
+      function fail(error){
+
+        failure=error instanceof Error
+          ? error
+          : new Error(String(error));
+
+        try{
+
+          tx.abort();
+
+        }catch{
+
+          reject(failure);
+
+        }
+
+      }
+
+      tx.onabort=()=>reject(
+        failure ||
+        tx.error ||
+        new Error("Checkpoint transaction aborted")
+      );
+
+      tx.oncomplete=()=>resolve(output);
+
+      if(
+        mode==="readwrite" &&
+        tx.durability!=="strict"
+      ){
+
+        fail(
+          new Error("Strict durability unavailable")
+        );
+
+        return;
+
+      }
+
+      try{
+
+        operation(
+          tx.objectStore(storeName),
+
+          value=>{output=value;},
+
+          fail
+
+        );
+
+      }catch(error){
+
+        fail(error);
+
+      }
+
+    });
+
+  }
+
+  async function put(input){
+
+    // Capture an immutable copy before asynchronous work.
+
+    const record=validate(input);
+
+    const identity=key(record,record.writer_id);
+
+    return transaction(
+      "readwrite",
+
+      (store,done,fail)=>{
+
+        const request=store.get(identity);
+
+        request.onsuccess=()=>{
+
+          try{
+
+            const existing=request.result;
+
+            if(existing){
+
+              requireValue(
+                Number.isSafeInteger(existing.sequence),
+                "Invalid stored checkpoint sequence"
+              );
+
+              requireValue(
+                record.sequence>existing.sequence,
+                "Stale checkpoint sequence"
+              );
+
+              if(existing.kind==="retired"){
+
+                requireValue(
+                  record.base_revision===
+                    existing.ack_revision,
+                  "Checkpoint acknowledgement mismatch"
+                );
+
+              }else{
+
+                validate(existing);
+
+              }
+
+            }
+
+            store.put(record);
+
+            done({
+              completed:true,
+              durability:"strict",
+              writer_id:record.writer_id,
+              sequence:record.sequence,
+              workspace_id:record.workspace_id,
+              session_id:record.session_id,
+              base_revision:record.base_revision
+            });
+
+          }catch(error){
+
+            fail(error);
+
+          }
+
+        };
+
+      }
+
+    );
+
+  }
+
+  async function read(context,writer){
+
+    const identity=key(context,writer);
+
+    return transaction(
+      "readonly",
+
+      (store,done,fail)=>{
+
+        const request=store.get(identity);
+
+        request.onsuccess=()=>{
+
+          try{
+
+            const value=request.result;
+
+            if(!value || value.kind==="retired"){
+
+              done(null);
+
+              return;
+
+            }
+
+            done(validate(value));
+
+          }catch(error){
+
+            fail(error);
+
+          }
+
+        };
+
+      }
+
+    );
+
+  }
+
+  async function list(context){
+
+    const identity=scope(context);
+
+    return transaction(
+      "readonly",
+
+      (store,done,fail)=>{
+
+        const request=store.index("scope").getAll(
+          identity
+        );
+
+        request.onsuccess=()=>{
+
+          try{
+
+            const values=request.result
+              .filter(value=>value.kind!=="retired")
+              .map(validate);
+
+            requireValue(
+              values.every(
+                value=>
+                  value.workspace_id===identity[0] &&
+                  value.session_id===identity[1]
+              ),
+              "Foreign checkpoint scope"
+            );
+
+            done(values);
+
+          }catch(error){
+
+            fail(error);
+
+          }
+
+        };
+
+      }
+
+    );
+
+  }
+
+  async function retire(expected,receipt,acknowledgedPayload){
+
+    // The caller must supply a server acknowledgement
+    // already validated by the centralized autosave authority.
+    // This store does not authenticate server receipts.
+
+    const record=validate(expected);
+
+    const identity=key(record,record.writer_id);
+
+    requireValue(
+      receipt &&
+      receipt.ok===true &&
+      receipt.workspace_id===record.workspace_id &&
+      receipt.session_id===record.session_id &&
+      receipt.previous_revision===record.base_revision &&
+      validRevision(receipt.revision) &&
+      receipt.revision!=="new" &&
+      receipt.revision!==record.base_revision,
+      "Invalid retirement acknowledgement"
+    );
+
+    requireValue(
+      JSON.stringify(acknowledgedPayload)===
+        JSON.stringify(record.payload),
+      "Acknowledgement snapshot mismatch"
+    );
+
+    const revision=receipt.revision;
+
+    return transaction(
+      "readwrite",
+
+      (store,done,fail)=>{
+
+        const request=store.get(identity);
+
+        request.onsuccess=()=>{
+
+          try{
+
+            const existing=request.result;
+
+            requireValue(
+              existing &&
+              existing.kind==="checkpoint" &&
+              existing.sequence===record.sequence &&
+              JSON.stringify(existing)===
+                JSON.stringify(record),
+              "Checkpoint changed before retirement"
+            );
+
+            // Preserve a sequence tombstone to prevent
+            // delayed writes from resurrecting retired work.
+
+            store.put({
+
+              version:1,
+              kind:"retired",
+
+              workspace_id:record.workspace_id,
+              session_id:record.session_id,
+              writer_id:record.writer_id,
+
+              sequence:record.sequence,
+              ack_revision:revision
+
+            });
+
+            done({
+              retired:true,
+              sequence:record.sequence,
+              revision
+            });
+
+          }catch(error){
+
+            fail(error);
+
+          }
+
+        };
+
+      }
+
+    );
+
+  }
+
+
+
+  async function countPending(){
+
+    // Discovery returns a count only.
+    // It grants no workspace, session or writer authority.
+
+    return transaction(
+      "readonly",
+
+      (store,done,fail)=>{
+
+        let count=0;
+
+        const request=store.openCursor();
+
+        request.onsuccess=()=>{
+
+          try{
+
+            const cursor=request.result;
+
+            if(!cursor){
+
+              done(count);
+
+              return;
+
+            }
+
+            if(cursor.value?.kind!=="retired"){
+
+              count++;
+
+            }
+
+            cursor.continue();
+
+          }catch(error){
+
+            fail(error);
+
+          }
+
+        };
+
+      }
+
+    );
+
+  }
+
+
+  async function close(){
+
+    if(!opening) return;
+
+    const db=await opening;
+
+    db.close();
+
+    opening=null;
+
+  }
+
+  return Object.freeze({
+    put,
+    read,
+    list,
+    retire,
+    countPending,
+    close
+  });
+
+}
+
+// LC_PHASE12_DURABLE_CHECKPOINT_STORE_V1_END
+
+
+
+
+
+// LC_PHASE12_DURABLE_RECOVERY_COORDINATOR_V1_BEGIN
+
+function lcPhase12DurableStoreV1(){
+
+  if(!window.LC_PHASE12_DURABLE_STORE_V1){
+
+    window.LC_PHASE12_DURABLE_STORE_V1=
+      lcCreateDurableRecoveryStoreV1();
+
+  }
+
+  return window.LC_PHASE12_DURABLE_STORE_V1;
+
+}
+
+function lcPhase12DurableCopyV1(value){
+
+  return JSON.parse(JSON.stringify(value));
+
+}
+
+function lcPhase12DurableCanonicalV1(value){
+
+  function normalize(item){
+
+    if(Array.isArray(item)){
+
+      return item.map(normalize);
+
+    }
+
+    if(item && typeof item==="object"){
+
+      return Object.fromEntries(
+        Object.keys(item).sort().map(
+          key=>[key,normalize(item[key])]
+        )
+      );
+
+    }
+
+    return item;
+
+  }
+
+  return JSON.stringify(normalize(value));
+
+}
+
+function lcPhase12DurableEqualV1(left,right){
+
+  return lcPhase12DurableCanonicalV1(left)===
+    lcPhase12DurableCanonicalV1(right);
+
+}
+
+function lcPhase12DurableMutationKeyV1(payload){
+
+  const value=lcPhase12DurableCopyV1(payload);
+
+  // The event reason is not a change in article content.
+
+  if(value.engine_state){
+
+    delete value.engine_state.reason;
+
+  }
+
+  return lcPhase12DurableCanonicalV1(value);
+
+}
+
+function lcPhase12DurableStatusV1(ctx,message){
+
+  try{
+
+    if(!lcPhase12SameLifecycleV2(
+      ctx,lcPhase12ReadLifecycleV2()
+    )) return;
+
+    let element=document.getElementById(
+      "lcDurableCheckpointStatus"
+    );
+
+    if(!element){
+
+      element=document.createElement("div");
+
+      element.id="lcDurableCheckpointStatus";
+
+      element.setAttribute("role","status");
+      element.setAttribute("aria-live","polite");
+
+      element.style.cssText=
+        "position:fixed;bottom:54px;right:16px;"+
+        "max-width:360px;font-size:12px;"+
+        "padding:5px 9px;pointer-events:none;"+
+        "background:Canvas;color:CanvasText;"+
+        "border:1px solid GrayText;border-radius:5px;"+
+        "z-index:9999";
+
+      document.body.appendChild(element);
+
+    }
+
+    element.textContent=message;
+
+    element.hidden=!message;
+
+  }catch{
+
+    // Feedback must not interrupt native persistence.
+
+  }
+
+}
+
+function lcPhase12CreateDurableCoordinatorV1(){
+
+  const lanes=new Map();
+
+  let observedReceipt=null;
+  // A failed response is not a failed commit. Keep the exact attempted
+  // generation in memory for lookup before any same-generation retry.
+  const uncertain=new Map();
+
+  function getLane(ctx,create=false){
+
+    const key=JSON.stringify([
+      ctx.workspace_id,
+      ctx.session_id
+    ]);
+
+    let lane=lanes.get(key);
+
+    if(!lane && create){
+
+      lane={
+
+        context:{...ctx},
+        writer:crypto.randomUUID(),
+
+        sequence:0,
+        latest:null,
+
+        queue:[],
+        running:false,
+
+        committed:null,
+        failure:null
+
+      };
+
+      lanes.set(key,lane);
+
+    }
+
+    return lane || null;
+
+  }
+
+  function notify(lane,message){
+
+    lcPhase12DurableStatusV1(
+      lane.context,message
+    );
+
+  }
+
+  function queue(lane,job){
+
+    const last=lane.queue[
+      lane.queue.length-1
+    ];
+
+    // Only coalesce consecutive writes.
+    // Never coalesce across a retirement operation.
+
+    if(last?.kind==="put" && job.kind==="put"){
+
+      lane.queue[lane.queue.length-1]=job;
+
+    }else{
+
+      lane.queue.push(job);
+
+    }
+
+    pump(lane);
+
+  }
+
+  function pump(lane){
+
+    if(lane.running) return;
+
+    lane.running=true;
+
+    void (async()=>{
+
+      while(lane.queue.length){
+
+        const job=lane.queue.shift();
+
+        try{
+
+          const store=lcPhase12DurableStoreV1();
+
+          if(job.kind==="put"){
+
+            const receipt=await store.put(
+              job.record
+            );
+
+            if(
+              receipt.completed!==true ||
+              receipt.durability!=="strict" ||
+              receipt.sequence!==job.record.sequence
+            ){
+
+              throw new Error(
+                "Durable checkpoint not confirmed"
+              );
+
+            }
+
+            lane.committed=job.record;
+
+            lane.failure=null;
+
+            if(
+              lane.latest?.sequence===
+                job.record.sequence
+            ){
+
+              notify(
+                lane,
+                "Changes protected locally."
+              );
+
+            }
+
+          }else if(job.kind==="retire"){
+
+            await store.retire(
+              job.record,
+              job.receipt,
+              job.record.payload
+            );
+
+            lane.committed=null;
+            lane.failure=null;
+
+            if(!lane.latest){
+
+              notify(lane,"");
+
+            }
+
+          }
+
+        }catch(error){
+
+          lane.failure=String(
+            error?.message || error
+          );
+
+          notify(
+            lane,
+            "Local recovery checkpoint requires attention."
+          );
+
+          // The centralized backend autosave remains available.
+          // A failed local transaction never claims protection.
+
+        }
+
+      }
+
+    })().finally(()=>{
+
+      lane.running=false;
+
+      if(lane.queue.length){
+
+        pump(lane);
+
+      }
+
+    });
+
+  }
+
+  function makeRecord(lane,payload,revision){
+
+    const documents=payload.documents;
+
+    const index=documents.length
+      ? documents.findIndex(
+          item=>
+            item.document_id===
+              payload.active_document_id
+        )
+      : -1;
+
+    const cache={
+
+      version:2,
+
+      workspace_id:lane.context.workspace_id,
+      session_id:lane.context.session_id,
+
+      docs:lcPhase12DurableCopyV1(documents),
+
+      currentIndex:index
+
+    };
+
+    if(!lcPhase12ValidateRecoveryV2(
+      cache,lane.context
+    )){
+
+      throw new Error(
+        "Invalid canonical recovery snapshot"
+      );
+
+    }
+
+    return {
+
+      version:1,
+      kind:"checkpoint",
+
+      workspace_id:lane.context.workspace_id,
+      session_id:lane.context.session_id,
+
+      writer_id:lane.writer,
+
+      sequence:++lane.sequence,
+
+      base_revision:revision,
+
+      cache_key:lcPhase12RecoveryKeyV2(
+        lane.context
+      ),
+
+      raw:JSON.stringify(cache),
+
+      payload:lcPhase12DurableCopyV1(payload)
+
+    };
+
+  }
+
+  function observe(ctx,payload,state){
+
+    try{
+
+      if(!ctx || !payload || !state?.pending){
+
+        return;
+
+      }
+
+      if(!lcPhase12SameLifecycleV2(
+        ctx,payload
+      )){
+
+        throw new Error(
+          "Foreign durable capture"
+        );
+
+      }
+
+      const revision=state.revision;
+
+      if(
+        revision!=="new" &&
+        !/^r1-[0-9a-f]{64}$/.test(
+          revision || ""
+        )
+      ){
+
+        throw new Error(
+          "Checkpoint revision unavailable"
+        );
+
+      }
+
+      const lane=getLane(ctx,true);
+
+      if(
+        lane.latest &&
+        !lane.failure &&
+        lane.latest.base_revision===revision &&
+        lcPhase12DurableMutationKeyV1(
+          lane.latest.payload
+        )===lcPhase12DurableMutationKeyV1(
+          payload
+        )
+      ){
+
+        return;
+
+      }
+
+      const record=makeRecord(
+        lane,payload,revision
+      );
+
+      lane.latest=record;
+
+      notify(
+        lane,
+        "Protecting changes locally..."
+      );
+
+      queue(lane,{
+        kind:"put",
+        record
+      });
+
+    }catch(error){
+
+      lcPhase12DurableStatusV1(
+        ctx,
+        "Local recovery checkpoint failed."
+      );
+
+    }
+
+  }
+
+  async function transport(fetchImpl,url,init,resolution=false){
+
+    // Explicit resolution has its own exact selected-writer retirement.
+    // Do not associate its receipt with a different coordinator lane.
+    if(resolution && typeof resolution==="object"){
+      observedReceipt=null;
+      return lcPhase12C5NativeWriteV1(fetchImpl,url,init,resolution,uncertain);
+    }
+
+    let transmission=null;
+
+    try{
+
+      const target=new URL(
+        typeof url==="string" ? url : url.url,
+        location.href
+      );
+
+      if(
+        target.pathname==="/api/workspace/autosave" &&
+        String(init?.method).toUpperCase()==="POST"
+      ){
+
+        const body=JSON.parse(init.body);
+
+        const payload=lcPhase12DurableCopyV1(body);
+
+        delete payload.expected_revision;
+
+        const lane=getLane(body);
+
+        const record=lane?.latest;
+
+        transmission={
+
+          context:{
+            workspace_id:body.workspace_id,
+            session_id:body.session_id
+          },
+
+          baseRevision:body.expected_revision,
+
+          payload,
+
+          sentRecord:
+            record &&
+            record.base_revision===
+              body.expected_revision &&
+            lcPhase12DurableEqualV1(
+              record.payload,payload
+            )
+              ? record
+              : null
+
+        };
+
+        observedReceipt=null;
+
+      }
+
+    }catch{
+
+      transmission=null;
+
+    }
+
+    // The original transport performs the actual HTTP request.
+
+    const response=transmission?.sentRecord
+      ? await lcPhase12C5NativeWriteV1(fetchImpl,url,init,transmission.sentRecord,uncertain)
+      : await fetchImpl(url,init);
+
+    if(transmission && response.ok){
+
+      try{
+
+        const receipt=await response.clone().json();
+
+        observedReceipt={
+          ...transmission,
+          receipt
+        };
+
+      }catch{
+
+        observedReceipt=null;
+
+      }
+
+    }
+
+    return response;
+
+  }
+
+  function acknowledge(ctx,state){
+
+    try{
+
+      const observed=observedReceipt;
+
+      if(!observed || !state || !ctx){
+
+        return;
+
+      }
+
+      const receipt=observed.receipt;
+
+      // Do not trust the observed HTTP response alone.
+      // Require the existing centralized transport to
+      // establish the exact acknowledged revision.
+
+      if(
+        state.confirmed!==true ||
+        state.conflict ||
+        state.revision!==receipt.revision
+      ){
+
+        return;
+
+      }
+
+      if(
+        receipt.ok!==true ||
+        !lcPhase12SameLifecycleV2(
+          ctx,observed.context
+        ) ||
+        !lcPhase12SameLifecycleV2(
+          ctx,receipt
+        ) ||
+        receipt.previous_revision!==
+          observed.baseRevision ||
+        !/^r1-[0-9a-f]{64}$/.test(
+          receipt.revision || ""
+        ) ||
+        receipt.revision===receipt.previous_revision ||
+        !Number.isFinite(
+          Date.parse(receipt.saved_at)
+        )
+      ){
+
+        return;
+
+      }
+
+      observedReceipt=null;
+
+      const lane=getLane(ctx);
+
+      const sent=observed.sentRecord;
+
+      const latest=lane?.latest;
+
+      if(!lane || !sent || !latest){
+
+        return;
+
+      }
+
+      if(
+        latest.base_revision!==
+          receipt.previous_revision ||
+        latest.sequence<sent.sequence
+      ){
+
+        return;
+
+      }
+
+      if(
+        latest.sequence===sent.sequence &&
+        lcPhase12DurableEqualV1(
+          latest.payload,
+          observed.payload
+        )
+      ){
+
+        lane.latest=null;
+
+        queue(lane,{
+
+          kind:"retire",
+
+          record:latest,
+
+          receipt:lcPhase12DurableCopyV1(
+            receipt
+          )
+
+        });
+
+      }else if(latest.sequence>sent.sequence){
+
+        // A later edit belongs to the same writer lineage.
+        // Retain its content and advance its base revision
+        // using the verified acknowledgement.
+
+        const rebased=makeRecord(
+          lane,
+          latest.payload,
+          receipt.revision
+        );
+
+        lane.latest=rebased;
+
+        queue(lane,{
+
+          kind:"put",
+
+          record:rebased
+
+        });
+
+      }
+
+    }catch(error){
+
+      lcPhase12DurableStatusV1(
+        ctx,
+        "Local checkpoint reconciliation requires attention."
+      );
+
+    }
+
+  }
+
+  return Object.freeze({
+    observe,
+    transport,
+    acknowledge
+  });
+
+}
+
+async function lcPhase12DurableDiscoverV1(){
+
+  try{
+
+    const count=await lcPhase12DurableStoreV1()
+      .countPending();
+
+    let element=document.getElementById(
+      "lcDurableRecoveryNotice"
+    );
+
+    if(!element){
+
+      element=document.createElement("div");
+
+      element.id="lcDurableRecoveryNotice";
+
+      element.setAttribute("role","status");
+      element.setAttribute("aria-live","polite");
+
+      element.style.cssText=
+        "position:fixed;top:70px;right:16px;"+
+        "max-width:350px;padding:10px;"+
+        "font-size:13px;background:Canvas;"+
+        "color:CanvasText;border:1px solid GrayText;"+
+        "border-radius:6px;z-index:9999";
+
+      document.body.appendChild(element);
+
+    }
+
+    element.dataset.pendingCount=String(count);
+
+    element.textContent=count
+      ? "Locally protected recovery work is available. "+
+        "Open the corresponding workspace and session "+
+        "for recovery review."
+      : "";
+
+    element.hidden=count===0;
+
+    return {
+
+      ok:true,
+      pendingCount:count
+
+    };
+
+  }catch(error){
+
+    return {
+
+      ok:false,
+
+      reason:"durable_discovery_failed"
+
+    };
+
+  }
+
+}
+
+// Discovery does not restore an identity, bind a session,
+// write to the native backend or apply a cached snapshot.
+
+if(document.readyState==="loading"){
+
+  document.addEventListener(
+    "DOMContentLoaded",
+    ()=>void lcPhase12DurableDiscoverV1(),
+    {once:true}
+  );
+
+}else{
+
+  void lcPhase12DurableDiscoverV1();
+
+}
+
+// LC_PHASE12_DURABLE_RECOVERY_COORDINATOR_V1_END
+
+
+
+
+
+// LC_PHASE12_DURABLE_RECOVERY_REVIEW_V1_BEGIN
+
+function lcPhase12DurableReviewStateV1(){
+
+  return window.LC_PHASE12_DURABLE_REVIEW_V1 || null;
+
+}
+
+function lcPhase12DurableReviewContextV1(ctx){
+
+  const runtime=lcPhase12RuntimeV2();
+
+  const current=lcPhase12ReadLifecycleV2();
+
+  const bridge=lcPhase12GetLiveBridgeV2();
+
+  const state=bridge?.inspect();
+
+  const baseline=runtime.api?.reviewBaseline();
+
+  if(
+    lcPhase12DurableReviewStateV1() ||
+    lcPhase12StartupRecoveryV1() ||
+    runtime.hydrating ||
+    runtime.captureFailed ||
+    !lcPhase12SameLifecycleV2(ctx,current) ||
+    !state ||
+    state.confirmed!==true ||
+    state.pending ||
+    state.saving ||
+    state.conflict ||
+    !/^r1-[0-9a-f]{64}$/.test(
+      state.revision || ""
+    ) ||
+    !baseline ||
+    !lcPhase12SameLifecycleV2(
+      baseline.context,ctx
+    ) ||
+    baseline.revision!==state.revision
+  ){
+
+    throw new Error(
+      "Confirmed native recovery context unavailable"
+    );
+
+  }
+
+  const payload=lcPhase12CaptureSessionV2(
+    "durable_review_baseline",ctx
+  );
+
+  if(!lcPhase12RecoveryEqualV1(
+    payload,baseline.payload
+  )){
+
+    throw new Error(
+      "Confirmed native working state changed"
+    );
+
+  }
+
+  return {
+
+    bridge,
+
+    revision:state.revision,
+
+    payload:lcPhase12DurableCopyV1(payload)
+
+  };
+
+}
+
+function lcPhase12DurableReviewPanelV1(){
+
+  let panel=document.getElementById(
+    "lcDurableRecoveryReviewPanel"
+  );
+
+  if(!panel){
+
+    panel=document.createElement("section");
+
+    panel.id="lcDurableRecoveryReviewPanel";
+
+    panel.setAttribute("aria-label","Recovery review");
+
+    panel.style.cssText=
+      "position:fixed;bottom:90px;right:16px;"+
+      "width:min(390px,calc(100vw - 32px));"+
+      "max-height:60vh;overflow:auto;"+
+      "padding:12px;background:Canvas;"+
+      "color:CanvasText;border:1px solid GrayText;"+
+      "border-radius:8px;z-index:10001;"+
+      "box-shadow:0 4px 18px rgba(0,0,0,.18)";
+
+    document.body.appendChild(panel);
+
+  }
+
+  return panel;
+
+}
+
+function lcPhase12DurableReviewMessageV1(panel,message){
+
+  panel.replaceChildren();
+
+  const heading=document.createElement("strong");
+
+  heading.textContent=message;
+
+  panel.appendChild(heading);
+
+  panel.hidden=false;
+
+}
+
+function lcPhase12DurableReviewButtonV1(
+    panel,label,action,id
+){
+
+  const button=document.createElement("button");
+
+  button.type="button";
+
+  button.textContent=label;
+
+  if(id) button.id=id;
+
+  button.style.cssText=
+    "display:block;width:100%;margin-top:10px;"+
+    "padding:8px;cursor:pointer;text-align:left";
+
+  button.addEventListener("click",()=>{
+
+    void action();
+
+  });
+
+  panel.appendChild(button);
+
+  return button;
+
+}
+
+function lcPhase12DurableReviewValidateV1(
+    record,ctx
+){
+
+  if(
+    !record ||
+    record.kind!=="checkpoint" ||
+    !lcPhase12SameLifecycleV2(record,ctx) ||
+    record.cache_key!==
+      lcPhase12RecoveryKeyV2(ctx)
+  ){
+
+    throw new Error(
+      "Recovery checkpoint identity mismatch"
+    );
+
+  }
+
+  const cached=JSON.parse(record.raw);
+
+  if(
+    !lcPhase12ValidateRecoveryV2(cached,ctx) ||
+    !lcPhase12DurableEqualV1(
+      cached.docs,
+      record.payload.documents
+    ) ||
+    typeof record.payload.domain!=="string" ||
+    typeof record.payload.title!=="string"
+  ){
+
+    throw new Error(
+      "Incomplete canonical recovery checkpoint"
+    );
+
+  }
+
+  return cached;
+
+}
+
+function lcPhase12DurableReviewApplyV1(
+    payload,ctx
+){
+
+  if(
+    !lcPhase12SameLifecycleV2(payload,ctx) ||
+    !lcPhase12SameLifecycleV2(
+      ctx,lcPhase12ReadLifecycleV2()
+    )
+  ){
+
+    throw new Error(
+      "Foreign recovery snapshot"
+    );
+
+  }
+
+  const snapshot=lcPhase12DurableCopyV1(payload);
+
+  const index=snapshot.documents.length
+    ? snapshot.documents.findIndex(
+        item=>
+          item.document_id===
+            snapshot.active_document_id
+      )
+    : -1;
+
+  const cache={
+
+    version:2,
+
+    workspace_id:ctx.workspace_id,
+    session_id:ctx.session_id,
+
+    docs:snapshot.documents,
+
+    currentIndex:index
+
+  };
+
+  if(!lcPhase12ValidateRecoveryV2(cache,ctx)){
+
+    throw new Error(
+      "Invalid recovered document collection"
+    );
+
+  }
+
+  window.LC_ACTIVE_SESSION_TITLE=snapshot.title;
+
+  window.LC_CONNECTED_DOMAIN=snapshot.domain;
+
+  window.CURRENT_DOMAIN=snapshot.domain;
+
+  window.LC_LAST_ENGINE_RUN=
+    snapshot.engine_state.last_engine_run || null;
+
+  window.LC_ACCEPTED_LINKS=
+    snapshot.engine_state.accepted_links;
+
+  window.LC_REJECTED_LINKS=
+    snapshot.engine_state.rejected_links;
+
+  window.LC_MANUAL_LINKS=
+    snapshot.engine_state.manual_links;
+
+  window.LC_LINK_DECISIONS=
+    snapshot.decisions;
+
+  // Preserve existing supported session state.
+  // No import pipeline is invoked.
+
+  window.LC_IMPORTED_URLS=
+    snapshot.imported_urls;
+
+  window.IMPORTED_URLS=
+    new Set(snapshot.imported_urls);
+
+  window.LC_DRAFT_TOPICS=
+    snapshot.draft_topics;
+
+  window.DRAFT_TOPICS=
+    snapshot.draft_topics;
+
+  docs.splice(
+    0,
+    docs.length,
+    ...lcPhase12DurableCopyV1(snapshot.documents)
+  );
+
+  currentIndex=index;
+
+  window.LC_ACTIVE_DOC_ID=
+    snapshot.active_document_id;
+
+  refreshDropdown();
+
+  if(index>=0){
+
+    // Reuse the canonical actual Editor renderer.
+
+    renderDoc(index);
+
+  }else{
+
+    viewerEl.innerHTML=
+      '<div class="doc-root">'+
+      '<p>Recovered empty document collection.</p>'+
+      '</div>';
+
+    safeSetText(
+      topMeta,
+      "No document loaded",
+      "topMeta"
+    );
+
+    safeSetText(
+      docMeta,
+      "Code: -",
+      "docMeta"
+    );
+
+    safeSetText(
+      docCountMeta,
+      "Doc 0 of 0",
+      "docCountMeta"
+    );
+
+    renderDocInfo(docs,-1);
+
+  }
+
+  updateDocNavButtons();
+
+  const actual=lcPhase12RecoveryDocumentViewV1(
+    docs,currentIndex
+  );
+
+  if(
+    !lcPhase12DurableEqualV1(
+      actual.documents,
+      snapshot.documents
+    ) ||
+    actual.active_document_id!==
+      snapshot.active_document_id
+  ){
+
+    throw new Error(
+      "Recovered Editor reconstruction mismatch"
+    );
+
+  }
+
+  return true;
+
+}
+
+function lcPhase12DurableReviewLockUiV1(panel){
+
+  const previous=[];
+
+  for(const child of document.body.children){
+
+    if(child===panel) continue;
+
+    previous.push({
+      element:child,
+      inert:child.inert
+    });
+
+    child.inert=true;
+
+  }
+
+  return previous;
+
+}
+
+function lcPhase12DurableReviewUnlockUiV1(previous){
+
+  for(const item of previous || []){
+
+    item.element.inert=item.inert;
+
+  }
+
+}
+
+async function lcPhase12DurableReviewOpenV1(
+    ctx,writer,expectedRecord
+){
+
+  let transition=null;
+
+  let review=null;
+
+  try{
+
+    if(lcPhase12DurableReviewStateV1()){
+
+      throw new Error(
+        "Recovery review already active"
+      );
+
+    }
+
+    transition=lcPhase12BeginTransitionV2(
+      "durable_recovery_review"
+    );
+
+    if(!transition){
+
+      throw new Error(
+        "Another Editor operation is active"
+      );
+
+    }
+
+    const native=lcPhase12DurableReviewContextV1(
+      ctx
+    );
+
+    const record=await lcPhase12DurableStoreV1()
+      .read(ctx,writer);
+
+    if(
+      !record ||
+      !lcPhase12DurableEqualV1(
+        record,expectedRecord
+      )
+    ){
+
+      throw new Error(
+        "Recovery checkpoint changed; reopen recovery list"
+      );
+
+    }
+
+    lcPhase12DurableReviewValidateV1(
+      record,ctx
+    );
+
+    const rechecked=lcPhase12DurableReviewContextV1(
+      ctx
+    );
+
+    if(
+      rechecked.revision!==native.revision ||
+      !lcPhase12DurableEqualV1(
+        rechecked.payload,native.payload
+      )
+    ){
+
+      throw new Error(
+        "Native working state changed during recovery selection"
+      );
+
+    }
+
+    const panel=lcPhase12DurableReviewPanelV1();
+
+    review={
+
+      context:{...ctx},
+
+      record,
+
+      nativePayload:native.payload,
+
+      nativeRevision:native.revision,
+
+      uiState:[],
+
+      ready:false
+
+    };
+
+    window.LC_PHASE12_DURABLE_REVIEW_V1=review;
+
+    const recovery=lcPhase12StageStartupRecoveryV1(
+      ctx,record.raw
+    );
+
+    recovery.loading=true;
+    recovery.dirty=true;
+    recovery.durableReview=true;
+
+    const rt=lcPhase12RuntimeV2();
+
+    rt.hydrating=true;
+
+    try{
+
+      lcPhase12DurableReviewApplyV1(
+        record.payload,ctx
+      );
+
+    }finally{
+
+      rt.hydrating=false;
+
+      recovery.loading=false;
+
+    }
+
+    review.uiState=
+      lcPhase12DurableReviewLockUiV1(panel);
+
+    review.ready=true;
+
+    lcPhase12DurableReviewMessageV1(
+      panel,
+      "Recovered working state - read-only review"
+    );
+
+    const note=document.createElement("p");
+
+    note.textContent=
+      record.base_revision===native.revision
+        ? "Recovery is based on the opened server revision."
+        : "Server revision differs from the recovery base. "+
+          "The checkpoint remains protected.";
+
+    panel.appendChild(note);
+
+    lcPhase12DurableReviewButtonV1(
+
+      panel,
+
+      "Return to server version (retain recovery)",
+
+      ()=>lcPhase12DurableReviewReturnV1(),
+
+      "lcDurableRecoveryReturn"
+
+    );
+
+    lcPhase12C4ReviewControlsV1(panel,review);
+    lcSetAutosaveStatus("recovery_conflict");
+
+    return {
+
+      ok:true,
+
+      review:true,
+
+      revisionMatches:
+        record.base_revision===native.revision
+
+    };
+
+  }catch(error){
+
+    if(review){
+
+      // Recover the previously verified native working
+      // model if reconstruction failed partway through.
+
+      const rt=lcPhase12RuntimeV2();
+
+      rt.hydrating=true;
+
+      let rolledBack=false;
+
+      try{
+
+        lcPhase12DurableReviewApplyV1(
+          review.nativePayload,
+          review.context
+        );
+
+        rolledBack=true;
+
+      }catch{
+
+        // Retain the recovery boundary on rollback failure.
+
+      }finally{
+
+        rt.hydrating=false;
+
+      }
+
+      if(rolledBack){
+
+        window.LC_PHASE12_DURABLE_REVIEW_V1=null;
+
+        window.LC_PHASE12_STARTUP_RECOVERY_V1=null;
+
+        lcPhase12DurableReviewUnlockUiV1(
+          review.uiState
+        );
+
+      }else{
+
+        const panel=lcPhase12DurableReviewPanelV1();
+
+        review.uiState=
+          lcPhase12DurableReviewLockUiV1(panel);
+
+        lcPhase12DurableReviewMessageV1(
+          panel,
+          "Recovery protected. Reload the Editor for review."
+        );
+
+      }
+
+    }
+
+    return {
+
+      ok:false,
+
+      reason:String(error?.message || error)
+
+    };
+
+  }finally{
+
+    if(transition){
+
+      lcPhase12EndTransitionV2(transition);
+
+    }
+
+  }
+
+}
+
+async function lcPhase12DurableReviewReturnV1(reconcile=false,selectedReview=null){
+
+  const review=lcPhase12DurableReviewStateV1();
+
+  if(!review || !review.ready || (reconcile && selectedReview!==review)){
+
+    return {
+
+      ok:false,
+
+      reason:"recovery_review_unavailable"
+
+    };
+
+  }
+
+  const transition=lcPhase12BeginTransitionV2(
+    reconcile ? "durable_recovery_reconcile" : "durable_recovery_return"
+  );
+
+  if(!transition){
+
+    return {
+
+      ok:false,
+
+      reason:"recovery_return_blocked"
+
+    };
+
+  }
+
+  const rt=lcPhase12RuntimeV2();
+
+  try{
+
+    if(!lcPhase12SameLifecycleV2(
+      review.context,
+      lcPhase12ReadLifecycleV2()
+    )){
+
+      throw new Error(
+        "Recovery return identity changed"
+      );
+
+    }
+
+    const latest=await lcPhase12C4ReadNativeV1(review);
+    if(!lcPhase12SameLifecycleV2(review.context,lcPhase12ReadLifecycleV2()) ||
+       lcPhase12DurableReviewStateV1()!==review){
+      throw new Error("Recovery return identity changed");
+    }
+    let proof=null;
+    if(reconcile){
+      const stored=await lcPhase12DurableStoreV1().read(review.context,review.record.writer_id);
+      if(!lcPhase12DurableEqualV1(stored,review.record))
+        throw new Error("Selected recovery generation changed");
+      proof=await lcPhase12C5LookupV1((url,init)=>window.fetch(url,init),stored);
+      const rechecked=await lcPhase12DurableStoreV1().read(review.context,stored.writer_id);
+      if(!proof || proof.revision!==latest.receipt.revision ||
+         !lcPhase12RecoveryEqualV1(stored.payload,latest.payload) ||
+         lcPhase12DurableReviewStateV1()!==review ||
+         !lcPhase12SameLifecycleV2(review.context,lcPhase12ReadLifecycleV2()) ||
+         !lcPhase12DurableEqualV1(stored,rechecked))
+        throw new Error("Exact current commit receipt unavailable; recovery remains protected");
+    }
+    rt.hydrating=true;
+
+    lcPhase12DurableReviewApplyV1(latest.payload,review.context);
+    const state=rt.api?.inspect();
+    if(state?.revision!==latest.receipt.revision || state?.conflict ||
+       !state?.confirmed || !rt.api?.reviewBaseline()){
+      // The old binding must be released while the recovery lock still holds.
+      // Native restore baseline is seeded using the existing strict contract.
+      if(rt.api?.unbind()?.ok!==true ||
+         rt.api?.bindCurrent()?.ok!==true){
+        throw new Error("Latest native binding unavailable");
+      }
+      window.LC_PHASE12_RESTORE_BASELINE=lcPhase12DurableCopyV1(latest);
+      if(rt.api.seedRestored()?.ok!==true){
+        throw new Error("Latest native baseline could not be confirmed");
+      }
+    }
+    const confirmed=rt.api?.inspect();
+    if(!confirmed?.confirmed || confirmed.pending || confirmed.saving ||
+       confirmed.conflict || confirmed.revision!==latest.receipt.revision){
+      throw new Error("Latest native revision is not confirmed");
+    }
+    let retired=false;
+    if(proof){
+      try{
+        const result=await lcPhase12DurableStoreV1().retire(review.record,proof,review.record.payload);
+        retired=result.retired===true && result.sequence===review.record.sequence &&
+          result.revision===proof.revision;
+      }catch{
+        // A newer checkpoint or unavailable local storage remains protected.
+      }
+    }
+    window.LC_PHASE12_DURABLE_REVIEW_V1=null;
+
+    window.LC_PHASE12_STARTUP_RECOVERY_V1=null;
+
+    lcPhase12DurableReviewUnlockUiV1(
+      review.uiState
+    );
+
+    rt.hydrating=false;
+
+    saveState();
+
+    lcSetAutosaveStatus(reconcile ? "saved" : "idle");
+
+    await lcPhase12DurableReviewOfferV1(
+      review.context
+    );
+    if(reconcile) lcPhase12C4FeedbackV1(retired
+      ? "Previously committed recovery verified. No duplicate save was sent."
+      : "Previously committed recovery verified. The local checkpoint remains protected.");
+
+    return {
+
+      ok:true,
+
+      checkpointRetained:!retired,
+      reconciled:!!proof,
+      revision:latest.receipt.revision
+
+    };
+
+  }catch(error){
+
+    lcPhase12C4FeedbackV1("Could not confirm the latest server version. Recovery remains protected. "+
+      String(error?.message || error));
+    lcSetAutosaveStatus("recovery_conflict");
+    return {
+
+      ok:false,
+
+      reason:String(error?.message || error)
+
+    };
+
+  }finally{
+
+    rt.hydrating=false;
+
+    lcPhase12EndTransitionV2(transition);
+
+  }
+
+}
+
+async function lcPhase12DurableReviewOfferV1(ctx){
+
+  const panel=lcPhase12DurableReviewPanelV1();
+
+  if(lcPhase12DurableReviewStateV1()){
+
+    return false;
+
+  }
+
+  panel.hidden=true;
+
+  panel.replaceChildren();
+
+  try{
+
+    const native=lcPhase12DurableReviewContextV1(ctx);
+
+    const records=await lcPhase12DurableStoreV1()
+      .list(ctx);
+
+    const current=lcPhase12DurableReviewContextV1(ctx);
+
+    if(
+      current.revision!==native.revision ||
+      !lcPhase12DurableEqualV1(
+        current.payload,native.payload
+      )
+    ){
+
+      return false;
+
+    }
+
+    if(!records.length){
+
+      return true;
+
+    }
+
+    lcPhase12DurableReviewMessageV1(
+      panel,
+      "Protected recovery work available"
+    );
+
+    for(const record of records){
+
+      lcPhase12DurableReviewValidateV1(
+        record,ctx
+      );
+
+      const label=
+        record.payload.documents.find(
+          item=>item.document_id===
+            record.payload.active_document_id
+        )?.title || "Recovered empty session";
+
+      const button=lcPhase12DurableReviewButtonV1(
+
+        panel,
+
+        "Review: "+label+
+          " ["+record.writer_id.slice(0,8)+"]",
+
+        async()=>{
+
+          const result=
+            await lcPhase12DurableReviewOpenV1(
+              ctx,
+              record.writer_id,
+              record
+            );
+
+          if(!result.ok){
+
+            const message=document.createElement("p");
+
+            message.textContent=result.reason;
+
+            panel.appendChild(message);
+
+          }
+
+        }
+
+      );
+
+      button.dataset.recoveryWriter=
+        record.writer_id;
+
+    }
+
+    return true;
+
+  }catch{
+
+    panel.hidden=true;
+
+    return false;
+
+  }
+
+}
+
+// Reuse actual native workspace restoration.
+// Recovery becomes selectable only after the existing
+// lifecycle and native revision checks have succeeded.
+
+(function(){
+
+  const nativeOpen=
+    window.LC_openWorkspaceFileInEditor;
+
+  if(typeof nativeOpen!=="function"){
+
+    throw new Error(
+      "Canonical workspace restore unavailable"
+    );
+
+  }
+
+  window.LC_openWorkspaceFileInEditor=
+    async function(workspaceId,sessionId){
+
+      if(lcPhase12DurableReviewStateV1()){
+
+        return {
+
+          ok:false,
+
+          reason:"durable_recovery_review_active"
+
+        };
+
+      }
+
+      const panel=document.getElementById(
+        "lcDurableRecoveryReviewPanel"
+      );
+
+      if(panel){
+
+        panel.hidden=true;
+
+        panel.replaceChildren();
+
+      }
+
+      const result=await nativeOpen.apply(
+        this,arguments
+      );
+
+      await lcPhase12DurableReviewOfferV1({
+
+        workspace_id:workspaceId,
+
+        session_id:sessionId
+
+      });
+
+      return result;
+
+    };
+
+})();
+
+// LC_PHASE12_C5_LOST_ACKNOWLEDGEMENT_V1_BEGIN
+function lcPhase12C5RequestV1(record){
+  lcPhase12DurableReviewValidateV1(record,record);
+  if(!Number.isSafeInteger(record.sequence)||record.sequence<=0||
+     typeof record.writer_id!=="string"||!/^[A-Za-z0-9_][A-Za-z0-9_-]{0,127}$/.test(record.writer_id)||
+     !(record.base_revision==="new"||/^r1-[0-9a-f]{64}$/.test(record.base_revision)))
+    throw new Error("Invalid checkpoint receipt identity");
+  return {
+    ...lcPhase12DurableCopyV1(record.payload),
+    expected_revision:record.base_revision,
+    checkpoint_writer_id:record.writer_id,
+    checkpoint_sequence:record.sequence
+  };
+}
+
+function lcPhase12C5ReceiptMatchesV1(receipt,record,lookup=false){
+  return receipt?.ok===true &&
+    lcPhase12SameLifecycleV2(receipt,record) &&
+    receipt.checkpoint_writer_id===record.writer_id &&
+    receipt.checkpoint_sequence===record.sequence &&
+    receipt.previous_revision===record.base_revision &&
+    /^r1-[0-9a-f]{64}$/.test(receipt.revision||"") &&
+    receipt.revision!==record.base_revision &&
+    typeof receipt.saved_at==="string" && Number.isFinite(Date.parse(receipt.saved_at)) &&
+    (!lookup||receipt.checkpoint_receipt_verified===true);
+}
+
+async function lcPhase12C5LookupV1(fetchImpl,record){
+  try{
+    const response=await fetchImpl("/api/workspace/autosave-receipt",{
+      method:"POST",cache:"no-store",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify(lcPhase12C5RequestV1(record))
+    });
+    if(!response?.ok)return null;
+    const receipt=await response.json();
+    return lcPhase12C5ReceiptMatchesV1(receipt,record,true)?receipt:null;
+  }catch{return null;}
+}
+
+async function lcPhase12C5NativeWriteV1(fetchImpl,url,init,record,uncertain){
+  const request=lcPhase12C5RequestV1(record);
+  const body=JSON.parse(init.body);
+  // Never associate a receipt with a different actual transmitted snapshot.
+  const stripped={...request};
+  delete stripped.checkpoint_writer_id;
+  delete stripped.checkpoint_sequence;
+  if(!lcPhase12DurableEqualV1(stripped,body))
+    throw new Error("Checkpoint transmission mismatch");
+  const key=JSON.stringify([record.workspace_id,record.session_id]);
+  const previous=uncertain.get(key);
+  const asResponse=receipt=>new Response(JSON.stringify(receipt),{
+    status:200,headers:{"Content-Type":"application/json"}
+  });
+
+  if(previous && previous.base_revision===record.base_revision &&
+     previous.writer_id===record.writer_id && previous.sequence===record.sequence &&
+     lcPhase12DurableEqualV1(previous,record)){
+    const proof=await lcPhase12C5LookupV1(fetchImpl,record);
+    if(proof){uncertain.delete(key);return asResponse(proof);}
+    // No proof: existing native CAS still governs any deliberate retry.
+    // It cannot overwrite a subsequently committed revision.
+  }
+  let response=null, failure=null;
+  try{
+    response=await fetchImpl(url,{...init,body:JSON.stringify(request)});
+    if(response?.ok){
+      const receipt=await response.clone().json();
+      if(lcPhase12C5ReceiptMatchesV1(receipt,record)){
+        uncertain.delete(key);
+        return response;
+      }
+      failure=new Error("Exact checkpoint receipt missing or invalid");
+    }
+  }catch(error){failure=error;}
+  uncertain.set(key,lcPhase12DurableCopyV1(record));
+  const proof=await lcPhase12C5LookupV1(fetchImpl,record);
+  if(proof){uncertain.delete(key);return asResponse(proof);}
+  // Without proof the existing transport must remain unconfirmed. Never
+  // turn a malformed 2xx response into acknowledgement.
+  if(failure)throw failure;
+  if(response && !response.ok)return response;
+  throw new Error("Autosave acknowledgement unavailable");
+}
+// LC_PHASE12_C5_LOST_ACKNOWLEDGEMENT_V1_END
+
+
+// LC_PHASE12_C4_SAFE_RECOVERY_RESOLUTION_BEGIN
+
+function lcPhase12C4ResolutionAuthorityV1(review){
+  const rt=lcPhase12RuntimeV2();
+  return !!review && review.ready===true &&
+    review===lcPhase12DurableReviewStateV1() &&
+    review.resolutionBlocked!==true &&
+    rt.operation?.operation==="durable_recovery_resolve" &&
+    lcPhase12SameLifecycleV2(review.context,lcPhase12ReadLifecycleV2()) &&
+    lcPhase12SameLifecycleV2(review.context,review.record) &&
+    lcPhase12SameLifecycleV2(review.context,review.record?.payload) &&
+    review.record.base_revision===review.nativeRevision &&
+    /^r1-[0-9a-f]{64}$/.test(review.nativeRevision || "");
+}
+
+function lcPhase12C4ResolutionEmptyV1(ctx){
+  const review=lcPhase12DurableReviewStateV1();
+  return lcPhase12C4ResolutionAuthorityV1(review) &&
+    lcPhase12SameLifecycleV2(ctx,review.context) &&
+    review.record.payload.documents.length===0 &&
+    review.record.payload.active_document_id==="" &&
+    review.record.payload.engine_state.reason==="after_document_removal";
+}
+
+function lcPhase12C4FeedbackV1(message){
+  const panel=lcPhase12DurableReviewPanelV1();
+  let note=document.getElementById("lcDurableRecoveryResolutionStatus");
+  if(!note){
+    note=document.createElement("p");
+    note.id="lcDurableRecoveryResolutionStatus";
+    note.setAttribute("role","status");
+    panel.appendChild(note);
+  }
+  note.textContent=message;
+  panel.hidden=false;
+}
+
+function lcPhase12C4BlockResolutionV1(review,message){
+  review.resolutionBlocked=true;
+  const button=document.getElementById("lcDurableRecoveryResolve");
+  if(button) button.disabled=true;
+  lcPhase12C4FeedbackV1(message);
+}
+
+async function lcPhase12C4ReadNativeV1(review){
+  const ctx=review.context;
+  const response=await fetch("/api/workspace/saved-session?"+
+    new URLSearchParams({workspace_id:ctx.workspace_id,session_id:ctx.session_id}),
+    {cache:"no-store"});
+  if(!response.ok) throw new Error("Current native revision unavailable");
+  const baseline=lcPhase12BuildRestoreBaselineV2(await response.json(),ctx);
+  if(!baseline.ok || !lcPhase12SameLifecycleV2(baseline.receipt,ctx) ||
+     lcPhase12DurableReviewStateV1()!==review ||
+     !lcPhase12SameLifecycleV2(ctx,lcPhase12ReadLifecycleV2())){
+    throw new Error("Latest native snapshot identity or validation failed");
+  }
+  return baseline;
+}
+
+function lcPhase12C4ReviewControlsV1(panel,review){
+  lcPhase12DurableReviewButtonV1(panel,
+    "Verify previously committed recovery (no save)",
+    ()=>lcPhase12DurableReviewReturnV1(true,review),
+    "lcDurableRecoveryReconcile");
+  if(review.record.base_revision===review.nativeRevision){
+    lcPhase12DurableReviewButtonV1(panel,
+      "Save recovered work and continue editing",
+      ()=>lcPhase12C4ResolveV1(review),
+      "lcDurableRecoveryResolve");
+  }
+  lcPhase12DurableReviewButtonV1(panel,
+    "Download protected recovery copy (JSON)",
+    ()=>lcPhase12C4ExportV1(review),
+    "lcDurableRecoveryExport");
+}
+
+async function lcPhase12C4ExportV1(review){
+  if(!review?.ready || lcPhase12DurableReviewStateV1()!==review ||
+     !lcPhase12SameLifecycleV2(review.context,lcPhase12ReadLifecycleV2())){
+    return {ok:false,reason:"stale_recovery_selection"};
+  }
+  const token=lcPhase12BeginTransitionV2("durable_recovery_export");
+  if(!token) return {ok:false,reason:"recovery_operation_busy"};
+  try{
+    const stored=await lcPhase12DurableStoreV1().read(review.context,review.record.writer_id);
+    if(!lcPhase12DurableEqualV1(stored,review.record) ||
+       lcPhase12DurableReviewStateV1()!==review ||
+       !lcPhase12SameLifecycleV2(review.context,lcPhase12ReadLifecycleV2())){
+      throw new Error("Recovery checkpoint changed; reopen the recovery list");
+    }
+    lcPhase12DurableReviewValidateV1(stored,review.context);
+    const blob=new Blob([JSON.stringify(stored,null,2)+"\n"],{type:"application/json"});
+    const url=URL.createObjectURL(blob);
+    const link=document.createElement("a");
+    try{
+      link.href=url;
+      link.download="LinkCraftor-recovery-"+stored.workspace_id+"-"+stored.session_id+
+        "-"+stored.writer_id+"-"+stored.sequence+".json";
+      document.body.appendChild(link);
+      link.click();
+    }finally{
+      link.remove();
+      setTimeout(()=>URL.revokeObjectURL(url),30000);
+    }
+    lcPhase12C4FeedbackV1("Recovery download requested. The original checkpoint remains protected.");
+    return {ok:true,checkpointRetained:true};
+  }catch(error){
+    lcPhase12C4FeedbackV1(String(error?.message || error));
+    return {ok:false,reason:String(error?.message || error)};
+  }finally{
+    lcPhase12EndTransitionV2(token);
+  }
+}
+
+async function lcPhase12C4ResolveV1(review){
+  if(!review?.ready || lcPhase12DurableReviewStateV1()!==review ||
+     review.resolutionBlocked || review.record.base_revision!==review.nativeRevision ||
+     !lcPhase12SameLifecycleV2(review.context,lcPhase12ReadLifecycleV2())){
+    return {ok:false,reason:"recovery_resolution_unavailable"};
+  }
+  const token=lcPhase12BeginTransitionV2("durable_recovery_resolve");
+  if(!token) return {ok:false,reason:"recovery_operation_busy"};
+  const rt=lcPhase12RuntimeV2();
+  const ctx=review.context;
+  let attempted=false;
+  try{
+    const current=await lcPhase12C4ReadNativeV1(review);
+    if(current.receipt.revision!==review.nativeRevision ||
+       !lcPhase12RecoveryEqualV1(current.payload,review.nativePayload)){
+      lcPhase12C4BlockResolutionV1(review,
+        "The server version changed. Neither version was overwritten. Download the recovered copy or return to the latest server version.");
+      return {ok:false,reason:"native_revision_changed"};
+    }
+
+    const stored=await lcPhase12DurableStoreV1().read(ctx,review.record.writer_id);
+    if(!lcPhase12C4ResolutionAuthorityV1(review) ||
+       !lcPhase12DurableEqualV1(stored,review.record)){
+      lcPhase12C4BlockResolutionV1(review,
+        "The selected checkpoint changed. Return to the server version and reopen recovery.");
+      return {ok:false,reason:"checkpoint_changed"};
+    }
+    lcPhase12DurableReviewValidateV1(stored,ctx);
+    const baseline=rt.api?.reviewBaseline();
+    if(!baseline || baseline.revision!==review.nativeRevision ||
+       !lcPhase12SameLifecycleV2(baseline.context,ctx) ||
+       !lcPhase12RecoveryEqualV1(baseline.payload,review.nativePayload)){
+      throw new Error("Confirmed native baseline changed");
+    }
+    const capture=lcPhase12CaptureSessionV2("durable_review_resolution",ctx);
+    if(!lcPhase12RecoveryEqualV1(capture,stored.payload)){
+      throw new Error("Recovered working snapshot changed during review");
+    }
+    if(lcPhase12RecoveryEqualV1(stored.payload,current.payload)){
+      // Identical content is not a new native write. Do not infer a receipt
+      // or retire an old checkpoint based only on a content match (C5).
+      window.LC_PHASE12_DURABLE_REVIEW_V1=null;
+      window.LC_PHASE12_STARTUP_RECOVERY_V1=null;
+      lcPhase12DurableReviewUnlockUiV1(review.uiState);
+      saveState();
+      lcSetAutosaveStatus("idle");
+      await lcPhase12DurableReviewOfferV1(ctx);
+      lcPhase12C4FeedbackV1("Recovered content already matches the server version. Editing is available; the checkpoint was retained.");
+      return {ok:true,saved:false,checkpointRetained:true};
+    }
+
+    if(!window.confirm(stored.payload.documents.length===0
+      ? "Save the recovered empty document collection? This intentionally replaces the matching server collection."
+      : "Save this recovered version over the matching server revision and continue editing?")){
+      return {ok:false,reason:"recovery_resolution_cancelled"};
+    }
+
+    // Confirmation may stay open while another browser writer changes
+    // IndexedDB. Re-read after consent, immediately before native dispatch.
+    const selected=await lcPhase12DurableStoreV1().read(ctx,stored.writer_id);
+    if(!lcPhase12C4ResolutionAuthorityV1(review) ||
+       !lcPhase12DurableEqualV1(selected,stored)){
+      lcPhase12C4BlockResolutionV1(review,
+        "The selected checkpoint changed during confirmation. Return and reopen recovery.");
+      return {ok:false,reason:"checkpoint_changed"};
+    }
+    if(!lcPhase12RecoveryEqualV1(
+       lcPhase12CaptureSessionV2("durable_review_resolution",ctx),stored.payload)){
+      throw new Error("Recovered working snapshot changed before save");
+    }
+
+    attempted=true;
+    lcPhase12C4FeedbackV1("Saving recovered work. The checkpoint remains protected until acknowledgement.");
+    const receipt=await rt.api.resolveRecovery(review);
+    const state=rt.api.inspect();
+    if(!lcPhase12C4ResolutionAuthorityV1(review) ||
+       state.confirmed!==true || state.pending || state.saving || state.conflict ||
+       state.revision!==receipt.revision ||
+       receipt.previous_revision!==stored.base_revision){
+      throw new Error("Recovery save confirmation unavailable");
+    }
+
+    let retired=false;
+    try{
+      const retirement=await lcPhase12DurableStoreV1().retire(stored,receipt,stored.payload);
+      retired=retirement.retired===true && retirement.sequence===stored.sequence &&
+        retirement.revision===receipt.revision;
+    }catch{
+      // A newer generation, unavailable store, or failed transaction must
+      // remain protected. The confirmed native save is still valid.
+    }
+    if(!lcPhase12C4ResolutionAuthorityV1(review)){
+      throw new Error("Recovery context changed after acknowledgement");
+    }
+    window.LC_PHASE12_DURABLE_REVIEW_V1=null;
+    window.LC_PHASE12_STARTUP_RECOVERY_V1=null;
+    lcPhase12DurableReviewUnlockUiV1(review.uiState);
+    rt.captureFailed=false;
+    saveState();
+    lcSetAutosaveStatus("saved");
+    await lcPhase12DurableReviewOfferV1(ctx);
+    lcPhase12C4FeedbackV1(retired
+      ? "Recovered work saved. Editing is available."
+      : "Recovered work saved. The local checkpoint was retained because retirement could not be confirmed.");
+    return {ok:true,saved:true,revision:receipt.revision,checkpointRetained:!retired};
+  }catch(error){
+    if(attempted){
+      lcPhase12C4BlockResolutionV1(review,
+        "Recovery save was not fully confirmed. The checkpoint remains protected. Do not retry blindly; return to the latest server version or download the recovery copy.");
+    }else{
+      lcPhase12C4FeedbackV1("Recovery could not be resolved: "+String(error?.message || error));
+    }
+    lcSetAutosaveStatus("recovery_conflict");
+    return {ok:false,reason:String(error?.message || error)};
+  }finally{
+    lcPhase12EndTransitionV2(token);
+  }
+}
+
+// LC_PHASE12_C4_SAFE_RECOVERY_RESOLUTION_END
+
+// LC_PHASE12_DURABLE_RECOVERY_REVIEW_V1_END
+
+
+
+
+
+// LC_PHASE12_DURABLE_STARTUP_HANDOFF_V1_BEGIN
+
+async function lcPhase12DurableStartupHandoffV1(
+  target, verifiedBaseline, recovery, working, native
+){
+
+  const diagnostic={
+
+    context:{...target},
+
+    status:"blocked",
+
+    reason:"unverified",
+
+    matchingWriters:0
+
+  };
+
+  window.LC_PHASE12_DURABLE_HANDOFF_DIAGNOSTICS_V1=
+    diagnostic;
+
+  function reject(reason){
+
+    diagnostic.reason=reason;
+
+    return false;
+
+  }
+
+  try{
+
+    if(
+      !recovery ||
+      recovery.loading ||
+      recovery.dirty ||
+      recovery.durableReview ||
+      !working ||
+      !native ||
+      !verifiedBaseline?.ok ||
+      !lcPhase12SameLifecycleV2(
+        target,recovery.context
+      ) ||
+      !lcPhase12SameLifecycleV2(
+        target,verifiedBaseline.payload
+      ) ||
+      !lcPhase12SameLifecycleV2(
+        target,verifiedBaseline.receipt
+      ) ||
+      !/^r1-[0-9a-f]{64}$/.test(
+        verifiedBaseline.receipt.revision || ""
+      )
+    ){
+
+      return reject("invalid_handoff_context");
+
+    }
+
+    const originalRaw=recovery.raw;
+
+    const key=lcPhase12RecoveryKeyV2(target);
+
+    if(localStorage.getItem(key)!==originalRaw){
+
+      return reject("legacy_cache_changed");
+
+    }
+
+    // Protect both the currently displayed document state
+    // and the original browser-local recovery snapshot.
+
+    const requiredViews=[working];
+
+    if(originalRaw!==null){
+
+      const cached=JSON.parse(originalRaw);
+
+      if(!lcPhase12ValidateRecoveryV2(
+        cached,target
+      )){
+
+        return reject("invalid_legacy_cache");
+
+      }
+
+      const cachedView=
+        lcPhase12RecoveryDocumentViewV1(
+          cached.docs,cached.currentIndex
+        );
+
+      if(!cachedView){
+
+        return reject("invalid_legacy_document_view");
+
+      }
+
+      requiredViews.push(cachedView);
+
+    }
+
+    const store=lcPhase12DurableStoreV1();
+
+    const records=await store.list(target);
+
+    diagnostic.scopedCheckpointCount=
+      records.length;
+
+    const verified=[];
+
+    for(const record of records){
+
+      try{
+
+        const cached=
+          lcPhase12DurableReviewValidateV1(
+            record,target
+          );
+
+        const view=
+          lcPhase12RecoveryDocumentViewV1(
+            cached.docs,cached.currentIndex
+          );
+
+        if(!view) continue;
+
+        if(
+          !lcPhase12SameLifecycleV2(
+            record.payload,target
+          ) ||
+          !lcPhase12DurableEqualV1(
+            view.documents,
+            record.payload.documents
+          ) ||
+          view.active_document_id!==
+            record.payload.active_document_id
+        ){
+
+          continue;
+
+        }
+
+        verified.push({record,view});
+
+      }catch{
+
+        // Invalid records never authorize replacement.
+
+      }
+
+    }
+
+    const selected=new Map();
+
+    for(const view of requiredViews){
+
+      // A local snapshot identical to the verified
+      // native snapshot already exists on the backend.
+
+      if(lcPhase12DurableEqualV1(view,native)){
+
+        continue;
+
+      }
+
+      // Any divergent local snapshot must exist in
+      // complete, committed durable recovery storage.
+
+      const match=verified.find(
+
+        item=>lcPhase12DurableEqualV1(
+          item.view,view
+        )
+
+      );
+
+      if(!match){
+
+        return reject(
+          "divergent_local_snapshot_not_protected"
+        );
+
+      }
+
+      selected.set(
+        match.record.writer_id,
+        match.record
+      );
+
+    }
+
+    if(!selected.size){
+
+      return reject(
+        "no_durable_handoff_required_or_proven"
+      );
+
+    }
+
+    // Re-read each required checkpoint and verify
+    // that it has not changed during discovery.
+
+    for(const record of selected.values()){
+
+      const retained=await store.read(
+        target,record.writer_id
+      );
+
+      if(!lcPhase12DurableEqualV1(
+        retained,record
+      )){
+
+        return reject("durable_checkpoint_changed");
+
+      }
+
+    }
+
+    // Recheck existing startup protection after every
+    // asynchronous storage operation.
+
+    lcPhase12RecoveryPreflightV1(target);
+
+    if(
+      lcPhase12StartupRecoveryV1()!==recovery ||
+      recovery.raw!==originalRaw ||
+      localStorage.getItem(key)!==originalRaw
+    ){
+
+      return reject("startup_recovery_changed");
+
+    }
+
+    const currentWorking=
+      lcPhase12RecoveryDocumentViewV1(
+        window.LC_getDocsSnapshot(),
+        window.LC_getCurrentDocIndex()
+      );
+
+    if(!lcPhase12DurableEqualV1(
+      working,currentWorking
+    )){
+
+      return reject("working_documents_changed");
+
+    }
+
+    // No recovered content obtains server-save authority.
+    // No checkpoint is deleted or retired here.
+
+    diagnostic.status="preserved";
+
+    diagnostic.reason="verified_durable_handoff";
+
+    diagnostic.matchingWriters=selected.size;
+
+    diagnostic.nativeRevision=
+      verifiedBaseline.receipt.revision;
+
+    return true;
+
+  }catch(error){
+
+    return reject(
+      String(error?.message || error)
+    );
+
+  }
+
+}
+
+// LC_PHASE12_DURABLE_STARTUP_HANDOFF_V1_END
+
+
+
+function lcPhase12DurableReviewEmptyProofV1(ctx){
+
+  try{
+
+    const proof=lcPhase12RuntimeV2()
+      .api?.reviewBaseline();
+
+    return (
+
+      !!proof &&
+
+      lcPhase12SameLifecycleV2(
+        ctx,proof.context
+      ) &&
+
+      Array.isArray(proof.payload.documents) &&
+
+      proof.payload.documents.length===0 &&
+
+      proof.payload.active_document_id==="" &&
+
+      window.LC_getDocsSnapshot().length===0 &&
+
+      window.LC_getCurrentDocIndex()===-1 &&
+
+      window.LC_ACTIVE_DOC_ID===""
+
+    );
+
+  }catch{
+
+    return false;
+
+  }
+
+}
+

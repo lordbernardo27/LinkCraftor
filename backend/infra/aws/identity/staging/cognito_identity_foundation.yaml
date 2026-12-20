@@ -52,7 +52,7 @@ Resources:
           - email
 
       AdminCreateUserConfig:
-        AllowAdminCreateUserOnly: false
+        AllowAdminCreateUserOnly: true
 
       EmailConfiguration:
         EmailSendingAccount: COGNITO_DEFAULT
@@ -66,3 +66,34 @@ Resources:
         ManagedBy: CloudFormation
         SecurityDomain: identity-access-account-security
         DataClassification: security-critical
+
+  StagingWebClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: linkcraftor-staging-web
+      UserPoolId: !Ref StagingUserPool
+      GenerateSecret: false
+      ExplicitAuthFlows: [ALLOW_USER_AUTH]
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows: [code]
+      AllowedOAuthScopes: [openid, email, profile]
+      CallbackURLs:
+        - 'https://staging.linkcraftor.com/auth/callback'
+      LogoutURLs:
+        - 'https://staging.linkcraftor.com/'
+      SupportedIdentityProviders: [COGNITO]
+      PreventUserExistenceErrors: ENABLED
+      EnableTokenRevocation: true
+      AuthSessionValidity: 5
+      AccessTokenValidity: 15
+      IdTokenValidity: 15
+      RefreshTokenValidity: 1
+      TokenValidityUnits:
+        AccessToken: minutes
+        IdToken: minutes
+        RefreshToken: days
+      RefreshTokenRotation:
+        Feature: ENABLED
+        RetryGracePeriodSeconds: 10
+      ReadAttributes: [email, email_verified, name]
+      WriteAttributes: [email, name]

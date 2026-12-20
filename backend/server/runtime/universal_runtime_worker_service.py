@@ -470,6 +470,34 @@ class UniversalRuntimeWorkerService:
 
 
 
+    # LC_C11_RECOVERY_OBSERVER_V1
+    def _observe_runtime_failure(self, *, result=None, error=None) -> None:
+        """Route verified evidence without executing recovery."""
+        provider = getattr(self, "recovery_evidence_provider", None)
+        sink = getattr(self, "recovery_decision_sink", None)
+        if provider is None:
+            return
+        try:
+            from backend.server.runtime.reliability.recovery_coordination import (
+                RecoveryCoordinationEvidence,
+                coordinate_recovery,
+            )
+            evidence = provider(result=result, error=error)
+            if type(evidence) is not RecoveryCoordinationEvidence:
+                raise TypeError("Canonical recovery evidence required.")
+            decision = coordinate_recovery(evidence)
+            self.last_recovery_decision = decision
+            self.last_recovery_error = None
+            if sink is not None:
+                if not callable(sink):
+                    raise TypeError("Recovery sink must be callable.")
+                sink(decision)
+        except Exception as exc:
+            self.last_recovery_error = (
+                "c11_recovery_observation_failure:"
+                + type(exc).__name__
+            )
+
     async def _poll_loop(self) -> None:
         """Use the existing worker and queue-claim authorization."""
         while not self._stop_event.is_set():
@@ -510,6 +538,7 @@ class UniversalRuntimeWorkerService:
                     self._emit_c09_result_metrics(result)
 
                     if result.get("worker_status") == "FAILED":
+                        self._observe_runtime_failure(result=result)
                         self.last_error = (
                             "Canonical worker reported FAILED for "
                             + str(result.get("job_id"))
@@ -525,6 +554,7 @@ class UniversalRuntimeWorkerService:
                     pass
 
             except Exception as exc:
+                self._observe_runtime_failure(error=exc)
                 self.last_error = (
                     f"{type(exc).__name__}: {exc}"
                 )

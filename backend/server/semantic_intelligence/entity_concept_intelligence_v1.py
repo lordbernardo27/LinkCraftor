@@ -854,11 +854,113 @@ def validate_entity_concept_intake_v1(
     if (
         not isinstance(final_orientation, Mapping)
         or final_orientation.get("status")
-        != "FINAL_ORIENTATION_RECONCILED"
-        or final_orientation.get("topic_reconciled") is not True
+        != "FINAL_INTERPRETATION_DEFERRED"
+        or final_orientation.get("topic_reconciled") is not False
+        or final_orientation.get("primary_topic_confirmed") is not False
+        or final_orientation.get("final_primary_topic") is not None
+        or final_orientation.get("interpretation_status")
+        != "DEFERRED_TO_INTELLIGENCE_LAYERS"
+        or final_orientation.get("semantic_understanding_completed")
+        is not False
+        or runtime_reader_result.get("semantic_understanding_completed")
+        is not False
     ):
         raise EntityConceptIntelligenceError(
-            "Final domain/topic orientation is not reconciled."
+            "Reader interpretation responsibility is invalid."
+        )
+
+    reading_evidence = runtime_reader_result.get(
+        "article_linguistic_evidence"
+    )
+
+    if (
+        not isinstance(reading_evidence, Mapping)
+        or reading_evidence.get("schema_version")
+        != "semantic_article_linguistic_evidence_v2"
+        or reading_evidence.get("status")
+        != "READING_EVIDENCE_PREPARED"
+    ):
+        raise EntityConceptIntelligenceError(
+            "Qualified reader linguistic evidence is required."
+        )
+
+    for field in (
+        "reading_units",
+        "linguistic_units",
+        "named_entity_observations",
+        "qualified_expression_evidence",
+        "grammatical_relationship_evidence",
+    ):
+        if not isinstance(reading_evidence.get(field), list):
+            raise EntityConceptIntelligenceError(
+                "Invalid reader evidence collection: " + field
+            )
+
+    if (
+        not reading_evidence["reading_units"]
+        or not reading_evidence["linguistic_units"]
+        or not isinstance(
+            reading_evidence.get("candidate_concept_evidence"),
+            Mapping,
+        )
+    ):
+        raise EntityConceptIntelligenceError(
+            "Reader evidence collections are incomplete."
+        )
+
+    unit_ids = [
+        item.get("unit_id")
+        for item in reading_evidence["reading_units"]
+        if isinstance(item, Mapping)
+    ]
+
+    parsed_ids = [
+        item.get("unit_id")
+        for item in reading_evidence["linguistic_units"]
+        if isinstance(item, Mapping)
+    ]
+
+    if (
+        len(unit_ids) != len(reading_evidence["reading_units"])
+        or len(parsed_ids) != len(reading_evidence["linguistic_units"])
+        or unit_ids != parsed_ids
+        or len(set(unit_ids)) != len(unit_ids)
+        or any(
+            not isinstance(uid, str) or not uid.strip()
+            for uid in unit_ids
+        )
+    ):
+        raise EntityConceptIntelligenceError(
+            "Reader linguistic unit coverage is invalid."
+        )
+
+    for source_unit, parsed_unit in zip(
+        reading_evidence["reading_units"],
+        reading_evidence["linguistic_units"],
+    ):
+        if any(
+            source_unit.get(field) != parsed_unit.get(field)
+            for field in ("text", "region", "section_id")
+        ):
+            raise EntityConceptIntelligenceError(
+                "Reader linguistic source identity mismatch."
+            )
+
+    handoff = reading_evidence.get("intelligence_handoff")
+
+    if (
+        not isinstance(handoff, Mapping)
+        or handoff.get("next_stage")
+        != "entity_and_concept_intelligence"
+        or handoff.get("semantic_understanding_completed")
+        is not False
+        or handoff.get("semantic_relationships_validated")
+        is not False
+        or handoff.get("semantic_memory_written") is not False
+        or handoff.get("downstream_execution_started") is not False
+    ):
+        raise EntityConceptIntelligenceError(
+            "Reader evidence handoff boundaries are invalid."
         )
 
     article = semantic_reading_model.get("article")
@@ -867,6 +969,29 @@ def validate_entity_concept_intake_v1(
         raise EntityConceptIntelligenceError(
             "Semantic Reading Model article identity is missing."
         )
+
+    # A physical body identity is independently present in the native handoff.
+    if "canonical_source_offsets" in semantic_reading_model:
+        if (
+            semantic_reading_model["canonical_source_offsets"].get("body_sha256")
+            != runtime_reader_result.get("content_hash")
+        ):
+            raise EntityConceptIntelligenceError("Canonical offset body identity mismatch.")
+
+    # Shared, read-only provenance validation before intelligence execution.
+    from backend.server.semantic_intelligence.article_linguistic_evidence_v2 import (
+        validate_article_linguistic_evidence_v2,
+    )
+    try:
+        validate_article_linguistic_evidence_v2(
+            title=(article.get("title").strip()
+                   if "canonical_source_offsets" in semantic_reading_model
+                   else article.get("title")),
+            semantic_reading_model=semantic_reading_model,
+            evidence=reading_evidence,
+        )
+    except (ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise EntityConceptIntelligenceError(str(exc)) from exc
 
     article_id = article.get("article_id")
 

@@ -80,6 +80,8 @@ class AutosavePayload(BaseModel):
     engine_state: Dict[str, Any] = Field(default_factory=dict)
     decisions: List[Dict[str, Any]] = Field(default_factory=list)
     expected_revision: str | None = None
+    checkpoint_writer_id: str | None = None
+    checkpoint_sequence: int | None = Field(default=None, strict=True)
 
 
     # LC_PHASE12_DOCUMENT_INTEGRITY_V1_BEGIN
@@ -799,7 +801,7 @@ def _lc_revision_read_marker(root):
         )
 
 
-def _lc_revision_write_marker(root, state, nonce):
+def _lc_revision_write_marker(root, state, nonce, checkpoint_receipt=None):
 
     root.mkdir(parents=True, exist_ok=True)
 
@@ -823,7 +825,8 @@ def _lc_revision_write_marker(root, state, nonce):
             _lc_revision_json.dump(
                 {
                     "state":state,
-                    "nonce":nonce
+                    "nonce":nonce,
+                    **({"checkpoint_receipt":checkpoint_receipt} if checkpoint_receipt is not None else {})
                 },
                 handle
             )
@@ -947,6 +950,86 @@ def _lc_revision_current(root, ws, sid):
     )
 
 
+# LC_PHASE12_C5_COMMIT_RECEIPT_V1_BEGIN
+def _lc_c5_checkpoint_identity(payload):
+    writer = payload.checkpoint_writer_id
+    sequence = payload.checkpoint_sequence
+    if writer is None and sequence is None:
+        return None
+    if (
+        not isinstance(writer, str)
+        or not _lc_revision_re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,127}", writer)
+        or writer.lower() in {"default", "null", "undefined", "autosave_fallback_session"}
+        or not isinstance(sequence, int)
+        or isinstance(sequence, bool)
+        or not 0 < sequence <= 9007199254740991
+    ):
+        raise HTTPException(status_code=400, detail={"code": "invalid_checkpoint_identity"})
+    return {"checkpoint_writer_id": writer, "checkpoint_sequence": sequence}
+
+
+def _lc_c5_request_digest(payload):
+    # Hash the validated canonical native request, including ALL storage
+    # fields, expected revision and the exact checkpoint writer/generation.
+    try:
+        raw = _lc_revision_json.dumps(
+            payload.model_dump(mode="json"),
+            sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+        ).encode("utf-8")
+        return _lc_revision_hashlib.sha256(raw).hexdigest()
+    except (TypeError, ValueError) as error:
+        raise HTTPException(status_code=400, detail={"code": "invalid_checkpoint_request"}) from error
+
+
+@router.post("/autosave-receipt")
+def verify_autosave_checkpoint_receipt(payload: AutosavePayload) -> Dict[str, Any]:
+    """Read-only verification of the latest exact committed checkpoint.
+    
+    Equal content, a newer revision, or an old receipt alone is insufficient.
+    This route never initiates a save or transaction recovery.
+    """
+    ws, sid = _lc_revision_identity(payload.workspace_id, payload.session_id)
+    identity = _lc_c5_checkpoint_identity(payload)
+    expected = payload.expected_revision
+    if identity is None or not isinstance(expected, str) or (
+        expected != "new" and not _lc_revision_re.fullmatch(r"r1-[0-9a-f]{64}", expected)
+    ):
+        raise HTTPException(status_code=400, detail={"code": "checkpoint_proof_required"})
+    requested = _lc_c5_request_digest(payload)
+    root = _lc_revision_root(ws, sid)
+    if not root.is_dir():
+        raise HTTPException(status_code=404, detail={"code": "checkpoint_receipt_unavailable"})
+    with _lc_revision_lock(root):
+        # An unremoved undo journal is not a committed transaction.
+        if _lc_tx_journal_v1(root).exists() or _lc_tx_journal_v1(root).is_symlink():
+            raise HTTPException(status_code=503, detail={"code": "checkpoint_commit_unconfirmed"})
+        actual = _lc_revision_current(root, ws, sid)
+        marker = _lc_revision_read_marker(root)
+        proof = marker.get("checkpoint_receipt") if isinstance(marker, dict) else None
+        receipt = proof.get("receipt") if isinstance(proof, dict) else None
+        if (
+            not isinstance(proof, dict) or proof.get("version") != 1
+            or proof.get("request_sha256") != requested
+            or not isinstance(receipt, dict)
+            or receipt.get("ok") is not True
+            or receipt.get("workspace_id") != ws or receipt.get("session_id") != sid
+            or receipt.get("previous_revision") != expected
+            or receipt.get("revision") != actual or actual == expected
+            or receipt.get("checkpoint_writer_id") != identity["checkpoint_writer_id"]
+            or receipt.get("checkpoint_sequence") != identity["checkpoint_sequence"]
+            or not isinstance(receipt.get("saved_at"), str) or not receipt["saved_at"]
+            or receipt["saved_at"] != _lc_revision_json.loads(
+                (root / "manifest.json").read_text(encoding="utf-8-sig")
+            ).get("updated_at")
+        ):
+            raise HTTPException(status_code=404, detail={"code": "checkpoint_receipt_unavailable"})
+        # Receipt only; do not expose any unrelated writer or session state.
+        return {**receipt, "checkpoint_receipt_verified": True}
+
+
+# LC_PHASE12_C5_COMMIT_RECEIPT_V1_END
+
+
 @router.post("/autosave")
 def autosave_workspace_session(
     payload: AutosavePayload
@@ -983,6 +1066,8 @@ def autosave_workspace_session(
             }
         )
 
+    checkpoint = _lc_c5_checkpoint_identity(payload)
+    request_digest = _lc_c5_request_digest(payload) if checkpoint is not None else None
     root = _lc_revision_root(ws, sid)
 
     with _lc_revision_lock(root):
@@ -1040,17 +1125,34 @@ def autosave_workspace_session(
                 root, ws, sid, nonce
             )
 
-            _lc_revision_write_marker(
-                root,
-                "ready",
-                nonce
-            )
-
-            return {
+            receipt = {
                 **result,
                 "previous_revision":actual,
                 "revision":revision
             }
+            proof = None
+            if checkpoint is not None:
+                receipt.update(checkpoint)
+                proof = {
+                    "version": 1,
+                    "request_sha256": request_digest,
+                    "receipt": {
+                        key: receipt[key] for key in (
+                            "ok", "workspace_id", "session_id", "saved_at",
+                            "previous_revision", "revision",
+                            "checkpoint_writer_id", "checkpoint_sequence"
+                        )
+                    }
+                }
+            # The proof shares the existing transaction and undo-journal
+            # boundary. No separate commit or orphan receipt is possible.
+            _lc_revision_write_marker(
+                root,
+                "ready",
+                nonce,
+                proof
+            )
+            return receipt
 
 
 @router.get("/saved-session")
