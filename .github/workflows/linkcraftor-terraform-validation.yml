@@ -1,0 +1,49 @@
+name: LinkCraftor Terraform Validation
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'backend/infra/terraform/**'
+      - '.github/workflows/linkcraftor-terraform-validation.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: none
+
+concurrency:
+  group: terraform-validation-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Validate Terraform Configuration
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    permissions:
+      contents: read
+      id-token: none
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - name: Install Terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd
+        with:
+          terraform_version: '1.17.1'
+          terraform_wrapper: false
+
+      - name: Check Terraform formatting
+        run: terraform fmt -check -recursive backend/infra/terraform
+
+      - name: Initialize without remote backend
+        working-directory: backend/infra/terraform/environments/development
+        run: terraform init -backend=false -input=false -lockfile=readonly -no-color
+
+      - name: Validate Terraform configuration
+        working-directory: backend/infra/terraform/environments/development
+        run: terraform validate -no-color
