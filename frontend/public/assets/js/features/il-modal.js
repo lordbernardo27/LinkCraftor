@@ -403,9 +403,7 @@ for (const r of source.slice(0,12)){
       }
     }
 
-    const key = norm(ctx.state.getCurrentPhrase());
-    const set = ctx.state.LINKED_MAP.get(key);
-    if (set && set.has(u || t)) return false; // already linked to this target
+    if(ctx.isLinkApplied(ctx.state.getCurrentPhrase(),u)) return false;
     return true;
   }
 
@@ -436,26 +434,7 @@ for (const r of source.slice(0,12)){
       return span;
     }
 
-    // Otherwise, walk the viewer and replace the first boundary-matching text node
-    const walker = document.createTreeWalker(viewerEl, NodeFilter.SHOW_TEXT, null);
-    const rx = makeBoundaryRx(phrase);
-    while (walker.nextNode()){
-      const tn = walker.currentNode;
-      rx.lastIndex = 0;
-      const m = rx.exec(tn.nodeValue || "");
-      if (m){
-        const before   = tn.nodeValue.slice(0, m.index + (m[1] ? m[1].length : 0));
-        const coreText = m[2];
-        const after    = tn.nodeValue.slice(m.index + m[0].length);
-        const outer = document.createElement("span");
-        const final = document.createElement("span");
-        applyAttrs(final, coreText);
-        final.textContent = coreText;
-        outer.innerHTML = `${escapeHtml(before)}${final.outerHTML}${escapeHtml(after)}`;
-        tn.parentNode.replaceChild(outer, tn);
-        return outer.querySelector("span.lc-underlined");
-      }
-    }
+    // A detached suggestion never grants authority over another document.
     return null;
   }
 
@@ -611,7 +590,10 @@ for (const r of source.slice(0,12)){
   // Open / Close modal
   // ------------------------------------------------------------
 
+  let linkToken=null;
   async function openIL(phrase, markEl, forceMode){
+    linkToken=ctx.getLinkContext();
+    if(!markEl || !ctx.canCommitLink(linkToken,markEl)) return;
     // Remember what was clicked
     ctx.state.setCurrentMark(markEl || null);
     ctx.state.setCurrentPhrase(phrase || "");
@@ -801,6 +783,7 @@ try { markEl && markEl.setAttribute("data-orig-title", String(markEl.getAttribut
   }
 
   function closeIL(){
+    linkToken=null;
     if (ilModal) ilModal.style.display = "none";
     ctx.state.setCurrentMark(null);
     ctx.state.setCurrentPhrase("");
@@ -906,6 +889,8 @@ try { markEl && markEl.setAttribute("data-orig-title", String(markEl.getAttribut
   // Apply
   // ------------------------------------------------------------
   ilApply?.addEventListener("click", ()=>{
+    const currentMark=ctx.state.getCurrentMark();
+    if(!currentMark || !ctx.canCommitLink(linkToken,currentMark)){closeIL();return;}
     if (!validateILFieldsSilent()){
       if (ilToast){
         ilToast.textContent = IL_MODE === "external"
@@ -944,8 +929,10 @@ try { markEl && markEl.setAttribute("data-orig-title", String(markEl.getAttribut
       } else {
         // No safe resolver/imported match found.
         // Leave URL blank. Same-doc links must be manually selected, not auto-generated.
-        topicId = "";
-        kind = "";
+        const unchanged=url===String(currentMark.getAttribute("data-orig-url")||"").trim() &&
+          title===String(currentMark.getAttribute("data-orig-title")||"").trim();
+        topicId = unchanged ? String(currentMark.getAttribute("data-topic-id")||"") : "";
+        kind = unchanged ? String(currentMark.getAttribute("data-kind")||"internal") : "manual";
         url = url || "";
       }
     }
@@ -973,25 +960,11 @@ try {
   if (edited) decisionEventType = "LINK_SUGGESTION_EDITED";
 } catch {}
 
-// 🔁 Decision Intelligence (Layer 1.3): emit exactly ONE canonical eventType (silent)
-try {
-  if (typeof window !== "undefined" && typeof window.LC_registerLinkFeedback === "function") {
-    window.LC_registerLinkFeedback("accept", {
-      eventType: decisionEventType,
-      workspaceId: (window.LC_WORKSPACE_ID || "default"),
-      docId: (window.LC_ACTIVE_DOC_ID || "doc_demo_001"),
-      phraseText: phrase || "",
-      targetId:   topicId || "",
-      url:        (finalUrl || url || ""),
-      title:      (title || ""),
-      kind:       (kind || "internal")
-    });
-  }
-} catch (e) {
-  console.warn("[IL Modal] decision emit failed", e);
-}
-
-
+    // The single canonical decision boundary owns both persistence and feedback.
+    const recorded=ctx.onLinkCommitted(linkToken,decisionEventType,{
+      phrase,topicId,url:finalUrl||url,title,kind:kind||"internal"
+    },true);
+    if(!recorded){closeIL();return;}
 
     ctx.underlineLinkedPhrases();
     ctx.highlightBucketKeywords();
@@ -1019,7 +992,6 @@ try {
       console.warn("[IL Modal] failed to rebuild linked phrases list", e3);
     }
 
-    ctx.onLinkCommitted?.();
     closeIL();
   });
 
@@ -1073,7 +1045,8 @@ try {
     if (t.classList?.contains("kw-reject")) {
       e.preventDefault();
       const mark = t.closest("mark");
-      if (!mark) return;
+      const token=ctx.getLinkContext();
+      if(!mark || !ctx.canCommitLink(token,mark))return;
 
       const phrase = decodeURIComponent(mark.getAttribute("data-phrase") || "");
       const type =
@@ -1088,7 +1061,9 @@ try {
       const titleAttr = mark.getAttribute("data-title") || "";
 
       ctx.unwrapMark(mark);
-      ctx.rejectPhrase(phrase, type);
+      if(!ctx.onLinkCommitted(token,"LINK_SUGGESTION_REJECTED",{
+        phrase,topicId:targetId,url:urlAttr,title:titleAttr,kind:type
+      },false)) return;
       ctx.highlightBucketKeywords();
       ctx.rebuildEngineHighlightsPanel();
       ctx.updateHighlightBadge();
@@ -1099,24 +1074,6 @@ try {
         }
       }
 
-      // 🔁 Memory & Feedback Layer – record REJECT
-      try {
-        if (typeof window !== "undefined" && typeof window.LC_registerLinkFeedback === "function") {
-         window.LC_registerLinkFeedback("reject", {
-  eventType: "LINK_SUGGESTION_REJECTED",
-  workspaceId: (window.LC_WORKSPACE_ID || "ws_demo"),
-  docId: (window.LC_ACTIVE_DOC_ID || "doc_demo_001"),
-  phraseText: phrase || "",
-  targetId:   targetId || "",
-  url:        urlAttr || "",
-  title:      titleAttr || "",
-  kind:       type || "internal"
-});
-
-        }
-      } catch (e2) {
-        console.warn("[IL Modal] feedback reject failed", e2);
-      }
       return;
     }
 

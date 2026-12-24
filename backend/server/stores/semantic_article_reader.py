@@ -251,6 +251,7 @@ def read_semantic_article_v1(
     canonical_heading_by_char: Dict[int, Dict[str, Any]] = {}
     canonical_structure_used = False
     canonical_paragraph_by_char: Dict[int, str] = {}
+    canonical_headingless_by_char: Dict[int, Dict[str, Any]] = {}
 
     if isinstance(canonical_structure, dict):
         heading_map = canonical_structure.get("heading_map")
@@ -378,6 +379,60 @@ def read_semantic_article_v1(
                     canonical_heading_by_char
                 )
 
+                # Headingless website structures are equally authoritative.
+                # Require the complete ordered, fingerprinted block inventory
+                # and preserve canonical block types, never infer headings.
+                if not canonical_structure_used:
+                    kinds = {"p": "paragraph", "li": "list_item",
+                             "blockquote": "quote"}
+                    if (
+                        heading_map not in (None, [])
+                        or type(canonical_structure.get("heading_count")) is not int
+                        or canonical_structure["heading_count"] != 0
+                        or type(canonical_structure.get("block_count")) is not int
+                        or canonical_structure["block_count"] != len(canonical_blocks)
+                        or len(usable_blocks) != len(canonical_blocks)
+                    ):
+                        raise ValueError("Invalid headingless canonical website inventory.")
+                    word_total = 0
+                    seen_ids = set()
+                    for index, (block, line_record) in enumerate(
+                        zip(usable_blocks, nonempty_lines)
+                    ):
+                        text = block.get("text")
+                        kind = block.get("block_type")
+                        block_id = block.get("block_id")
+                        if (
+                            not isinstance(kind, str) or kind not in kinds
+                            or block.get("tag") != kind
+                            or not isinstance(block_id, str) or not block_id
+                            or block_id in seen_ids
+                            or type(block.get("block_index")) is not int
+                            or block["block_index"] != index
+                            or not isinstance(text, str) or not text.strip()
+                            or text != line_record["line"].strip()
+                            or block.get("text_sha256") != hashlib.sha256(
+                                text.encode("utf-8")
+                            ).hexdigest()
+                            or type(block.get("word_count")) is not int
+                            or block["word_count"] != len(text.split())
+                        ):
+                            raise ValueError("Invalid headingless canonical website block.")
+                        seen_ids.add(block_id)
+                        word_total += block["word_count"]
+                        canonical_headingless_by_char[line_record["start_char"]] = {
+                            "block_type": kinds[kind],
+                            "heading_level": None,
+                            "list_type": None,
+                            "text": text,
+                        }
+                    if (
+                        type(canonical_structure.get("content_word_count")) is not int
+                        or canonical_structure["content_word_count"] != word_total
+                    ):
+                        raise ValueError("Headingless canonical website word count mismatch.")
+                    canonical_structure_used = True
+
         # UDUC v1.2 explicitly describes paragraph-only documents.
         # Canonical status requires exact ordered, complete body correspondence.
         if (
@@ -488,6 +543,8 @@ def read_semantic_article_v1(
                 "list_type": None,
                 "text": canonical_heading["text"],
             }
+        elif item["start_char"] in canonical_headingless_by_char:
+            classified = canonical_headingless_by_char[item["start_char"]]
         elif item["start_char"] in canonical_paragraph_by_char:
             classified = {
                 "block_type": "paragraph",

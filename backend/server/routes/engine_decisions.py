@@ -95,8 +95,7 @@ def _read_recent_jsonl(limit: int) -> List[Dict[str, Any]]:
     return out
 
 def _safe_norm(s: Any) -> str:
-    # Note: this is not regex; kept as-is from your current file.
-    return str(s or "").lower().strip().replace("\s+", " ")
+    return " ".join(str(s or "").lower().split())
 
 def _make_feedback_key(phrase_text: str, payload: Dict[str, Any]) -> Optional[str]:
     pnorm = _safe_norm(phrase_text)
@@ -165,12 +164,14 @@ def get_aggregated_link_feedback(
 
         if et == "LINK_SUGGESTION_ACCEPTED":
             rec["accepts"] += 1
-            rec["lastOutcome"] = "accept"
-            rec["lastAt"] = ev.get("timestamp")
+            if rec["lastOutcome"] is None:
+                rec["lastOutcome"] = "accept"
+                rec["lastAt"] = ev.get("timestamp")
         else:
             rec["rejects"] += 1
-            rec["lastOutcome"] = "reject"
-            rec["lastAt"] = ev.get("timestamp")
+            if rec["lastOutcome"] is None:
+                rec["lastOutcome"] = "reject"
+                rec["lastAt"] = ev.get("timestamp")
 
     return results
 
@@ -250,18 +251,25 @@ def get_aggregated_warning_outcomes(
 
         if et == "WARNING_ACCEPTED_AND_FIXED":
             rec["accepted_and_fixed"] += 1
-            rec["lastOutcome"] = "accepted_and_fixed"
+            if rec["lastOutcome"] is None:
+                rec["lastOutcome"] = "accepted_and_fixed"
+                rec["lastAt"] = ev.get("timestamp")
         elif et == "WARNING_IGNORED":
             rec["ignored"] += 1
-            rec["lastOutcome"] = "ignored"
+            if rec["lastOutcome"] is None:
+                rec["lastOutcome"] = "ignored"
+                rec["lastAt"] = ev.get("timestamp")
         elif et == "WARNING_OVERRIDDEN":
             rec["overridden"] += 1
-            rec["lastOutcome"] = "overridden"
+            if rec["lastOutcome"] is None:
+                rec["lastOutcome"] = "overridden"
+                rec["lastAt"] = ev.get("timestamp")
         elif et == "WARNING_MARKED_FALSE_POSITIVE":
             rec["false_positive"] += 1
-            rec["lastOutcome"] = "false_positive"
+            if rec["lastOutcome"] is None:
+                rec["lastOutcome"] = "false_positive"
+                rec["lastAt"] = ev.get("timestamp")
 
-        rec["lastAt"] = ev.get("timestamp")
 
     return results
 
@@ -272,11 +280,12 @@ def get_aggregated_warning_outcomes(
 _FEEDBACK_CACHE: Dict[Tuple[str, Optional[str], int], Dict[str, Any]] = {}
 _FEEDBACK_CACHE_TTL_SECONDS = 10  # small TTL; auto-invalidates on file changes too
 
-def _decisions_mtime() -> int:
+def _decisions_mtime() -> Tuple[int, int]:
     try:
-        return int(os.path.getmtime(DECISIONS_PATH))
-    except Exception:
-        return 0
+        st = os.stat(DECISIONS_PATH)
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (0, 0)
 
 def get_aggregated_link_feedback_cached(
     workspaceId: str,

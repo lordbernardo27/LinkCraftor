@@ -15,7 +15,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import re
-import spacy
 from collections import Counter
 from typing import Any, Mapping
 
@@ -37,8 +36,6 @@ _STOPWORDS = {
 }
 
 
-_SPACY_MODEL = None
-
 _ENTITY_LABELS = {
     "PERSON",
     "ORG",
@@ -51,20 +48,6 @@ _ENTITY_LABELS = {
     "LAW",
     "LANGUAGE",
 }
-
-
-def _get_spacy_model():
-    global _SPACY_MODEL
-
-    if _SPACY_MODEL is None:
-        try:
-            _SPACY_MODEL = spacy.load("en_core_web_sm")
-        except Exception as exc:
-            raise EntityConceptIntelligenceError(
-                "Required spaCy model en_core_web_sm could not be loaded."
-            ) from exc
-
-    return _SPACY_MODEL
 
 
 ENTITY_CONCEPT_INTELLIGENCE_VERSION = (
@@ -178,192 +161,147 @@ def load_semantic_vocabularies_v1() -> dict[str, Any]:
 def detect_entity_concept_mentions_v1(
     runtime_reader_result: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Detect article-local entity and concept mentions with NLP evidence."""
-
-    intake = validate_entity_concept_intake_v1(
-        runtime_reader_result
-    )
-
+    """Derive article-local objects from qualified reader spans, never reparse."""
+    intake = validate_entity_concept_intake_v1(runtime_reader_result)
     model = runtime_reader_result["semantic_reading_model"]
+    evidence = runtime_reader_result["article_linguistic_evidence"]
+    if evidence["evidence_provenance"].get("absolute_canonical_offsets_certified") is not True:
+        raise EntityConceptIntelligenceError("Current canonical reader offsets are required for intelligence execution.")
+    from backend.server.semantic_intelligence.article_linguistic_evidence_v2 import (
+        resolve_canonical_linguistic_span_v1,
+    )
     vocabulary = load_semantic_vocabularies_v1()
-    nlp = _get_spacy_model()
+    units = {u["unit_id"]: u for u in evidence["linguistic_units"]}
+    blocks = {b["block_id"]: b for b in model["blocks"]}
+    mentions = {}
+    title_observations = {}
+    named_ranges = {}
 
-    mentions: list[dict[str, Any]] = []
+    def tokens(row):
+        u = units[row["unit_id"]]
+        return [t for t in u["tokens"]
+                if t["start_char"] >= row["start_char"] and t["end_char"] <= row["end_char"]
+                and t["pos"] not in {"SPACE", "PUNCT"}]
 
-    for block in model.get("blocks") or []:
-        if not isinstance(block, Mapping):
+    def canonical(ts, entity=False):
+        pieces = []
+        for t in ts:
+            if not entity and t["pos"] not in {"NOUN", "PROPN", "ADJ", "VERB", "NUM"}:
+                continue
+            # A participle modifying a noun expresses the observed modifier,
+            # not its infinitive action (integrated circuit, retained earning).
+            use_surface = entity or (t["tag"] in {"VBN", "VBG"} and t["dependency"] in {"amod", "compound"})
+            value = (t["text"] if use_surface else t["lemma"] or t["text"]).casefold()
+            if value.strip():
+                pieces.append(value)
+        return " ".join(pieces)
+
+    def emit(row, ts, normalized, kind, label=None, method=None):
+        if not normalized or normalized in _STOPWORDS:
+            return
+        uid, a, z = row["unit_id"], row["start_char"], row["end_char"]
+        # All coordinates resolved against certified source occurrences;
+        # metadata-only sources must never become fabricated body offsets.
+        intervals = resolve_canonical_linguistic_span_v1(evidence, uid, a, z)
+        exact_registry = vocabulary["canonical_terms"].get(normalized, {})
+        proposed_alias = vocabulary["alias_to_canonical"].get(normalized)
+        if proposed_alias == normalized:
+            proposed_alias = None
+        ident = (kind, normalized, label if kind == "named_entity" else None)
+        for loc in intervals:
+            if loc["source_kind"] == "CANONICAL_TITLE":
+                title_observations.setdefault(ident, []).append({
+                    "unit_id":uid,"source_kind":"CANONICAL_TITLE",
+                    "start_char":loc["start_char"],"end_char":loc["end_char"],
+                    "mention_text":row["surface_text"]})
+                continue
+            if loc["source_kind"] != "CANONICAL_BODY":
+                continue
+            bid = loc["block_id"]
+            block = blocks[bid]
+            key = (ident, bid, loc["start_char"], loc["end_char"])
+            if key in mentions:
+                if method not in mentions[key]["reader_evidence_methods"]:
+                    mentions[key]["reader_evidence_methods"].append(method)
+                continue
+            m = {
+                "mention_text":row["surface_text"],"normalized_text":normalized,
+                "canonical_text":normalized,"candidate_kind":kind,
+                "nlp_entity_label":label,"nlp_has_proper_noun":any(t["pos"]=="PROPN" for t in ts),
+                "nlp_root_pos":next((t["pos"] for t in reversed(ts) if t["pos"] in {"NOUN","PROPN"}),None),
+                "registry_backed":bool(exact_registry),"registry_domain":exact_registry.get("domain"),
+                "registry_category":exact_registry.get("category"),
+                "registry_alias_candidate":proposed_alias,
+                "section_id":block["section_id"],"block_id":bid,"paragraph_id":block.get("paragraph_id"),
+                "block_type":block["block_type"],"block_start_char":model["canonical_source_offsets"]["block_spans"][bid]["start_char"],
+                "local_start_char":a,"local_end_char":z,"article_start_char":loc["start_char"],"article_end_char":loc["end_char"],
+                "source_kind":"CANONICAL_BODY","reader_unit_id":uid,"reader_evidence_methods":[method],
+                "identity_kind":kind,"identity_label":label if kind=="named_entity" else None,
+                "identity_resolution":"ARTICLE_LOCAL_EVIDENCE_NOT_GLOBAL_IDENTITY",
+            }
+            mentions[key]=m
+
+    for row in evidence["named_entity_observations"]:
+        ts=tokens(row)
+        label=row["observed_entity_label"]
+        if label not in _ENTITY_LABELS or not any(t["pos"]=="PROPN" for t in ts):
             continue
+        norm=canonical(ts,entity=True)
+        if norm:
+            named_ranges.setdefault(row["unit_id"],[]).append((row["start_char"],row["end_char"]))
+            emit(row,ts,norm,"named_entity",label,"READER_NAMED_ENTITY_OBSERVATION")
 
-        text = block.get("text")
+    for rows in evidence["candidate_concept_evidence"].values():
+        for row in rows:
+            ts=tokens(row)
+            if not ts or not any(t["pos"] in {"NOUN","PROPN"} for t in ts):
+                continue
+            a,z=row["start_char"],row["end_char"]
+            if any(x<=a and z<=y for x,y in named_ranges.get(row["unit_id"],[])):
+                continue
+            norm=canonical(ts)
+            if not norm or (len(ts)==1 and norm in _STOPWORDS):
+                continue
+            emit(row,ts,norm,"concept_phrase",method=row["linguistic_evidence"])
 
-        if not isinstance(text, str) or not text.strip():
+    # Same-span observations are one occurrence. Suppress isolated component
+    # tokens wholly contained inside a longer supported phrase, unless that
+    # token also has independent body evidence elsewhere.
+    values=list(mentions.values())
+    by_block={}
+    for m in values:
+        by_block.setdefault(m["block_id"],[]).append(m)
+    independent=set()
+    covered=set()
+    for m in values:
+        if m["candidate_kind"]!="concept_phrase" or len(m["normalized_text"].split())!=1:
             continue
-
-        doc = nlp(text)
-        block_type = block.get("block_type")
-        block_start = block.get("start_char")
-
-        # Named-entity evidence is taken from prose blocks.
-        # Heading fragments are intentionally not trusted as NER labels.
-        if block_type != "heading":
-            for ent in doc.ents:
-                if ent.label_ not in _ENTITY_LABELS:
-                    continue
-
-                normalized = " ".join(
-                    token.lemma_.casefold()
-                    for token in ent
-                    if not token.is_space
-                    and not token.is_punct
-                ).strip()
-
-                if not normalized:
-                    continue
-
-                vocab_canonical = vocabulary[
-                    "alias_to_canonical"
-                ].get(normalized)
-
-                canonical = vocab_canonical or normalized
-                vocab_spec = vocabulary[
-                    "canonical_terms"
-                ].get(canonical, {})
-
-                mentions.append({
-                    "mention_text": ent.text.strip(),
-                    "normalized_text": normalized,
-                    "canonical_text": canonical,
-                    "candidate_kind": "named_entity",
-                    "nlp_entity_label": ent.label_,
-                    "nlp_has_proper_noun": any(
-                        token.pos_ == "PROPN"
-                        for token in ent
-                    ),
-                    "registry_backed": bool(vocab_canonical),
-                    "registry_domain": vocab_spec.get("domain"),
-                    "registry_category": vocab_spec.get("category"),
-                    "section_id": block.get("section_id"),
-                    "block_id": block.get("block_id"),
-                    "paragraph_id": block.get("paragraph_id"),
-                    "block_type": block_type,
-                    "block_start_char": block_start,
-                    "local_start_char": ent.start_char,
-                    "local_end_char": ent.end_char,
-                    "article_start_char": (
-                        block_start + ent.start_char
-                        if isinstance(block_start, int)
-                        else None
-                    ),
-                    "article_end_char": (
-                        block_start + ent.end_char
-                        if isinstance(block_start, int)
-                        else None
-                    ),
-                })
-
-        # Noun phrases are the primary concept-detection signal.
-        for chunk in doc.noun_chunks:
-            semantic_tokens = [
-                token
-                for token in chunk
-                if not token.is_stop
-                and not token.is_punct
-                and not token.is_space
-            ]
-
-            if not semantic_tokens:
-                continue
-
-            if not any(
-                token.pos_ in {"NOUN", "PROPN"}
-                for token in semantic_tokens
-            ):
-                continue
-
-            normalized = " ".join(
-                token.lemma_.casefold()
-                for token in semantic_tokens
-            ).strip()
-
-            if len(normalized) < 3:
-                continue
-
-            vocab_canonical = vocabulary[
-                "alias_to_canonical"
-            ].get(normalized)
-
-            canonical = vocab_canonical or normalized
-            vocab_spec = vocabulary[
-                "canonical_terms"
-            ].get(canonical, {})
-
-            mentions.append({
-                "mention_text": chunk.text.strip(),
-                "normalized_text": normalized,
-                "canonical_text": canonical,
-                "candidate_kind": "concept_phrase",
-                "nlp_root_pos": chunk.root.pos_,
-                "registry_backed": bool(vocab_canonical),
-                "registry_domain": vocab_spec.get("domain"),
-                "registry_category": vocab_spec.get("category"),
-                "section_id": block.get("section_id"),
-                "block_id": block.get("block_id"),
-                "paragraph_id": block.get("paragraph_id"),
-                "block_type": block_type,
-                "block_start_char": block_start,
-                "local_start_char": chunk.start_char,
-                "local_end_char": chunk.end_char,
-                "article_start_char": (
-                    block_start + chunk.start_char
-                    if isinstance(block_start, int)
-                    else None
-                ),
-                "article_end_char": (
-                    block_start + chunk.end_char
-                    if isinstance(block_start, int)
-                    else None
-                ),
-            })
-
-    if not mentions:
-        raise EntityConceptIntelligenceError(
-            "No entity or concept mentions were detected."
-        )
-
+        key=(m["block_id"],m["article_start_char"],m["article_end_char"],m["normalized_text"])
+        if any(other is not m and other["article_start_char"]<=m["article_start_char"]
+               and m["article_end_char"]<=other["article_end_char"]
+               and (other["article_start_char"],other["article_end_char"])!=(m["article_start_char"],m["article_end_char"])
+               for other in by_block[m["block_id"]]):
+            covered.add(key)
+        else:
+            independent.add(m["normalized_text"])
+    values=[m for m in values if (m["block_id"],m["article_start_char"],m["article_end_char"],m["normalized_text"]) not in covered
+            or m["normalized_text"] in independent]
+    for m in values:
+        key=(m["candidate_kind"],m["normalized_text"],m["identity_label"])
+        m["title_evidence"]=title_observations.get(key,[])
+    values.sort(key=lambda m:(m["article_start_char"],m["article_end_char"],m["candidate_kind"],m["normalized_text"]))
     return {
-        "schema_version":
-            "entity_concept_mention_detection_v1",
-        "phase":
-            "4.6.2",
-        "status":
-            "ENTITY_CONCEPT_MENTIONS_DETECTED",
-        "intake":
-            intake,
-        "nlp_engine": {
-            "library": "spacy",
-            "model": "en_core_web_sm",
-            "role": "DETECTION_SIGNAL_NOT_AUTHORITATIVE_WORLD_KNOWLEDGE",
-        },
-        "mention_count":
-            len(mentions),
-        "mentions":
-            mentions,
-        "vocabulary_enrichment": {
-            "enabled": True,
-            "required_for_detection": False,
-            "vocab_file_count":
-                vocabulary["vocab_file_count"],
-        },
-        "persistence_policy":
-            "ARTICLE_LOCAL_TRANSIENT_INTELLIGENCE",
-        "global_vocabulary_write_performed":
-            False,
-        "semantic_memory_write_performed":
-            False,
-        "next_stage":
-            "entity_concept_canonicalization_and_classification",
+        "schema_version":"entity_concept_mention_detection_v1",
+        "phase":"4.6.2","status":"ENTITY_CONCEPT_MENTIONS_DETECTED",
+        "intake":intake,"nlp_engine":{"library":"certified_reader","model":"en_core_web_trf",
+            "role":"VALIDATED_READER_EVIDENCE_NOT_AUTHORITATIVE_WORLD_KNOWLEDGE"},
+        "mention_count":len(values),"mentions":values,
+        "vocabulary_enrichment":{"enabled":True,"required_for_detection":False,
+            "vocab_file_count":vocabulary["vocab_file_count"],"alias_policy":"SUGGESTION_ONLY_NOT_IDENTITY_MERGE"},
+        "persistence_policy":"ARTICLE_LOCAL_TRANSIENT_INTELLIGENCE",
+        "global_vocabulary_write_performed":False,"semantic_memory_write_performed":False,
+        "next_stage":"entity_concept_canonicalization_and_classification",
     }
-
 
 
 def build_entity_concept_objects_v1(
@@ -388,7 +326,7 @@ def build_entity_concept_objects_v1(
         runtime_reader_result
     )
 
-    groups: dict[str, list[dict[str, Any]]] = {}
+    groups: dict[tuple, list[dict[str, Any]]] = {}
 
     for mention in detection["mentions"]:
         canonical = mention.get("canonical_text")
@@ -397,13 +335,22 @@ def build_entity_concept_objects_v1(
             continue
 
         groups.setdefault(
-            canonical.strip(),
+            (canonical.strip(), mention["identity_kind"], mention["identity_label"]),
             [],
         ).append(mention)
 
     objects: list[dict[str, Any]] = []
 
-    for canonical, mentions in groups.items():
+    label_counts = Counter(key[0] for key in groups)
+    used_labels = set()
+    for (canonical, identity_kind, identity_label), mentions in sorted(groups.items()):
+        normalized_identity = canonical
+        if label_counts[canonical] > 1 and identity_kind == "named_entity":
+            surface = mentions[0]["mention_text"]
+            canonical = surface if surface != normalized_identity else f"{surface} [entity:{identity_label}]"
+        if canonical in used_labels:
+            canonical = f"{canonical} [{identity_kind}:{identity_label or 'noun'}]"
+        used_labels.add(canonical)
         mention_count = len(mentions)
 
         named_entity_mentions = [
@@ -424,7 +371,7 @@ def build_entity_concept_objects_v1(
         )
 
         heading_supported = any(
-            item.get("block_type") == "heading"
+            item.get("block_type") == "heading" or item.get("title_evidence")
             for item in mentions
         )
 
@@ -448,10 +395,7 @@ def build_entity_concept_objects_v1(
         # NER is supporting evidence, not authoritative classification.
         # A free article-local object becomes an entity only when NER is
         # reinforced by proper-noun evidence. Otherwise it remains a concept.
-        if proper_noun_entity_evidence:
-            semantic_kind = "entity"
-        else:
-            semantic_kind = "concept"
+        semantic_kind = "entity" if identity_kind == "named_entity" else "concept"
 
         # Article-local extraction confidence only.
         # This is not a claim that the object is globally true.
@@ -476,13 +420,10 @@ def build_entity_concept_objects_v1(
 
         # Free article-local objects need recurring evidence unless
         # supported by NER, registry evidence, or canonical heading use.
-        if (
-            mention_count < min_mentions
-            and not named_entity_mentions
-            and not registry_backed
-            and not heading_supported
-        ):
-            continue
+        # A supported multiword expression is useful even if mentioned once.
+        # Independent noun mentions remain provisional, never world knowledge.
+        if mention_count < min_mentions and not named_entity_mentions and not heading_supported:
+            confidence = min(confidence, 0.60)
 
         entity_labels = sorted({
             item.get("nlp_entity_label")
@@ -502,6 +443,10 @@ def build_entity_concept_objects_v1(
                 canonical,
             "semantic_kind":
                 semantic_kind,
+            "normalized_identity": normalized_identity,
+            "semantic_identity_key": [semantic_kind, normalized_identity, identity_label],
+            "identity_resolution": "ARTICLE_LOCAL_PROVISIONAL",
+            "evidence_support": "SINGLE_OCCURRENCE" if mention_count == 1 else "REPEATED_OCCURRENCE",
             "surface_forms":
                 surface_forms,
             "mention_count":
@@ -559,6 +504,8 @@ def build_entity_concept_objects_v1(
         )
     )
 
+    eligible_object_count = len(objects)
+    complete_objects = objects
     objects = objects[:max_objects]
 
     entity_count = sum(
@@ -586,6 +533,9 @@ def build_entity_concept_objects_v1(
             detection["mention_count"],
         "semantic_object_count":
             len(objects),
+        "eligible_object_count": eligible_object_count,
+        "truncated_object_count": eligible_object_count - len(objects),
+        "complete_semantic_objects": complete_objects,
         "entity_count":
             entity_count,
         "concept_count":
@@ -598,7 +548,8 @@ def build_entity_concept_objects_v1(
             "surface_forms_collapsed":
                 True,
             "registry_alias_resolution":
-                True,
+                False,
+            "registry_alias_policy": "SUGGESTION_ONLY_NOT_IDENTITY_MERGE",
         },
         "persistence_policy":
             "ARTICLE_LOCAL_TRANSIENT_INTELLIGENCE",
@@ -650,10 +601,6 @@ def run_entity_concept_intelligence_v1(
             "Entity/concept semantic object collection is invalid."
         )
 
-    if not semantic_objects:
-        raise EntityConceptIntelligenceError(
-            "Entity & Concept Intelligence produced no semantic objects."
-        )
 
     for item in semantic_objects:
         if not isinstance(item, Mapping):
@@ -695,7 +642,7 @@ def run_entity_concept_intelligence_v1(
         "phase":
             "4.6.2",
         "status":
-            "ENTITY_CONCEPT_INTELLIGENCE_COMPLETE",
+            "ENTITY_CONCEPT_INTELLIGENCE_COMPLETE" if semantic_objects else "ENTITY_CONCEPT_INTELLIGENCE_INSUFFICIENT_EVIDENCE",
         "workspace_id":
             intake.get("workspace_id"),
         "document_id":
@@ -718,6 +665,9 @@ def run_entity_concept_intelligence_v1(
             objects["raw_mention_count"],
         "semantic_object_count":
             objects["semantic_object_count"],
+        "eligible_object_count": objects["eligible_object_count"],
+        "truncated_object_count": objects["truncated_object_count"],
+        "complete_semantic_objects": objects["complete_semantic_objects"],
         "entity_count":
             objects["entity_count"],
         "concept_count":
@@ -753,7 +703,7 @@ def run_entity_concept_intelligence_v1(
         "persistence_policy":
             "ARTICLE_LOCAL_TRANSIENT_INTELLIGENCE",
         "next_stage":
-            "phrase_neighborhood_intelligence",
+            "phrase_neighborhood_intelligence" if semantic_objects else None,
     }
 
 
@@ -999,6 +949,9 @@ def validate_entity_concept_intake_v1(
         raise EntityConceptIntelligenceError(
             "Canonical article_id is missing."
         )
+
+    if runtime_reader_result.get("document_id") != article_id:
+        raise EntityConceptIntelligenceError("Article and document identity mismatch.")
 
     blocks = semantic_reading_model.get("blocks")
 

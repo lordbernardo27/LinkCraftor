@@ -35,7 +35,10 @@ function typeLabel(t){
 
 // ---- Store helpers for rejections ----
 
+let readScoped=()=>null;
 function loadStore(){
+  const scoped=readScoped();
+  if(scoped instanceof Set)return scoped;
   if (window.REJECTED_SET instanceof Set) return window.REJECTED_SET;
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
@@ -93,7 +96,7 @@ export function rebuildRejectionsPanel(){
   if (!list) return;
 
   const S = loadStore();
-  window.REJECTED_SET = S;
+  if(readScoped()===null) window.REJECTED_SET = S;
 
   if (S.size === 0){
     list.innerHTML = `<div style="font-size:12px;color:#6b7280;">No rejections.</div>`;
@@ -123,18 +126,23 @@ export function rebuildRejectionsPanel(){
 
 /** Wire buttons & item restore. Call once on load. */
 export function initRejectionsUI(opts = {}){
-  const { onChange = () => {} } = opts;
+  const { onChange = () => {}, changeScoped=()=>false } = opts;
+  readScoped=opts.readScoped||(()=>null);
 
   // Ensure in-memory store mirrors persisted data
   window.REJECTED_SET = loadStore();
 
-  const wrap = document.getElementById("rejectionsPanel");
+  const wrap = document.getElementById("rejectionsList");
   const clearBtn = document.getElementById("btnClearRejections");
 
   // Clear all
   clearBtn?.addEventListener("click", () => {
-    window.REJECTED_SET = new Set();
-    saveStore(window.REJECTED_SET);
+    if(readScoped() instanceof Set){
+      if(!changeScoped(null))return;
+    }else{
+      window.REJECTED_SET = new Set();
+      saveStore(window.REJECTED_SET);
+    }
     rebuildRejectionsPanel();
     onChange();
     nudgeHighlightPaint("clear-all");
@@ -148,10 +156,14 @@ export function initRejectionsUI(opts = {}){
     const key = row?.getAttribute("data-key") || "";
     if (!key) return;
 
-    const S = loadStore();
-    S.delete(key);
-    window.REJECTED_SET = S;
-    saveStore(S);
+    if(readScoped() instanceof Set){
+      if(!changeScoped(key))return;
+    }else{
+      const S = loadStore();
+      S.delete(key);
+      window.REJECTED_SET = S;
+      saveStore(S);
+    }
 
     rebuildRejectionsPanel();
     onChange();
@@ -283,7 +295,7 @@ export function initLinkedPhrasesUI(opts = {}){
 
     if (undoBtn) {
       // 1) Let app.js update internal LINKED_SET/LINKED_MAP if it wants to
-      try { onUndoPhrase(phrase); } catch {}
+      try { if(onUndoPhrase(phrase)===false)return; } catch { return; }
 
       // 2) DOM fallback: remove the underlines for that phrase
       naiveUndoPhraseInDom(phrase);

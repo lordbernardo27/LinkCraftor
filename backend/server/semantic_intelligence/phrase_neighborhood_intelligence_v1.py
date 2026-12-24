@@ -13,6 +13,8 @@ targets, or create highlights.
 from __future__ import annotations
 
 import hashlib
+import json
+from collections import defaultdict
 from itertools import combinations
 from typing import Any, Mapping
 
@@ -27,67 +29,88 @@ class PhraseNeighborhoodIntelligenceError(RuntimeError):
 
 
 
-def _stable_neighborhood_id(
-    article_id: str,
-    left_text: str,
-    right_text: str,
-) -> str:
-    payload = "|".join(
-        sorted([
-            article_id.strip(),
-            left_text.strip().casefold(),
-            right_text.strip().casefold(),
-        ])
-    )
-
-    return (
-        "phrase_neighborhood_"
-        + hashlib.sha256(
-            payload.encode("utf-8")
-        ).hexdigest()[:16]
-    )
+def _stable_neighborhood_id(article_id, left, right):
+    # Preserve distinct article-local identities; no case folding of display labels.
+    keys = sorted(json.dumps(x, ensure_ascii=False, separators=(",", ":"))
+                  for x in (left["semantic_identity_key"], right["semantic_identity_key"]))
+    payload = json.dumps([article_id, keys], ensure_ascii=False, separators=(",", ":"))
+    return "phrase_neighborhood_" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _evidence_values(
-    evidence: list[Mapping[str, Any]],
-    key: str,
-) -> set[str]:
-    return {
-        str(item.get(key))
-        for item in evidence
-        if item.get(key)
-    }
+def _inventory(result):
+    selected = result.get("semantic_objects")
+    full = result.get("complete_semantic_objects")
+    if (not isinstance(selected, list) or not selected or
+        not isinstance(full, list) or not full or
+        type(result.get("semantic_object_count")) is not int or
+        type(result.get("eligible_object_count")) is not int or
+        type(result.get("truncated_object_count")) is not int or
+        len(selected) != result["semantic_object_count"] or
+        len(full) != result["eligible_object_count"] or
+        len(full)-len(selected) != result["truncated_object_count"] or
+        full[:len(selected)] != selected):
+        raise PhraseNeighborhoodIntelligenceError("Incomplete or inconsistent S01 inventory.")
+    texts=set(); identities=set(); block_locations={}
+    for item in full:
+        if not isinstance(item, Mapping):
+            raise PhraseNeighborhoodIntelligenceError("Malformed semantic object.")
+        text=item.get("canonical_text"); kind=item.get("semantic_kind"); key=item.get("semantic_identity_key")
+        if (not isinstance(text,str) or not text.strip() or kind not in {"entity","concept"} or
+            not isinstance(key,list) or len(key)!=3 or key[0]!=kind or
+            not isinstance(key[1],str) or not key[1].strip() or
+            (key[2] is not None and not isinstance(key[2],str)) or
+            text in texts or tuple(key) in identities):
+            raise PhraseNeighborhoodIntelligenceError("Invalid or duplicate semantic identity.")
+        texts.add(text); identities.add(tuple(key))
+        evidence=item.get("evidence")
+        if not isinstance(evidence,list) or not evidence or item.get("mention_count")!=len(evidence):
+            raise PhraseNeighborhoodIntelligenceError("Missing or inconsistent mention evidence.")
+        seen=set()
+        for e in evidence:
+            if not isinstance(e,Mapping):
+                raise PhraseNeighborhoodIntelligenceError("Invalid mention evidence.")
+            start=e.get("article_start_char"); end=e.get("article_end_char"); mention=e.get("mention_text")
+            block=e.get("block_id"); para=e.get("paragraph_id"); section=e.get("section_id")
+            if (type(start) is not int or type(end) is not int or start<0 or end<=start or
+                not isinstance(mention,str) or end-start!=len(mention) or
+                e.get("source_kind")!="CANONICAL_BODY" or
+                not isinstance(block,str) or not block.strip() or
+                not isinstance(section,str) or not section.strip() or
+                (para is not None and (not isinstance(para,str) or not para.strip()))):
+                raise PhraseNeighborhoodIntelligenceError("Invalid canonical mention coordinates.")
+            occurrence=(block,start,end)
+            if occurrence in seen:
+                raise PhraseNeighborhoodIntelligenceError("Duplicate mention evidence.")
+            seen.add(occurrence)
+            location=(para,section)
+            if block in block_locations and block_locations[block]!=location:
+                raise PhraseNeighborhoodIntelligenceError("Contradictory block structure.")
+            block_locations[block]=location
+    return full
 
 
-def _minimum_char_distance(
-    left_evidence: list[Mapping[str, Any]],
-    right_evidence: list[Mapping[str, Any]],
-) -> int | None:
-    distances: list[int] = []
+def _nearest(left,right):
+    # Linear merge of sorted exact occurrences, within ONE shared paragraph.
+    a=sorted(left,key=lambda e:(e["article_start_char"],e["article_end_char"],e["block_id"]))
+    b=sorted(right,key=lambda e:(e["article_start_char"],e["article_end_char"],e["block_id"]))
+    i=j=0; best=None
+    while i<len(a) and j<len(b):
+        x,y=a[i],b[j]
+        item=(abs(x["article_start_char"]-y["article_start_char"]),x["article_start_char"],y["article_start_char"],i,j)
+        if best is None or item<best: best=item
+        if x["article_start_char"]<=y["article_start_char"]:i+=1
+        else:j+=1
+    return best[0],a[best[3]],b[best[4]]
 
-    for left in left_evidence:
-        left_start = left.get("article_start_char")
 
-        if not isinstance(left_start, int):
-            continue
-
-        for right in right_evidence:
-            right_start = right.get("article_start_char")
-
-            if not isinstance(right_start, int):
-                continue
-
-            distances.append(
-                abs(left_start - right_start)
-            )
-
-    return min(distances) if distances else None
+def _span(e):
+    return {k:e[k] for k in ("block_id","section_id","paragraph_id","article_start_char","article_end_char","mention_text")}
 
 
 def build_phrase_neighborhoods_v1(
     entity_concept_result: Mapping[str, Any],
     *,
-    max_neighborhoods: int = 200,
+    max_neighborhoods: int | None = None,
 ) -> dict[str, Any]:
     """Build structural neighborhoods between certified semantic objects."""
 
@@ -96,16 +119,14 @@ def build_phrase_neighborhoods_v1(
     )
 
     if (
-        not isinstance(max_neighborhoods, int)
-        or max_neighborhoods < 1
+        max_neighborhoods is not None and
+        (type(max_neighborhoods) is not int or max_neighborhoods < 1)
     ):
         raise PhraseNeighborhoodIntelligenceError(
             "max_neighborhoods must be a positive integer."
         )
 
-    semantic_objects = entity_concept_result[
-        "semantic_objects"
-    ]
+    semantic_objects = _inventory(entity_concept_result)
 
     article_id = str(
         entity_concept_result.get("article_id") or ""
@@ -118,70 +139,33 @@ def build_phrase_neighborhoods_v1(
 
     neighborhoods: list[dict[str, Any]] = []
 
-    for left, right in combinations(
-        semantic_objects,
-        2,
-    ):
-        left_text = left["canonical_text"]
-        right_text = right["canonical_text"]
-
-        if left_text == right_text:
-            continue
-
-        left_evidence = left["evidence"]
-        right_evidence = right["evidence"]
-
-        left_sections = _evidence_values(
-            left_evidence,
-            "section_id",
-        )
-        right_sections = _evidence_values(
-            right_evidence,
-            "section_id",
-        )
-
-        left_blocks = _evidence_values(
-            left_evidence,
-            "block_id",
-        )
-        right_blocks = _evidence_values(
-            right_evidence,
-            "block_id",
-        )
-
-        left_paragraphs = _evidence_values(
-            left_evidence,
-            "paragraph_id",
-        )
-        right_paragraphs = _evidence_values(
-            right_evidence,
-            "paragraph_id",
-        )
-
-        shared_sections = sorted(
-            left_sections & right_sections
-        )
-        shared_blocks = sorted(
-            left_blocks & right_blocks
-        )
-        shared_paragraphs = sorted(
-            left_paragraphs & right_paragraphs
-        )
-
-        minimum_char_distance = _minimum_char_distance(
-            left_evidence,
-            right_evidence,
-        )
-
-        # An article-level pair is not a neighborhood merely because both
-        # objects occur somewhere in the same article. There must be
-        # structural overlap or close textual proximity.
-        # Canonical neighborhood boundary:
-        # two semantic objects must co-occur in at least one canonical
-        # paragraph. Block, section, and character-distance evidence may
-        # strengthen that neighborhood but cannot create one independently.
-        if not shared_paragraphs:
-            continue
+    ordered = sorted(semantic_objects, key=lambda x:x["canonical_text"])
+    paragraphs = defaultdict(lambda: defaultdict(list))
+    for index,obj in enumerate(ordered):
+        for evidence in obj["evidence"]:
+            paragraph=evidence["paragraph_id"]
+            if paragraph is not None:
+                paragraphs[paragraph][index].append(evidence)
+    pair_paragraphs = defaultdict(list)
+    # Generate pairs only within real paragraph neighborhoods.
+    for paragraph,members in sorted(paragraphs.items()):
+        for i,j in combinations(sorted(members),2):
+            pair_paragraphs[i,j].append(paragraph)
+    for (i,j), shared_paragraphs in sorted(pair_paragraphs.items()):
+        left,right=ordered[i],ordered[j]
+        left_text,right_text=left["canonical_text"],right["canonical_text"]
+        blocks=set(); sections=set(); records=[]
+        for paragraph in shared_paragraphs:
+            le,re=paragraphs[paragraph][i],paragraphs[paragraph][j]
+            common_blocks=sorted({e["block_id"] for e in le}&{e["block_id"] for e in re})
+            common_sections=sorted({e["section_id"] for e in le}&{e["section_id"] for e in re})
+            blocks.update(common_blocks);sections.update(common_sections)
+            distance,x,y=_nearest(le,re)
+            records.append({"paragraph_id":paragraph,"shared_block_ids":common_blocks,
+                            "shared_section_ids":common_sections,"minimum_char_distance":distance,
+                            "left_occurrence":_span(x),"right_occurrence":_span(y)})
+        shared_blocks=sorted(blocks);shared_sections=sorted(sections)
+        minimum_char_distance=min(r["minimum_char_distance"] for r in records)
 
         proximity_bonus = 0
 
@@ -233,11 +217,14 @@ def build_phrase_neighborhoods_v1(
             "neighborhood_id":
                 _stable_neighborhood_id(
                     article_id,
-                    left_text,
-                    right_text,
+                    left,
+                    right,
                 ),
             "left_canonical_text":
                 left_text,
+            "left_semantic_identity_key": left["semantic_identity_key"],
+            "right_semantic_identity_key": right["semantic_identity_key"],
+            "paragraph_evidence": records,
             "right_canonical_text":
                 right_text,
             "left_semantic_kind":
@@ -279,9 +266,8 @@ def build_phrase_neighborhoods_v1(
         )
     )
 
-    neighborhoods = neighborhoods[
-        :max_neighborhoods
-    ]
+    complete_neighborhoods = neighborhoods
+    neighborhoods = complete_neighborhoods if max_neighborhoods is None else complete_neighborhoods[:max_neighborhoods]
 
     neighbor_map: dict[str, list[dict[str, Any]]] = {}
 
@@ -370,6 +356,9 @@ def build_phrase_neighborhoods_v1(
             neighborhoods,
         "object_neighborhoods":
             object_neighborhoods,
+        "complete_neighborhoods": complete_neighborhoods,
+        "eligible_neighborhood_count": len(complete_neighborhoods),
+        "truncated_neighborhood_count": len(complete_neighborhoods)-len(neighborhoods),
         "relationship_semantics_inferred":
             False,
         "topic_intent_inferred":
@@ -389,7 +378,7 @@ def build_phrase_neighborhoods_v1(
 def run_phrase_neighborhood_intelligence_v1(
     entity_concept_result: Mapping[str, Any],
     *,
-    max_neighborhoods: int = 200,
+    max_neighborhoods: int | None = None,
 ) -> dict[str, Any]:
     """Run canonical Phase 4.6.3 Phrase Neighborhood Intelligence."""
 
@@ -514,6 +503,9 @@ def run_phrase_neighborhood_intelligence_v1(
             neighborhoods,
         "object_neighborhoods":
             model["object_neighborhoods"],
+        "complete_neighborhoods": model["complete_neighborhoods"],
+        "eligible_neighborhood_count": model["eligible_neighborhood_count"],
+        "truncated_neighborhood_count": model["truncated_neighborhood_count"],
         "canonical_neighborhood_rule":
             "SHARED_CANONICAL_PARAGRAPH_REQUIRED",
         "processing_boundaries": {
@@ -634,33 +626,10 @@ def validate_phrase_neighborhood_intake_v1(
             "Unsupported semantic intelligence persistence policy."
         )
 
-    for item in semantic_objects:
-        if not isinstance(item, Mapping):
-            raise PhraseNeighborhoodIntelligenceError(
-                "Invalid semantic object in 4.6.2 result."
-            )
-
-        canonical_text = item.get("canonical_text")
-        semantic_kind = item.get("semantic_kind")
-        evidence = item.get("evidence")
-
-        if (
-            not isinstance(canonical_text, str)
-            or not canonical_text.strip()
-        ):
-            raise PhraseNeighborhoodIntelligenceError(
-                "Semantic object is missing canonical_text."
-            )
-
-        if semantic_kind not in {"entity", "concept"}:
-            raise PhraseNeighborhoodIntelligenceError(
-                "Semantic object has invalid semantic_kind."
-            )
-
-        if not isinstance(evidence, list) or not evidence:
-            raise PhraseNeighborhoodIntelligenceError(
-                "Semantic object is missing mention evidence."
-            )
+    semantic_objects = _inventory(entity_concept_result)
+    for field in ("workspace_id","document_id","source_type","source_id","content_hash","body_ref","article_id"):
+        if not isinstance(entity_concept_result.get(field),str) or not entity_concept_result[field].strip():
+            raise PhraseNeighborhoodIntelligenceError("Missing canonical identity: "+field)
 
     return {
         "schema_version":
@@ -703,3 +672,86 @@ __all__ = [
     "run_phrase_neighborhood_intelligence_v1",
     "validate_phrase_neighborhood_intake_v1",
 ]
+
+# Lossless storage/transport representation. The in-process v1 result and
+# downstream contracts remain unchanged; only explicit codec users opt in.
+PHRASE_NEIGHBORHOOD_COMPACT_SCHEMA = "phrase_neighborhood_compact_serialization_v1"
+
+
+def _validate_compact_inventory(payload):
+    if (
+        not isinstance(payload, dict)
+        or payload.get("schema_version") != "phrase_neighborhood_intelligence_result_v1"
+        or payload.get("status") != "PHRASE_NEIGHBORHOOD_INTELLIGENCE_COMPLETE"
+        or payload.get("phase") != "4.6.3"
+        or payload.get("next_stage") != "topic_intent_intelligence"
+    ):
+        raise PhraseNeighborhoodIntelligenceError("Unsupported compact neighborhood payload.")
+    full = payload.get("complete_neighborhoods")
+    n = payload.get("neighborhood_count")
+    total = payload.get("eligible_neighborhood_count")
+    truncated = payload.get("truncated_neighborhood_count")
+    if (not isinstance(full, list) or type(n) is not int or type(total) is not int
+        or type(truncated) is not int or not 0 <= n <= total
+        or total != len(full) or truncated != total - n):
+        raise PhraseNeighborhoodIntelligenceError("Invalid compact neighborhood inventory counts.")
+    return full, n
+
+
+def encode_phrase_neighborhood_compact_v1(result: Mapping[str, Any]) -> bytes:
+    """Encode a complete v1 result without serializing its selected prefix twice."""
+    if not isinstance(result, Mapping):
+        raise PhraseNeighborhoodIntelligenceError("Invalid neighborhood result.")
+    payload = dict(result)
+    full, n = _validate_compact_inventory(payload)
+    selected = payload.pop("neighborhoods", None)
+    if (not isinstance(selected, list) or len(selected) != n
+        or (selected is not full and any(a != b for a, b in zip(selected, full)))):
+        raise PhraseNeighborhoodIntelligenceError("Selected neighborhoods are not the complete inventory prefix.")
+    try:
+        return json.dumps({
+            "schema_version": PHRASE_NEIGHBORHOOD_COMPACT_SCHEMA,
+            "selected_neighborhoods_encoding": "COMPLETE_INVENTORY_PREFIX",
+            "payload": payload,
+        }, sort_keys=True, ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise PhraseNeighborhoodIntelligenceError("Neighborhood result is not JSON serializable.") from exc
+
+
+def decode_phrase_neighborhood_compact_v1(data: bytes) -> dict[str, Any]:
+    """Restore the v1 result losslessly. External persistence owns integrity checks."""
+    if not isinstance(data, bytes):
+        raise PhraseNeighborhoodIntelligenceError("Compact neighborhood input must be bytes.")
+
+    def unique(pairs):
+        d = {}
+        for k, v in pairs:
+            if k in d:
+                raise PhraseNeighborhoodIntelligenceError("Duplicate compact JSON key.")
+            d[k] = v
+        return d
+
+    def invalid_constant(value):
+        raise PhraseNeighborhoodIntelligenceError("Nonfinite compact JSON number.")
+
+    try:
+        envelope = json.loads(data.decode("utf-8"), object_pairs_hook=unique,
+                              parse_constant=invalid_constant)
+    except (UnicodeError, ValueError, RecursionError) as exc:
+        raise PhraseNeighborhoodIntelligenceError("Invalid compact neighborhood JSON.") from exc
+    if (not isinstance(envelope, dict)
+        or set(envelope) != {"schema_version", "selected_neighborhoods_encoding", "payload"}
+        or envelope["schema_version"] != PHRASE_NEIGHBORHOOD_COMPACT_SCHEMA
+        or envelope["selected_neighborhoods_encoding"] != "COMPLETE_INVENTORY_PREFIX"):
+        raise PhraseNeighborhoodIntelligenceError("Unsupported compact neighborhood envelope.")
+    payload = envelope["payload"]
+    full, n = _validate_compact_inventory(payload)
+    if "neighborhoods" in payload:
+        raise PhraseNeighborhoodIntelligenceError("Compact payload contains a redundant selected inventory.")
+    payload["neighborhoods"] = full if n == len(full) else full[:n]
+    return payload
+
+
+__all__ += ["PHRASE_NEIGHBORHOOD_COMPACT_SCHEMA",
+            "encode_phrase_neighborhood_compact_v1",
+            "decode_phrase_neighborhood_compact_v1"]

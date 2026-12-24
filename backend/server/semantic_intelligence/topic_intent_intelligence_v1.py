@@ -269,121 +269,139 @@ def _section_text_v1(
     return "\n".join(parts)
 
 
-def _infer_content_intent_v1(
-    *,
-    heading: str,
-    text: str,
-) -> dict[str, Any]:
-    scores: dict[str, float] = {}
-    evidence: dict[str, dict[str, Any]] = {}
+# R1: discourse signals from canonical sentence/token evidence; no NLP reparse.
+import math
+import hashlib
+import json
 
-    for intent_name, rule in _CONTENT_INTENT_RULES.items():
-        heading_hits = _term_hits(
-            heading,
-            rule["heading_terms"],
-        )
-        text_hits = _term_hits(
-            text,
-            rule["text_terms"],
-        )
+_DISCOURSE_PATTERNS = {
+    "definition_or_overview": (
+        r"\b(?:is|are)\s+(?:a|an|the)\s+\w+", r"\b(?:refers to|defined as|means)\s+\w+",
+    ),
+    "explanation": (
+        r"\b(?:because|since|therefore|so that|as a result)\s+\w+",
+        r"\b(?:works by|allows|enables|helps|designed for)\s+\w+",
+    ),
+    "process_or_instruction": (
+        r"^(?:first|next|then|finally)[,:]?\s+\w+",
+        r"^(?:please\s+)?(?:attach|tighten|connect|insert|remove|install|open|close|press|select|place|add|mix|turn|check|use|apply|wait|follow|set|adjust)\s+\w+",
+        r"^(?:do not|never)\s+\w+",
+    ),
+    "comparison_or_evaluation": (
+        r"\b(?:unlike|whereas|compared (?:with|to)|in contrast to|rather than)\s+\w+",
+        r"\b(?:more|less|better|worse|higher|lower|faster|slower|cheaper|larger|smaller)\b[^.!?]{0,60}\bthan\s+\w+",
+        r"\b(?:differs?|differ)\s+(?:from|in)\s+\w+",
+    ),
+    "risk_or_safety": (
+        r"\b(?:may|might|can|could)\s+(?:cause|create|increase|lead to|result in)\b[^.!?]{0,75}\b(?:risk|danger|hazard|damage|injury|failure|loss|harm|hazards)\b",
+        r"\b(?:risk|danger|hazard|hazards)\s+(?:of|from|to)\s+\w+",
+        r"\b(?:unsafe|dangerous|hazardous)\b", r"\b(?:avoid|prevent|reduce)\s+(?:the\s+)?(?:risk|danger|hazard|damage|harm)\b",
+    ),
+    "measurement_or_monitoring": (
+        r"\b(?:measures?|measured|measuring|monitors?|monitoring|records?)\s+(?:in\s+)?\w+",
+        r"\b(?:measured in|expressed in|recorded in|units of)\s+\w+",
+    ),
+    "summary_or_conclusion": (
+        r"^(?:in conclusion|in summary|overall|to summarize|taken together)\b",
+    ),
+    "practical_application": (
+        r"\b(?:used for|used to|can be used to|serves as|applied to)\s+\w+",
+        r"\b(?:provides?|supports?|serves?)\s+\w+",
+    ),
+}
+_META_MENTION = re.compile(r"\b(?:the|a)\s+(?:word|words|term|terms|phrase|phrases|label|labels)\s+|\b(?:glossary|index)\b",re.I)
 
-        heading_score = min(
-            len(heading_hits) * 2.5,
-            7.5,
-        )
-        text_score = min(
-            len(text_hits) * 1.0,
-            8.0,
-        )
+def _s03_bad(message):
+    raise TopicIntentIntelligenceError(message)
 
-        total = heading_score + text_score
+def _canonical_sentence_units(runtime_reader_result):
+    model=runtime_reader_result["semantic_reading_model"]
+    evidence=runtime_reader_result.get("article_linguistic_evidence")
+    if not isinstance(evidence,Mapping) or not isinstance(evidence.get("linguistic_units"),list):
+        _s03_bad("Canonical linguistic sentence evidence missing.")
+    blocks={b["block_id"]:b for b in model["blocks"] if b.get("block_type")!="heading"}
+    unit_sources=evidence.get("canonical_offset_evidence",{}).get("unit_sources",{})
+    units=[];seen=set()
+    for u in evidence["linguistic_units"]:
+        if u.get("region")!="BODY":continue
+        uid=u.get("unit_id");bid=uid[6:] if isinstance(uid,str) and uid.startswith("BLOCK:") else None
+        block=blocks.get(bid)
+        if block is None or uid in seen or u.get("section_id")!=block["section_id"] or u.get("text")!=block["text"]:
+            _s03_bad("Linguistic body unit does not match canonical structure.")
+        seen.add(uid)
+        if not isinstance(u.get("sentences"),list) or not isinstance(u.get("tokens"),list):
+            _s03_bad("Malformed linguistic unit.")
+        text=u["text"];tokens=u["tokens"]
+        for t in tokens:
+            a,b=t.get("start_char"),t.get("end_char")
+            if type(a) is not int or type(b) is not int or not 0<=a<b<=len(text) or text[a:b]!=t.get("text"):
+                _s03_bad("Invalid linguistic token span.")
+        prev=0
+        for s in u["sentences"]:
+            a,b=s.get("start_char"),s.get("end_char")
+            if type(a) is not int or type(b) is not int or not prev<=a<b<=len(text) or text[a:b]!=s.get("surface_text"):
+                _s03_bad("Invalid linguistic sentence span.")
+            prev=b
+            provenance={"unit_id":uid,"section_id":u["section_id"],"block_id":bid,"unit_start_char":a,"unit_end_char":b}
+            # Only publish absolute coordinates if verified mapping is linear.
+            sources=unit_sources.get(uid,[])
+            if len(sources)==1 and sources[0].get("source_kind")=="CANONICAL_BODY" and sources[0]["end_char"]-sources[0]["start_char"]==len(text):
+                provenance.update(article_start_char=sources[0]["start_char"]+a,article_end_char=sources[0]["start_char"]+b)
+            st=[t for t in tokens if a<=t["start_char"] and t["end_char"]<=b]
+            units.append((text[a:b],st,provenance))
+    if seen!={"BLOCK:"+bid for bid,b in blocks.items() if b["text"].strip()}:
+        _s03_bad("Incomplete canonical linguistic body units.")
+    return units
 
-        scores[intent_name] = round(total, 3)
-
-        evidence[intent_name] = {
-            "heading_hits": heading_hits,
-            "text_hits": text_hits,
-            "heading_score": heading_score,
-            "text_score": text_score,
-        }
-
-    ranked = sorted(
-        scores.items(),
-        key=lambda item: (
-            -item[1],
-            item[0],
-        ),
-    )
-
-    best_intent, best_score = ranked[0]
-    second_score = (
-        ranked[1][1]
-        if len(ranked) > 1
-        else 0.0
-    )
-
-    if best_score <= 0:
-        return {
-            "content_intent":
-                "general_information",
-            "intent_family":
-                "informational",
-            "reader_goal":
-                "understand general information about the subject",
-            "confidence":
-                0.40,
-            "ambiguity_status":
-                "LOW_EVIDENCE",
-            "score_margin":
-                0.0,
-            "intent_scores":
-                scores,
-            "decision_evidence":
-                evidence,
-        }
-
-    margin = round(
-        best_score - second_score,
-        3,
-    )
-
-    confidence = 0.48
-    confidence += min(best_score, 10.0) * 0.035
-    confidence += min(max(margin, 0.0), 5.0) * 0.025
-    confidence = round(
-        min(confidence, 0.95),
-        3,
-    )
-
-    if margin < 1.0:
-        ambiguity_status = "AMBIGUOUS"
-    elif margin < 2.5:
-        ambiguity_status = "MIXED"
-    else:
-        ambiguity_status = "CLEAR"
-
-    rule = _CONTENT_INTENT_RULES[
-        best_intent
-    ]
-
-    return {
-        "content_intent":
-            best_intent,
-        "intent_family":
-            rule["family"],
-        "reader_goal":
-            rule["reader_goal"],
-        "confidence":
-            confidence,
-        "ambiguity_status":
-            ambiguity_status,
-        "score_margin":
-            margin,
-        "intent_scores":
-            scores,
-        "decision_evidence":
-            evidence,
-    }
+def _infer_content_intent_v1(*,heading,text,sentence_units=None):
+    # Direct-text helper is diagnostic only; native S03 always supplies reader units.
+    canonical=sentence_units is not None
+    if sentence_units is None:
+        sentence_units=[(m.group(),[],{"text_start_char":m.start(),"text_end_char":m.end()})
+                        for m in re.finditer(r"[^.!?\n]+[.!?]*",text)]
+    evidence={k:{"heading_hits":[],"text_hits":[],"heading_score":0.0,"text_score":0.0,"sentence_evidence":[]} for k in _CONTENT_INTENT_RULES}
+    body_seen=0
+    for sentence,tokens,where in sentence_units:
+        sentence=sentence.strip()
+        if not sentence or _META_MENTION.search(sentence):continue
+        body_seen+=1
+        signals={}
+        for intent,patterns in _DISCOURSE_PATTERNS.items():
+            for i,pattern in enumerate(patterns):
+                # native imperative relies on grammatical root rather than verb list
+                if canonical and intent=="process_or_instruction" and i==1:continue
+                if re.search(pattern,sentence,re.I):
+                    signals.setdefault(intent,[]).append("DISCOURSE_PATTERN_"+str(i+1))
+        roots=[t for t in tokens if t.get("dependency")=="ROOT"]
+        lexical=[t for t in tokens if t.get("pos") not in ("PUNCT","SPACE") and t.get("lemma","").casefold() not in ("please","first","next","then","finally")]
+        if not sentence.endswith("?") and lexical and any(t is lexical[0] and t.get("pos")=="VERB" and t.get("tag")=="VB" and not any(c.get("head_index")==t.get("token_index") and str(c.get("dependency","")).startswith(("nsubj","csubj","expl")) for c in tokens) for t in roots):
+            signals.setdefault("process_or_instruction",[]).append("SUBJECTLESS_BASE_VERB_ROOT")
+        if any(t.get("tag") in ("JJR","RBR") for t in tokens) and any(t.get("lemma","").casefold()=="than" for t in tokens):
+            signals.setdefault("comparison_or_evaluation",[]).append("COMPARATIVE_GRAMMAR")
+        for intent,methods in signals.items():
+            ev=evidence[intent];ev["sentence_evidence"].append({**where,"signals":methods})
+            ev["text_hits"].extend(methods)
+    scores={}
+    for intent,ev in evidence.items():
+        count=len(ev["sentence_evidence"])
+        ev["text_hits"]=sorted(set(ev["text_hits"]))
+        ev["text_score"]=round(min(8.0,2.0*count),3)
+        # Heading is contextual support, not an automatic confident classification.
+        terms=_CONTENT_INTENT_RULES[intent]["heading_terms"]
+        ev["heading_hits"]=_term_hits(heading,terms) if body_seen else []
+        ev["heading_score"]=min(1.5,0.75*len(ev["heading_hits"])) if count else 0.0
+        # Explicit discourse headings can provide weak context even when sentences
+        # are otherwise neutral; they cannot override body-supported intent.
+        if body_seen and not any(v["sentence_evidence"] for v in evidence.values()) and intent in ("definition_or_overview","comparison_or_evaluation","measurement_or_monitoring","summary_or_conclusion") and ev["heading_hits"]:
+            ev["heading_score"]=1.0
+        scores[intent]=round(ev["text_score"]+ev["heading_score"],3)
+    ranked=sorted(scores.items(),key=lambda pair:(-pair[1],pair[0]))
+    best,top=ranked[0];margin=round(top-ranked[1][1],3)
+    if top<=0 or margin==0:
+        return {"content_intent":"general_information","intent_family":"informational","reader_goal":"understand general information about the subject","confidence":0.4 if top==0 else 0.45,"ambiguity_status":"LOW_EVIDENCE" if top==0 else "AMBIGUOUS","score_margin":margin,"intent_scores":scores,"decision_evidence":evidence}
+    rule=_CONTENT_INTENT_RULES[best];has_body=bool(evidence[best]["sentence_evidence"])
+    confidence=min(0.92,0.48+0.045*top+0.025*min(margin,5)) if has_body else 0.48
+    return {"content_intent":best,"intent_family":rule["family"],"reader_goal":rule["reader_goal"],"confidence":round(confidence,3),"ambiguity_status":"LOW_EVIDENCE" if not has_body else ("AMBIGUOUS" if margin<1 else "MIXED" if margin<2.5 else "CLEAR"),"score_margin":margin,"intent_scores":scores,"decision_evidence":evidence}
 
 
 def build_section_content_intents_v1(
@@ -405,6 +423,7 @@ def build_section_content_intents_v1(
         and block.get("block_id")
     }
 
+    all_units = _canonical_sentence_units(runtime_reader_result)
     section_intents: list[dict[str, Any]] = []
 
     for section in sections:
@@ -434,6 +453,7 @@ def build_section_content_intents_v1(
         inferred = _infer_content_intent_v1(
             heading=section_title,
             text=section_text,
+            sentence_units=[u for u in all_units if u[2]["section_id"]==section_id],
         )
 
         section_intents.append({
@@ -506,6 +526,7 @@ def build_article_content_intent_v1(
     direct = _infer_content_intent_v1(
         heading=title,
         text=article_text,
+        sentence_units=_canonical_sentence_units(runtime_reader_result),
     )
 
     section_counts = Counter(
@@ -528,7 +549,7 @@ def build_article_content_intent_v1(
     }
 
     for intent_name, count in section_counts.items():
-        if intent_name in weighted_scores:
+        if intent_name in weighted_scores and weighted_scores[intent_name] > 0:
             weighted_scores[intent_name] += (
                 count * 1.25
             )
@@ -553,6 +574,8 @@ def build_article_content_intent_v1(
         3,
     )
 
+    if best_score <= 0 or margin == 0:
+        best_intent = "general_information"
     if best_intent in _CONTENT_INTENT_RULES:
         rule = _CONTENT_INTENT_RULES[
             best_intent
@@ -574,7 +597,16 @@ def build_article_content_intent_v1(
         3,
     )
 
-    if margin < 1.25:
+    if best_score <= 0:
+        confidence = 0.4
+        ambiguity_status = "LOW_EVIDENCE"
+    elif margin == 0:
+        confidence = 0.45
+        ambiguity_status = "AMBIGUOUS"
+    elif direct["ambiguity_status"] == "LOW_EVIDENCE":
+        confidence = min(confidence, 0.48)
+        ambiguity_status = "LOW_EVIDENCE"
+    elif margin < 1.25:
         ambiguity_status = "AMBIGUOUS"
     elif margin < 3.0:
         ambiguity_status = "MIXED"
@@ -603,6 +635,7 @@ def build_article_content_intent_v1(
                 key: round(value, 3)
                 for key, value in weighted_scores.items()
             },
+        "decision_evidence": direct["decision_evidence"],
         "section_intent_counts":
             dict(section_counts),
         "section_family_counts":
@@ -785,6 +818,8 @@ def build_link_intents_v1(
                     section_intent.get(
                         "section_title"
                     ),
+                "left_semantic_identity_key": list(neighborhood["left_semantic_identity_key"]),
+                "right_semantic_identity_key": list(neighborhood["right_semantic_identity_key"]),
                 "left_canonical_text":
                     left,
                 "right_canonical_text":
@@ -877,12 +912,8 @@ def build_anchor_purposes_v1(
             if not anchor_text:
                 continue
 
-            key = (
-                neighborhood_id,
-                section_id,
-                anchor_text,
-                purpose,
-            )
+            identity = tuple(link_intent[side.replace("canonical_text","semantic_identity_key")])
+            key = (neighborhood_id, section_id, identity, purpose)
 
             if key in seen:
                 continue
@@ -900,6 +931,7 @@ def build_anchor_purposes_v1(
                     ),
                 "anchor_text":
                     anchor_text,
+                "semantic_identity_key": list(identity),
                 "anchor_purpose":
                     purpose,
                 "supporting_link_intent":
@@ -973,13 +1005,14 @@ def aggregate_intent_evidence_v1(
             continue
 
         anchor_groups.setdefault(
-            anchor_text,
+            tuple(item["semantic_identity_key"]),
             [],
         ).append(item)
 
     anchor_profiles: list[dict[str, Any]] = []
 
-    for anchor_text, records in anchor_groups.items():
+    for identity, records in anchor_groups.items():
+        anchor_text = records[0]["anchor_text"]
         # Canonical aggregation unit:
         # one anchor-purpose vote per section. Multiple neighborhoods in
         # the same section remain supporting evidence but must not
@@ -1130,6 +1163,7 @@ def aggregate_intent_evidence_v1(
         anchor_profiles.append({
             "anchor_text":
                 anchor_text,
+            "semantic_identity_key": list(identity),
             "primary_anchor_purpose":
                 primary_purpose,
             "anchor_purpose_confidence":
@@ -1169,6 +1203,7 @@ def aggregate_intent_evidence_v1(
             -item["evidence_record_count"],
             -item["anchor_purpose_confidence"],
             item["anchor_text"],
+            json.dumps(item["semantic_identity_key"], ensure_ascii=False),
         )
     )
 
@@ -1512,6 +1547,7 @@ def validate_topic_intent_intake_v1(
                 f"Identity mismatch for {field}."
             )
 
+    _validate_neighborhood_evidence_v1(phrase_neighborhood_result,runtime_reader_result)
     return {
         "schema_version":
             "topic_intent_intake_v1",
@@ -1561,3 +1597,43 @@ __all__ = [
     "run_topic_intent_intelligence_v1",
     "validate_topic_intent_intake_v1",
 ]
+
+def _validate_neighborhood_evidence_v1(graph,reader):
+    full=graph.get("complete_neighborhoods");selected=graph.get("neighborhoods")
+    count=graph.get("neighborhood_count");total=graph.get("eligible_neighborhood_count");trunc=graph.get("truncated_neighborhood_count")
+    if not isinstance(full,list) or not isinstance(selected,list) or any(type(v) is not int for v in (count,total,trunc)) or not 0<=count<=total or len(full)!=total or len(selected)!=count or trunc!=total-count or selected!=full[:count]:
+        _s03_bad("Neighborhood inventory/count/prefix invalid.")
+    model=reader["semantic_reading_model"]
+    sections={s["section_id"] for s in model["sections"]};blocks={b["block_id"]:b for b in model["blocks"]}
+    para={b["paragraph_id"] for b in blocks.values() if b.get("paragraph_id")}
+    seen=set()
+    def identity(v):
+        if not isinstance(v,list) or len(v)!=3 or not all(x is None or isinstance(x,str) for x in v) or not v[0] or not v[1]:
+            _s03_bad("Invalid semantic identity.")
+        return tuple(v)
+    for n in full:
+        if not isinstance(n,Mapping):_s03_bad("Invalid neighborhood record.")
+        left=identity(n.get("left_semantic_identity_key"));right=identity(n.get("right_semantic_identity_key"))
+        keys=sorted(json.dumps(list(x),ensure_ascii=False,separators=(",",":")) for x in (left,right))
+        nid="phrase_neighborhood_"+hashlib.sha256(json.dumps([graph["article_id"],keys],ensure_ascii=False,separators=(",",":")).encode()).hexdigest()
+        if left==right or n.get("neighborhood_id")!=nid or nid in seen:_s03_bad("Duplicate or invalid neighborhood identity.")
+        seen.add(nid)
+        for field,allowed,count_field in (("shared_section_ids",sections,"shared_section_count"),("shared_block_ids",set(blocks),"shared_block_count"),("shared_paragraph_ids",para,"shared_paragraph_count")):
+            ids=n.get(field)
+            if not isinstance(ids,list) or not ids or len(set(ids))!=len(ids) or not set(ids)<=allowed or n.get(count_field)!=len(ids):_s03_bad("Invalid neighborhood scope: "+field)
+        confidence=n.get("neighborhood_confidence")
+        if type(confidence) not in (float,int) or not math.isfinite(confidence) or not 0<=confidence<=1:_s03_bad("Invalid neighborhood confidence.")
+        pe=n.get("paragraph_evidence")
+        if not isinstance(pe,list) or {p.get("paragraph_id") for p in pe}!=set(n["shared_paragraph_ids"]) or len(pe)!=n["shared_paragraph_count"]:_s03_bad("Invalid paragraph evidence.")
+        observed_sections=set();observed_blocks=set()
+        for p in pe:
+            for side in ("left_occurrence","right_occurrence"):
+                o=p.get(side)
+                if not isinstance(o,Mapping):_s03_bad("Missing occurrence evidence.")
+                b=blocks.get(o.get("block_id"));a1,b1=o.get("article_start_char"),o.get("article_end_char")
+                if b is None or o.get("section_id")!=b.get("section_id") or o.get("paragraph_id")!=p["paragraph_id"] or b.get("paragraph_id")!=p["paragraph_id"] or type(a1) is not int or type(b1) is not int or not b["start_char"]<=a1<b1<=b["end_char"] or not isinstance(o.get("mention_text"),str) or not o["mention_text"]:
+                    _s03_bad("Neighborhood occurrence scope invalid.")
+                observed_sections.add(o["section_id"]);observed_blocks.add(o["block_id"])
+        # Shared inventories may contain additional occurrences beyond nearest pair;
+        # require nearest pair evidence to be covered, not imply equality.
+        if not observed_sections<=set(n["shared_section_ids"]) or not observed_blocks<=set(n["shared_block_ids"]):_s03_bad("Neighborhood occurrence not covered by shared scope.")

@@ -2164,10 +2164,18 @@ function saveRejectedSet(){ try { localStorage.setItem(IL_REJECTED_SET_KEY, JSON
 /* === Rejection helpers (scoped) === */
 function rejectedKey(type, phrase){ return `${type}:${norm(phrase)}`; }
 function isRejected(type, phrase){
+  if(lcPhase12ReadLifecycleV2()){
+    const rows=Array.isArray(window.LC_REJECTED_LINKS)?window.LC_REJECTED_LINKS:[];
+    const doc=String(window.LC_ACTIVE_DOC_ID||"");
+    return rows.some(row=>norm(row?.phrase||row?.anchor)===norm(phrase) &&
+      row.document_id===doc &&
+      ((row.kind||"engine")===type || (row.kind||"engine")==="engine" || type==="engine"));
+  }
   window.REJECTED_SET = window.REJECTED_SET || new Set();
   return window.REJECTED_SET.has(rejectedKey(type, phrase));
 }
 function rejectPhrase(phrase, type="engine"){
+  if(lcPhase12ReadLifecycleV2()) return; // canonical state is written by the decision boundary
   const p = norm(phrase);
   window.REJECTED_SET = window.REJECTED_SET || new Set();
   window.REJECTED_SET.add(rejectedKey(type, p));
@@ -2909,6 +2917,7 @@ btnNextDoc?.addEventListener("click", () => {
  *   { applied, skippedNoHref, skippedNoText }
  */
 async function bulkApplyInContainer(root) {
+  if (root!==viewerEl || !lcPhase12LinkContextD()) return {applied:0,skippedNoHref:0,skippedNoText:0};
   if (!root) {
     console.log("[BulkApply] ABORT: no root container");
     return { applied: 0, skippedNoHref: 0, skippedNoText: 0 };
@@ -3081,13 +3090,12 @@ async function bulkApplyInContainer(root) {
       a.title = title;
       a.dataset.title = title;
     }
-    if (urlAttr && !a.dataset.url) a.dataset.url = urlAttr;
+    a.dataset.url = href;
     if (confidence) a.dataset.runtimeNormalizedScore = String(confidence);
 
     a.setAttribute("data-phrase", encodeURIComponent(phrase));
     mark.replaceWith(a);
-    lcPhase12CommitWorkingLinkV2("after_manual_link_change", root);
-
+    // Save DOM and decision together; no separate pre-decision checkpoint.
     // Save applied state + emit LINK_SUGGESTION_ACCEPTED
     try {
       rememberAppliedLink(phrase, topicId, href, title, kind);
@@ -3632,6 +3640,8 @@ function updateHighlightBadge(){
   highlightCountBadge.textContent = String(count);
 }
 function underlineLinkedPhrases(){
+  // The bound document's persisted HTML owns actual links, not an unscoped phrase cache.
+  if(lcPhase12ReadLifecycleV2()) return;
   if (!viewerEl || !LINKED_SET.size) return;
   const walker=document.createTreeWalker(viewerEl, NodeFilter.SHOW_TEXT,null);
   const phrases=Array.from(LINKED_SET).sort((a,b)=>b.length-a.length);
@@ -4547,96 +4557,10 @@ async function applyAllAcrossDocs() {
 // Bulk apply helpers (current doc)
 // ---------------------------------------------------------------------------
 function rememberAppliedLink(phrase, topicId, url, title, kind) {
-  console.log("[DecisionDebug] rememberAppliedLink called", {
-    phrase,
-    topicId,
-    url,
-    title,
-    kind
-  });
-  const pNorm = norm(phrase);
-  const key = `${pNorm}|${topicId || ""}|${url || ""}`;
-
-  // Ensure globals exist
-  if (!window.LINKED_SET) window.LINKED_SET = new Set();
-  if (!window.LINKED_MAP) window.LINKED_MAP = new Map();
-  if (!Array.isArray(window.APPLIED_LINKS)) window.APPLIED_LINKS = [];
-
-  LINKED_SET.add(pNorm);
-  LINKED_MAP.set(pNorm, { phrase, topicId, url, title, kind });
-
-  if (!rememberAppliedLink._seen) rememberAppliedLink._seen = new Set();
-  if (!rememberAppliedLink._seen.has(key)) {
-    rememberAppliedLink._seen.add(key);
-    APPLIED_LINKS.push({ phrase, topicId, url, title, kind });
-
-    // Decision memory: only save ACCEPTED after a link is actually applied.
-    try {
-      const workspaceId =
-        window.LC_WORKSPACE_ID ||
-        window.CURRENT_WORKSPACE_ID ||
-        getCurrentWorkspaceId("");
-      const docId =
-        (window.LC_ACTIVE_DOC_ID || null) ||
-        (docs && currentIndex >= 0 && docs[currentIndex]
-          ? (docs[currentIndex].doc_id || docs[currentIndex].docId || null)
-          : null);
-
-      const phraseCtx = {
-        workspaceId,
-        docId,
-        phraseText: phrase,
-        sectionType: "BODY",
-        intent: "INFO",
-        entities: []
-      };
-
-      const candidate = {
-        id: topicId || "",
-        title: title || phrase,
-        url: url || "",
-        sourceType: kind || "applied",
-        isExternal: kind === "external",
-        entities: []
-      };
-
-      if (typeof emitDecision === "function") {
-        emitDecision("LINK_SUGGESTION_ACCEPTED", phraseCtx, candidate, {
-          uiControl: "apply-link",
-          kind,
-          source: "rememberAppliedLink"
-        }).catch(e => console.warn("[Decision] accepted emit failed", e));
-
-        try {
-          window.LC_ACCEPTED_LINKS = window.LC_ACCEPTED_LINKS || [];
-          window.LC_ACCEPTED_LINKS.push({
-            phrase,
-            topicId,
-            url,
-            title,
-            kind,
-            accepted_at: new Date().toISOString()
-          });
-
-          if (typeof window.lcAutosaveWorkspaceSession === "function") {
-            lcPhase12DispatchAutosaveEventV2("after_accept_link")
-              .then(function(result){
-                // Save status owned by centralized scheduler.
-              })
-              .catch(function(err){
-                console.warn("[LinkCraftor Autosave] after accept link failed:", err);
-                window.lcSetAutosaveStatus?.("error", err);
-              });
-          }
-        } catch (autosaveErr) {
-          console.warn("[LinkCraftor Autosave] after accept link setup failed:", autosaveErr);
-        }
-
-      }
-    } catch (e) {
-      console.warn("[Decision] accepted emit setup failed", e);
-    }
-  }
+  const token=lcPhase12LinkContextD();
+  if(!token)return false;
+  return lcPhase12RecordLinkD(token,"LINK_SUGGESTION_ACCEPTED",
+    {phrase,topicId,url,title,kind},false);
 }
 
 /**
@@ -4676,12 +4600,11 @@ function autoApplyMarksInCurrentDoc() {
 const btnResetLinked = $("btnResetLinked");
 const resetLinkedToast = $("resetLinkedToast");
 btnResetLinked?.addEventListener("click", () => {
+  if(!lcPhase12ClearLinkRowsD(null,true)) return;
   LINKED_SET = new Set();
   LINKED_MAP = new Map();
   APPLIED_LINKS = [];
-  saveLinkedSet();
-  window.REJECTED_SET = new Set();
-  saveRejectedSet();
+  rebuildRejectionsPanel();
 
   if (viewerEl) {
     const uds = Array.from(viewerEl.querySelectorAll(".lc-underlined"));
@@ -4707,6 +4630,7 @@ btnResetLinked?.addEventListener("click", () => {
   rebuildEngineHighlightsPanel();
 
   lcPhase12CommitWorkingLinkV2("after_manual_link_change");
+  try { rebuildLinkedPhrasesList(); } catch {}
   if (resetLinkedToast) {
     resetLinkedToast.textContent = "Linked & rejected phrases cleared";
     setTimeout(() => (resetLinkedToast.textContent = ""), 1200);
@@ -5271,6 +5195,8 @@ function renderDoc(i){
   if (allDocs) allDocs.value = String(activeDocId || "");
 
   updateDocNavButtons();
+  rebuildRejectionsPanel();
+  try { rebuildLinkedPhrasesList(); } catch {}
   underlineLinkedPhrases();
   highlightBucketKeywords();
   updateHighlightBadge();
@@ -5822,7 +5748,6 @@ async function boot() {
 
   loadLinkedSet();
   loadRejectedSet();
-  wireDecisionButtons();
   LINKED_MAP = new Map();
   loadImportedUrlsLocal();
 
@@ -5930,7 +5855,14 @@ async function boot() {
     updateHighlightBadge,
     rebuildEngineHighlightsPanel,
     saveLinkedSet,
-    onLinkCommitted: () => lcPhase12CommitWorkingLinkV2("after_manual_link_change"),
+    getLinkContext: lcPhase12LinkContextD,
+    canCommitLink: lcPhase12LinkContextMatchesD,
+    isLinkApplied: (phrase,url) => {
+      const token=lcPhase12LinkContextD();
+      return !!token && (window.LC_ACCEPTED_LINKS||[]).some(r=>
+        r?.document_id===token.document_id && norm(r.phrase||r.anchor)===norm(phrase) && r.url===url);
+    },
+    onLinkCommitted: lcPhase12RecordLinkD,
     state: {
       LINKED_SET,
       LINKED_MAP,
@@ -5948,6 +5880,9 @@ async function boot() {
     getViewerEl: () => viewerEl,
     isRejected: (type, phrase) => isRejected(type, phrase),
   });
+
+  // Initialize the actual scoped link panels once as part of normal Editor boot.
+  bootLinkPanelsD();
 
   // First paint of bucket highlights on load
   highlightBucketKeywords();
@@ -6190,15 +6125,11 @@ alert(`Draft saved to backend. Total drafts: ${rows.length}`);
   // ---------------------------------------------------------------------------
 // Boot
 // ---------------------------------------------------------------------------
-async function bootExtras() {
-  console.log("APP.JS ACTIVE VERSION: HELLO FROM TOP");
-
-  const ws = getCurrentWorkspaceId("");
-  if (ws) {
-    await updateUnifiedImportCount(ws);
-  }
-
+function bootLinkPanelsD() {
+  // Only the existing link-panel initialization belongs here; no legacy import request.
   initRejectionsUI({
+    readScoped: lcPhase12RejectionsD,
+    changeScoped: lcPhase12RestoreRejectionD,
     onChange: () => {
       try { LR_rebuild(); } catch {}
       try { rebuildLinkedPhrasesList(); } catch {}
@@ -6207,6 +6138,7 @@ async function bootExtras() {
 
   initLinkedPhrasesUI({
     onUndoPhrase: (phrase) => {
+      if(!lcPhase12ClearLinkRowsD(phrase))return false;
       console.log("[LinkedPhrases] undo phrase:", phrase);
       const key = norm(phrase);
       LINKED_SET.delete(key);
@@ -6214,7 +6146,7 @@ async function bootExtras() {
       for (let i = APPLIED_LINKS.length - 1; i >= 0; i--) {
         if (norm(APPLIED_LINKS[i]?.phrase || "") === key) APPLIED_LINKS.splice(i, 1);
       }
-      saveLinkedSet();
+      return true;
     },
     onChange: () => {
       lcPhase12CommitWorkingLinkV2("after_manual_link_change");
@@ -6232,138 +6164,86 @@ async function bootExtras() {
 // Layer 1.3 Ã¢â‚¬â€ Wire ? Accept / ? Reject buttons to /api/engine/decision
 // (Event delegation on viewerEl; no UI logic changes beyond emitting decisions)
 // =====================================================
-function wireDecisionButtons(){
-  if (!viewerEl) return;
-  if (viewerEl.dataset.decisionWired === "1") return;
-  viewerEl.dataset.decisionWired = "1";
-
-  viewerEl.addEventListener("click", async (e) => {
-    const btn = e.target?.closest?.("button.kw-btn.kw-accept, button.kw-btn.kw-reject");
-    if (!btn) return;
-
-    const mark = btn.closest("mark.kwd");
-    if (!mark) return;
-
-    // Identify action type
-    const isAccept = btn.classList.contains("kw-accept");
-    // IMPORTANT:
-    // Accept button only opens/reviews the suggestion.
-    // It must NOT save LINK_SUGGESTION_ACCEPTED.
-    // Final acceptance is saved only when Apply Link / Bulk Apply actually inserts a link.
-    if (isAccept) {
-      console.log("[Decision] Accept clicked: review/open only; no accepted decision saved yet.");
-      return;
-    }
-
-    const eventType = "LINK_SUGGESTION_REJECTED";
-
-    // Phrase
-    let phrase = "";
-    try {
-      phrase = decodeURIComponent(mark.getAttribute("data-phrase") || "").trim();
-    } catch {
-      phrase = String(mark.getAttribute("data-phrase") || "").trim();
-    }
-    if (!phrase) phrase = (mark.textContent || "").replace(/[??]/g, "").trim();
-
-    // Build phraseCtx (reuse your existing helper)
-    const baseCtx = (typeof buildPhraseContext === "function") ? buildPhraseContext(phrase) : { phraseText: phrase };
-
-    const workspaceId =
-        window.LC_WORKSPACE_ID ||
-        window.CURRENT_WORKSPACE_ID ||
-        getCurrentWorkspaceId("");
-    const docId =
-      (window.LC_ACTIVE_DOC_ID || null) ||
-      (docs && currentIndex >= 0 && docs[currentIndex] ? (docs[currentIndex].doc_id || docs[currentIndex].docId || null) : null);
-
-    const phraseCtx = {
-      workspaceId,
-      docId,
-      phraseText: phrase,
-      contextType: baseCtx.contextType || null,
-      sectionType: "BODY",
-      intent: "INFO",
-      entities: Array.isArray(baseCtx.entities) ? baseCtx.entities : []
-    };
-
-    // Candidate (from mark dataset, with fallback metadata lookup)
-    const kind = String(mark.getAttribute("data-kind") || "").toLowerCase();
-
-    let url  = String(mark.getAttribute("data-url") || "").trim();
-    let title = String(mark.getAttribute("data-title") || "").trim();
-    let topicId = String(mark.getAttribute("data-topic-id") || "").trim();
-
-    // If this specific clicked mark has no metadata, search sibling/current marks
-    // for the same phrase that may carry resolver metadata.
-    if (!url && !title && !topicId) {
-      try {
-        const samePhraseMarks = Array.from(viewerEl.querySelectorAll("mark.kwd"))
-          .filter(m => {
-            let mp = "";
-            try {
-              mp = decodeURIComponent(m.getAttribute("data-phrase") || "").trim();
-            } catch {
-              mp = String(m.getAttribute("data-phrase") || "").trim();
-            }
-            return norm(mp) === norm(phrase);
-          });
-
-        const metadataMark = samePhraseMarks.find(m =>
-          String(m.getAttribute("data-url") || "").trim() ||
-          String(m.getAttribute("data-title") || "").trim() ||
-          String(m.getAttribute("data-topic-id") || "").trim()
-        );
-
-        if (metadataMark) {
-          url = String(metadataMark.getAttribute("data-url") || "").trim();
-          title = String(metadataMark.getAttribute("data-title") || "").trim();
-          topicId = String(metadataMark.getAttribute("data-topic-id") || "").trim();
-        }
-      } catch (e) {
-        console.warn("[Decision] reject metadata fallback failed", e);
-      }
-    }
-
-    const candidate = {
-      id: topicId || "",
-      title: title || phrase,
-      url: url || "",
-      sourceType: kind || "engine",
-      isExternal: kind === "external",
-      entities: Array.isArray(baseCtx.entities) ? baseCtx.entities : []
-    };
-
-    // Emit decision (do not block UI)
-    await emitDecision(eventType, phraseCtx, candidate, {
-      uiControl: isAccept ? "kw-accept" : "kw-reject",
-      kind
-    });
-
-      try {
-        window.LC_REJECTED_LINKS = window.LC_REJECTED_LINKS || [];
-        window.LC_REJECTED_LINKS.push({
-          phrase,
-          topicId,
-          url,
-          title,
-          kind,
-          rejected_at: new Date().toISOString()
-        });
-
-        if (typeof window.lcAutosaveWorkspaceSession === "function") {
-          const autosaveResult = await lcPhase12DispatchAutosaveEventV2("after_reject_link");
-
-          // Save status owned by centralized scheduler.
-        }
-      } catch (autosaveErr) {
-        console.warn("[LinkCraftor Autosave] after reject link failed:", autosaveErr);
-        window.lcSetAutosaveStatus?.("error", autosaveErr);
-      }
-
-  }, true);
+// One synchronous canonical mutation boundary for actual link decisions.
+function lcPhase12LinkContextD(){
+  const ctx=lcPhase12ReadLifecycleV2();
+  const rt=lcPhase12RuntimeV2();
+  const state=lcPhase12GetLiveBridgeV2()?.inspect();
+  const id=docs[currentIndex]?.doc_id || docs[currentIndex]?.docId;
+  if(!ctx || !id || String(window.LC_ACTIVE_DOC_ID)!==String(id) ||
+     rt.hydrating || rt.operation || rt.upload || lcPhase12StartupRecoveryV1() ||
+     lcPhase12DurableReviewStateV1() || !state?.confirmed || state.conflict)
+    return null;
+  return {...ctx,document_id:String(id)};
 }
-
+function lcPhase12LinkContextMatchesD(token,mark){
+  const now=lcPhase12LinkContextD();
+  return !!(now && token && lcPhase12SameLifecycleV2(now,token) &&
+      now.document_id===token.document_id && (!mark || viewerEl?.contains(mark)));
+}
+function lcPhase12RecordLinkD(token,eventType,meta,manual=false){
+  if(!lcPhase12LinkContextMatchesD(token)) return false;
+  const reject=eventType==="LINK_SUGGESTION_REJECTED";
+  const stamp=new Date().toISOString();
+  const record={...meta,document_id:token.document_id,
+    [reject?"rejected_at":"accepted_at"]:stamp};
+  const name=reject?"LC_REJECTED_LINKS":"LC_ACCEPTED_LINKS";
+  const list=Array.isArray(window[name])?window[name]:[];
+  const same=row=>row?.document_id===record.document_id &&
+    norm(row.phrase)===norm(record.phrase) &&
+    String(row.topicId||"")===String(record.topicId||"") &&
+    String(row.url||"")===String(record.url||"");
+  const existing=list.some(same);
+  if(!existing) window[name]=[...list,record];
+  if(manual && !reject){
+    const manualRows=Array.isArray(window.LC_MANUAL_LINKS)?window.LC_MANUAL_LINKS:[];
+    if(!manualRows.some(same)) window.LC_MANUAL_LINKS=[...manualRows,record];
+  }
+  if(!existing){
+    const decisions=Array.isArray(window.LC_LINK_DECISIONS)?window.LC_LINK_DECISIONS:[];
+    window.LC_LINK_DECISIONS=[...decisions,{...record,eventType,timestamp:stamp}];
+  }
+  // Capture DOM and canonical records together, before asynchronous feedback.
+  if(!lcPhase12CommitWorkingLinkV2(reject?"after_reject_link":"after_accept_link")) return false;
+  if(reject) rebuildRejectionsPanel();
+  if(!existing){
+    void window.LC_registerLinkFeedback(reject?"reject":"accept",{
+      eventType,workspaceId:token.workspace_id,docId:token.document_id,
+      phraseText:record.phrase,targetId:record.topicId,url:record.url,
+      title:record.title,kind:record.kind
+    });
+  }
+  return true;
+}
+function lcPhase12RejectionsD(){
+  const context=lcPhase12ReadLifecycleV2();
+  if(!context)return null;
+  const doc=String(window.LC_ACTIVE_DOC_ID||"");
+  const rows=Array.isArray(window.LC_REJECTED_LINKS)?window.LC_REJECTED_LINKS:[];
+  return new Set(rows.filter(r=>r?.document_id===doc && (r.phrase||r.anchor))
+    .map(r=>rejectedKey(r.kind||"engine",r.phrase||r.anchor)));
+}
+function lcPhase12RestoreRejectionD(key){
+  const token=lcPhase12LinkContextD();
+  if(!token)return false;
+  const rows=Array.isArray(window.LC_REJECTED_LINKS)?window.LC_REJECTED_LINKS:[];
+  window.LC_REJECTED_LINKS=rows.filter(r=>r?.document_id!==token.document_id ||
+    (key!==null && rejectedKey(r.kind||"engine",r.phrase||r.anchor)!==key));
+  return lcPhase12CommitWorkingLinkV2("after_manual_link_change");
+}
+function lcPhase12ClearLinkRowsD(phrase,includeRejected=false){
+  const token=lcPhase12LinkContextD();
+  if(!token)return false;
+  const names=["LC_ACCEPTED_LINKS","LC_MANUAL_LINKS"];
+  if(includeRejected)names.push("LC_REJECTED_LINKS");
+  for(const name of names){
+    const rows=Array.isArray(window[name])?window[name]:[];
+    // Legacy rows have no document identity: preserve rather than guess ownership.
+    window[name]=rows.filter(r=>r?.document_id!==token.document_id ||
+      (phrase!=null && norm(r.phrase||r.anchor)!==norm(phrase)));
+  }
+  return true;
+}
 
 
 // DOM ready wrapper
@@ -11485,10 +11365,6 @@ window.LC_openWorkspaceFileInEditor = async function(workspaceId, sessionId){
     try { refreshDropdown(); } catch(e) {}
     try { updateDocNavButtons(); } catch(e) {}
 
-    if (!restoreValidation.empty) {
-      renderDoc(restoreValidation.activeIndex);
-    }
-
     try {
       const importsBlock = data.imported_sitemaps || {};
       const imported = Array.isArray(importsBlock.imported_urls) ? importsBlock.imported_urls : [];
@@ -11529,6 +11405,10 @@ window.LC_openWorkspaceFileInEditor = async function(workspaceId, sessionId){
         data.decisions.decisions;
     } else {
       window.LC_LINK_DECISIONS = [];
+    }
+
+    if (!restoreValidation.empty) {
+      renderDoc(restoreValidation.activeIndex);
     }
 
     const baselineResult =

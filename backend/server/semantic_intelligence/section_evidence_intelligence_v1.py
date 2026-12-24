@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from collections import Counter, defaultdict
 from typing import Any, Mapping
@@ -21,6 +22,134 @@ def _stable_id(prefix: str, *parts: Any) -> str:
         raw.encode("utf-8")
     ).hexdigest()[:12]
     return f"{prefix}_{digest}"
+
+
+
+def _s04_need(ok, message):
+    if not ok:
+        raise SectionEvidenceIntelligenceError(message)
+
+
+def _s04_key(value):
+    _s04_need(isinstance(value,list) and len(value)==3 and all(x is None or isinstance(x,str) for x in value) and bool(value[0]) and bool(value[1]), "Invalid semantic identity key.")
+    return tuple(value)
+
+
+def _s04_inventory(obj,selected,complete,count,total,truncated):
+    a,b=obj.get(selected),obj.get(complete)
+    c,d,e=(obj.get(k) for k in (count,total,truncated))
+    _s04_need(isinstance(a,list) and isinstance(b,list) and all(type(x) is int for x in (c,d,e)) and 0<=c<=d and e==d-c and len(a)==c and len(b)==d and a==b[:c],"Incomplete or inconsistent "+complete)
+    return b
+
+
+def _s04_entities(e):
+    full=_s04_inventory(e,"semantic_objects","complete_semantic_objects","semantic_object_count","eligible_object_count","truncated_object_count")
+    keys=set()
+    for x in full:
+        k=_s04_key(x.get("semantic_identity_key"))
+        _s04_need(k not in keys,"Duplicate semantic object identity.")
+        keys.add(k)
+    return full
+
+
+def _s04_neighborhoods(g):
+    full=_s04_inventory(g,"neighborhoods","complete_neighborhoods","neighborhood_count","eligible_neighborhood_count","truncated_neighborhood_count")
+    seen=set()
+    for n in full:
+        a,b=(_s04_key(n.get(side+"_semantic_identity_key")) for side in ("left","right"))
+        keys=sorted(json.dumps(list(x),ensure_ascii=False,separators=(",",":")) for x in (a,b))
+        nid="phrase_neighborhood_"+hashlib.sha256(json.dumps([g["article_id"],keys],ensure_ascii=False,separators=(",",":")).encode()).hexdigest()
+        _s04_need(a!=b and n.get("neighborhood_id")==nid and nid not in seen,"Invalid or duplicate neighborhood identity.")
+        seen.add(nid)
+    return full
+
+
+def _s04_topic_pairs(t,pairs):
+    links=t.get("link_intents");anchors=t.get("anchor_purposes")
+    _s04_need(isinstance(links,list) and isinstance(anchors,list),"Missing intent inventories.")
+    expected={(nid,sid,key) for (nid,sid),(left,right) in pairs.items() for key in (left,right)}
+    observed=set()
+    for x in links:
+        k=(x.get("neighborhood_id"),x.get("section_id"))
+        _s04_need(k in pairs and k not in observed and tuple(_s04_key(x.get(side+"_semantic_identity_key")) for side in ("left","right"))==pairs[k],"Invalid link intent identity.")
+        observed.add(k)
+    _s04_need(observed==set(pairs),"Incomplete link intent coverage.")
+    actual={(x.get("neighborhood_id"),x.get("section_id"),_s04_key(x.get("semantic_identity_key"))) for x in anchors}
+    _s04_need(actual==expected and len(actual)==len(anchors),"Incomplete or duplicate anchor-purpose coverage.")
+
+
+def _s04_validate_inputs(t,g,e,r):
+    full=_s04_entities(e);neighborhoods=_s04_neighborhoods(g)
+    model=r["semantic_reading_model"]
+    sections={s["section_id"] for s in model["sections"]}
+    objects={_s04_key(x["semantic_identity_key"]):x for x in full}
+    _s04_need(g.get("semantic_object_count")==len(full),"Neighborhood semantic object population mismatch.")
+    for x in full:
+        ids=x.get("section_ids"); mentions=x.get("evidence")
+        _s04_need(isinstance(ids,list) and set(ids)<=sections and isinstance(mentions,list),"Invalid object evidence section inventory.")
+        _s04_need(set(ids)=={m.get("section_id") for m in mentions if m.get("section_id") is not None},"Object section evidence mismatch.")
+    pairs={}
+    for n in neighborhoods:
+        left,right=(_s04_key(n[side+"_semantic_identity_key"]) for side in ("left","right"))
+        ids=n.get("shared_section_ids")
+        _s04_need(left in objects and right in objects and isinstance(ids,list) and ids and len(ids)==len(set(ids)) and set(ids)<=sections and set(ids)<=set(objects[left]["section_ids"])&set(objects[right]["section_ids"]),"Invalid neighborhood section or endpoint identity.")
+        for sid in ids:pairs[n["neighborhood_id"],sid]=(left,right)
+    _s04_topic_pairs(t,pairs)
+
+
+def _s04_statement_map(r):
+    evidence=r.get("article_linguistic_evidence",{})
+    projection=evidence.get("canonical_offset_evidence",{})
+    _s04_need(projection.get("body_sha256")==r["content_hash"] and type(projection.get("body_length")) is int,"Missing canonical offset authority.")
+    sources=projection.get("unit_sources",{})
+    units={}
+    for u in evidence.get("linguistic_units",[]):
+        if u.get("region")=="BODY":
+            uid=u.get("unit_id");_s04_need(uid not in units,"Duplicate linguistic body unit.");units[uid]=u
+    blocks=r["semantic_reading_model"]["blocks"]
+    _s04_need(set(units)=={"BLOCK:"+b["block_id"] for b in blocks if b.get("block_type")!="heading" and b["text"].strip()},"Incomplete linguistic body inventory.")
+    result={}
+    for b in blocks:
+        if not b.get("sentences"):
+            _s04_need(b.get("block_type")=="heading" or not b["text"].strip(),"Missing structural sentences.")
+            continue
+        uid="BLOCK:"+b["block_id"];u=units.get(uid)
+        _s04_need(u is not None and u.get("section_id")==b["section_id"] and u.get("text")==b["text"],"Linguistic body unit mismatch.")
+        text=b["text"];loc=sources.get(uid,[])
+        _s04_need(len(loc)==1 and loc[0].get("source_kind")=="CANONICAL_BODY" and loc[0].get("block_id")==b["block_id"],"Nonlinear or missing source mapping.")
+        start,end=loc[0]["start_char"],loc[0]["end_char"]
+        _s04_need(type(start) is int and type(end) is int and 0<=start<end<=projection["body_length"] and end-start==len(text) and b["start_char"]<=start<end<=b["end_char"],"Invalid canonical source range.")
+        tokens=u.get("tokens");sentences=u.get("sentences")
+        _s04_need(isinstance(tokens,list) and isinstance(sentences,list),"Missing linguistic evidence.")
+        for record,field in [(x,"text") for x in tokens]+[(x,"surface_text") for x in sentences]:
+            a,c=record.get("start_char"),record.get("end_char")
+            _s04_need(type(a) is int and type(c) is int and 0<=a<c<=len(text) and text[a:c]==record.get(field),"Invalid linguistic span.")
+        cursor=0
+        for s in b["sentences"]:
+            txt=s["text"].strip();a=text.find(txt,cursor);c=a+len(txt)
+            _s04_need(bool(txt) and a>=cursor and not text[cursor:a].strip(),"Cannot reconcile canonical structural sentence.")
+            cursor=c
+            ss=[x for x in sentences if x["start_char"]<c and x["end_char"]>a]
+            ts=[x for x in tokens if a<=x["start_char"] and x["end_char"]<=c]
+            form="UNRESOLVED_STATEMENT"
+            probe=txt.rstrip("\"'”’)]}").rstrip()
+            if probe.endswith("?"):form="QUESTION"
+            else:
+                # Keep structural sentence identity. Only assign a grammatical
+                # statement type when its linguistic sentence is unambiguous.
+                if len(ss)==1 and not any(x["start_char"]<a<x["end_char"] or x["start_char"]<c<x["end_char"] for x in tokens):
+                    roots=[x for x in ts if x.get("dependency")=="ROOT"]
+                    if len(roots)==1:
+                        root=roots[0];children=[x for x in ts if x.get("head_index")==root.get("token_index") and x is not root]
+                        subject=any(str(x.get("dependency","")).startswith(("nsubj","csubj","expl")) for x in children)
+                        verbal=root.get("pos") in ("VERB","AUX") or any(x.get("dependency")=="cop" for x in children)
+                        if not subject and root.get("pos")=="VERB" and root.get("tag")=="VB":form="INSTRUCTION"
+                        elif subject and verbal:form="COMPLETE_STATEMENT"
+                        else:form="FRAGMENT_OR_CAPTION_LIKE"
+            _s04_need(s["sentence_id"] not in result,"Duplicate canonical structural sentence.")
+            result[s["sentence_id"]]={"reader_unit_id":uid,"unit_start_char":a,"unit_end_char":c,"article_start_char":start+a,"article_end_char":start+c,"grammatical_statement_form":form,"linguistic_sentence_count":len(ss)}
+        _s04_need(not text[cursor:].strip(),"Unrepresented structural body text.")
+    return result
 
 
 def validate_section_evidence_intake_v1(
@@ -251,6 +380,8 @@ def validate_section_evidence_intake_v1(
             "Topic Intent section coverage does not match "
             "canonical section structure."
         )
+
+    _s04_validate_inputs(topic_intent_result, phrase_neighborhood_result, entity_concept_result, runtime_reader_result)
 
     return {
         "schema_version":
@@ -1177,9 +1308,7 @@ def attach_entity_concept_evidence_v1(
         "section_evidence_units"
     )
 
-    semantic_objects = entity_concept_result.get(
-        "semantic_objects"
-    )
+    semantic_objects = _s04_entities(entity_concept_result)
 
     if not isinstance(units, list):
         raise SectionEvidenceIntelligenceError(
@@ -1278,6 +1407,7 @@ def attach_entity_concept_evidence_v1(
             })
 
             section_objects.append({
+                "semantic_identity_key": list(semantic_object["semantic_identity_key"]),
                 "canonical_text":
                     semantic_object.get(
                         "canonical_text"
@@ -1624,9 +1754,7 @@ def attach_phrase_neighborhood_evidence_v1(
         "section_evidence_units"
     )
 
-    neighborhoods = phrase_neighborhood_result.get(
-        "neighborhoods"
-    )
+    neighborhoods = _s04_neighborhoods(phrase_neighborhood_result)
 
     if not isinstance(units, list):
         raise SectionEvidenceIntelligenceError(
@@ -1728,6 +1856,8 @@ def attach_phrase_neighborhood_evidence_v1(
                 )
 
             evidence = {
+                "left_semantic_identity_key": list(neighborhood["left_semantic_identity_key"]),
+                "right_semantic_identity_key": list(neighborhood["right_semantic_identity_key"]),
                 "neighborhood_id":
                     neighborhood_id,
 
@@ -2672,6 +2802,7 @@ def extract_statement_claim_evidence_v1(
         for section_id in canonical_order
     }
 
+    statement_map = _s04_statement_map(runtime_reader_result)
     seen_sentence_ids: set[str] = set()
 
     total_statement_count = 0
@@ -2774,38 +2905,10 @@ def extract_statement_claim_evidence_v1(
                     "Canonical sentence text is empty."
                 )
 
-            # Remove closing quote/bracket characters only for
-            # punctuation-form inspection. Exact source text is preserved.
-            punctuation_probe = text.rstrip(
-                "\"'??)]}"
-            ).rstrip()
-
-            is_question = punctuation_probe.endswith("?")
-            is_exclamation = punctuation_probe.endswith("!")
-            is_period_terminated = punctuation_probe.endswith(".")
-
-            complete_sentence = (
-                is_question
-                or is_exclamation
-                or is_period_terminated
-            )
-
-            # Conservative claim-candidate rule:
-            # - must be a complete canonical sentence
-            # - questions are not claims
-            #
-            # No truth/support/strength judgment occurs here.
-            claim_candidate = (
-                complete_sentence
-                and not is_question
-            )
-
-            if is_question:
-                statement_form = "QUESTION"
-            elif complete_sentence:
-                statement_form = "COMPLETE_STATEMENT"
-            else:
-                statement_form = "FRAGMENT_OR_CAPTION_LIKE"
+            provenance = statement_map[sentence_id]
+            statement_form = provenance["grammatical_statement_form"]
+            complete_sentence = statement_form in ("COMPLETE_STATEMENT", "QUESTION", "INSTRUCTION")
+            claim_candidate = statement_form == "COMPLETE_STATEMENT"
 
             metadata = sentence.get(
                 "metadata"
@@ -2815,6 +2918,7 @@ def extract_statement_claim_evidence_v1(
                 metadata = {}
 
             statement_record = {
+                **provenance,
                 "statement_evidence_id":
                     _stable_id(
                         "statement_evidence",
@@ -3372,12 +3476,27 @@ def score_evidence_strength_v1(
             dict[str, Any]
         ] = []
 
-        for claim in (
-            claim_evidence.get(
-                "claim_candidates"
-            )
-            or []
-        ):
+        # Index canonical mention blocks and left endpoint identities once
+        # per section. Retain original ordering of all matching records.
+        claims = claim_evidence.get("claim_candidates") or []
+        objects_by_block = {}
+        neighborhoods_by_left = {}
+        if claims:
+            for obj in semantic_objects:
+                if not isinstance(obj, Mapping):
+                    continue
+                for bid in dict.fromkeys(
+                    m.get("block_id") for m in obj.get("mentions", [])
+                    if m.get("source_kind") == "CANONICAL_BODY"
+                ):
+                    objects_by_block.setdefault(bid, []).append(obj)
+            for index, neighborhood in enumerate(neighborhoods):
+                if not isinstance(neighborhood, Mapping):
+                    continue
+                key = tuple(neighborhood["left_semantic_identity_key"])
+                neighborhoods_by_left.setdefault(key, []).append(index)
+
+        for claim in claims:
             if not isinstance(claim, Mapping):
                 raise SectionEvidenceIntelligenceError(
                     "Invalid claim candidate."
@@ -3408,51 +3527,27 @@ def score_evidence_strength_v1(
 
             entity_matches = []
 
-            for obj in semantic_objects:
-                if not isinstance(
-                    obj,
-                    Mapping,
-                ):
-                    continue
-
-                object_block_ids = set(
-                    obj.get(
-                        "section_block_ids"
-                    )
-                    or []
-                )
-
-                object_paragraph_ids = set(
-                    obj.get(
-                        "section_paragraph_ids"
-                    )
-                    or []
-                )
-
-                if (
-                    block_id in object_block_ids
-                    or paragraph_id
-                    in object_paragraph_ids
-                ):
+            for obj in objects_by_block.get(block_id, ()):
+                if any(m.get("block_id")==block_id and m.get("source_kind")=="CANONICAL_BODY"
+                       and type(m.get("article_start_char")) is int and type(m.get("article_end_char")) is int
+                       and claim["article_start_char"]<=m["article_start_char"]<m["article_end_char"]<=claim["article_end_char"]
+                       for m in obj.get("mentions",[])):
                     entity_matches.append({
-                        "canonical_text":
-                            obj.get(
-                                "canonical_text"
-                            ),
-                        "semantic_kind":
-                            obj.get(
-                                "semantic_kind"
-                            ),
+                        "canonical_text": obj.get("canonical_text"),
+                        "semantic_kind": obj.get("semantic_kind"),
+                        "semantic_identity_key": obj["semantic_identity_key"],
                     })
 
+            grounded_keys = {tuple(x["semantic_identity_key"]) for x in entity_matches}
             neighborhood_matches = []
 
-            for neighborhood in neighborhoods:
-                if not isinstance(
-                    neighborhood,
-                    Mapping,
-                ):
-                    continue
+            candidate_indexes = sorted(
+                index
+                for key in grounded_keys
+                for index in neighborhoods_by_left.get(key, ())
+            )
+            for index in candidate_indexes:
+                neighborhood = neighborhoods[index]
 
                 shared_blocks = set(
                     neighborhood.get(
@@ -3469,11 +3564,13 @@ def score_evidence_strength_v1(
                 )
 
                 if (
-                    block_id in shared_blocks
-                    or paragraph_id
-                    in shared_paragraphs
+                    (block_id in shared_blocks or paragraph_id in shared_paragraphs)
+                    and tuple(neighborhood["left_semantic_identity_key"]) in grounded_keys
+                    and tuple(neighborhood["right_semantic_identity_key"]) in grounded_keys
                 ):
                     neighborhood_matches.append({
+                        "left_semantic_identity_key": neighborhood["left_semantic_identity_key"],
+                        "right_semantic_identity_key": neighborhood["right_semantic_identity_key"],
                         "neighborhood_id":
                             neighborhood.get(
                                 "neighborhood_id"
@@ -3592,6 +3689,8 @@ def score_evidence_strength_v1(
                 "evidence_strength_band":
                     strength_band,
 
+                "article_start_char": claim["article_start_char"],
+                "article_end_char": claim["article_end_char"],
                 "score_scope":
                     "ARTICLE_LOCAL_EVIDENCE_RICHNESS_NOT_TRUTH",
 
