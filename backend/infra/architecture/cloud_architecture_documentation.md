@@ -1,4 +1,4 @@
-﻿# LinkCraftor Cloud Architecture Documentation
+# LinkCraftor Cloud Architecture Documentation
 
 Version: 1.0
 Status: Canonical
@@ -330,7 +330,7 @@ The former Frankfurt architecture is not canonical.
 
 Older references to:
 
-- eu-central-1
+- us-east-1
 - Europe (Frankfurt)
 - euc1
 - secondary as a canonical RegionRole

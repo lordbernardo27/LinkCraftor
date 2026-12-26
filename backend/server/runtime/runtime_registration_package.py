@@ -441,6 +441,18 @@ class RuntimeRegistrationPackage:
 
     required_payload_fields: tuple[str, ...] = ()
     required_worker_capabilities: tuple[str, ...] = ()
+    worker_authorization: Mapping[str, Any] = field(
+        default_factory=_empty_mapping
+    )
+    progress_event_contract: Mapping[str, Any] = field(
+        default_factory=_empty_mapping
+    )
+    progress_persistence: Mapping[str, Any] = field(
+        default_factory=_empty_mapping
+    )
+    progress_publication: Mapping[str, Any] = field(
+        default_factory=_empty_mapping
+    )
     predecessor_stages: tuple[str, ...] = ()
     successor_stages: tuple[str, ...] = ()
     idempotency_fields: tuple[str, ...] = ()
@@ -545,6 +557,42 @@ class RuntimeRegistrationPackage:
                 "required_worker_capabilities",
             ),
         )
+        object.__setattr__(
+            self,
+            "worker_authorization",
+            _mapping(
+                self.worker_authorization,
+                "worker_authorization",
+            ),
+        )
+
+        object.__setattr__(
+            self,
+            "progress_event_contract",
+            _mapping(
+                self.progress_event_contract,
+                "progress_event_contract",
+            ),
+        )
+
+        object.__setattr__(
+            self,
+            "progress_persistence",
+            _mapping(
+                self.progress_persistence,
+                "progress_persistence",
+            ),
+        )
+
+        object.__setattr__(
+            self,
+            "progress_publication",
+            _mapping(
+                self.progress_publication,
+                "progress_publication",
+            ),
+        )
+
         object.__setattr__(
             self,
             "predecessor_stages",
@@ -678,6 +726,18 @@ class RuntimeRegistrationPackage:
             "required_worker_capabilities": list(
                 self.required_worker_capabilities
             ),
+            "worker_authorization": _public(
+                self.worker_authorization
+            ),
+            "progress_event_contract": _public(
+                self.progress_event_contract
+            ),
+            "progress_persistence": _public(
+                self.progress_persistence
+            ),
+            "progress_publication": _public(
+                self.progress_publication
+            ),
             "predecessor_stages": list(
                 self.predecessor_stages
             ),
@@ -785,6 +845,10 @@ def create_runtime_registration_package(
     description: str = "",
     required_payload_fields: Iterable[Any] | None = None,
     required_worker_capabilities: Iterable[Any] | None = None,
+    worker_authorization: Mapping[str, Any] | None = None,
+    progress_event_contract: Mapping[str, Any] | None = None,
+    progress_persistence: Mapping[str, Any] | None = None,
+    progress_publication: Mapping[str, Any] | None = None,
     predecessor_stages: Iterable[Any] | None = None,
     successor_stages: Iterable[Any] | None = None,
     idempotency_fields: Iterable[Any] | None = None,
@@ -816,6 +880,22 @@ def create_runtime_registration_package(
         required_worker_capabilities=_string_tuple(
             required_worker_capabilities,
             "required_worker_capabilities",
+        ),
+        worker_authorization=_mapping(
+            worker_authorization,
+            "worker_authorization",
+        ),
+        progress_event_contract=_mapping(
+            progress_event_contract,
+            "progress_event_contract",
+        ),
+        progress_persistence=_mapping(
+            progress_persistence,
+            "progress_persistence",
+        ),
+        progress_publication=_mapping(
+            progress_publication,
+            "progress_publication",
         ),
         predecessor_stages=_string_tuple(
             predecessor_stages,

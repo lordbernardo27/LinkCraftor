@@ -10,6 +10,171 @@ class RelationalIntelligenceError(ValueError):
     pass
 
 
+
+# S05/S06 compatibility: an explicit, accounted-for empty inventory is valid;
+# a missing, malformed, or inconsistent inventory is not.
+_S06_LOGICAL_LISTS = ('adjacent_pair_evaluations', 'adjacent_relations', 'conditional_mappings', 'cross_claim_support_clarification_contrast_mappings', 'eligible_finalized_chain_edges', 'exception_mappings', 'intra_claim_support_clarification_contrast_mappings', 'logical_chains', 'logical_claim_units', 'logical_tension_candidates', 'non_adjacent_pair_evaluations', 'non_adjacent_relations', 'premise_conclusion_mappings', 'qualification_mappings', 'rejected_condition_signals', 'rejected_cross_claim_support_clarification_contrast_candidates', 'rejected_finalized_contrast_candidates', 'rejected_intra_claim_support_clarification_contrast_candidates')
+_S06_LOGICAL_COUNTS = ('adjacent_pair_count', 'adjacent_relation_count', 'conditional_mapping_count', 'cross_claim_conditional_application_finalized_count', 'cross_claim_support_clarification_contrast_mapping_count', 'eligible_finalized_chain_edge_count', 'exception_mapping_count', 'intra_claim_support_clarification_contrast_mapping_count', 'logical_chain_count', 'logical_claim_unit_count', 'logical_tension_candidate_count', 'non_adjacent_relation_count', 'premise_conclusion_mapping_count', 'qualification_mapping_count', 'rejected_condition_signal_count', 'rejected_cross_claim_support_clarification_contrast_candidate_count', 'rejected_finalized_contrast_candidate_count', 'rejected_intra_claim_support_clarification_contrast_candidate_count', 'support_clarification_contrast_mapping_count')
+_S06_LOGICAL_SUMMARIES = {'article_logical_profile': ('conditional_mapping_count', 'contradiction_candidate_count', 'contradiction_verdict_count', 'cross_claim_support_clarification_contrast_mapping_count', 'eligible_finalized_chain_edge_count', 'exception_mapping_count', 'intra_claim_support_clarification_contrast_mapping_count', 'logical_chain_count', 'logical_claim_unit_count', 'logical_tension_candidate_count', 'premise_conclusion_mapping_count', 'qualification_mapping_count', 'rejected_tension_candidate_count'), 'final_logical_summary': ('conditional_mapping_count', 'contradiction_candidate_count', 'contradiction_verdict_count', 'cross_claim_support_clarification_contrast_mapping_count', 'eligible_finalized_chain_edge_count', 'exception_mapping_count', 'intra_claim_support_clarification_contrast_mapping_count', 'logical_chain_count', 'logical_claim_unit_count', 'logical_tension_candidate_count', 'premise_conclusion_mapping_count', 'qualification_mapping_count', 'rejected_tension_candidate_count'), 'logical_consolidation_summary': ('conditional_mapping_count', 'contradiction_candidate_count', 'contradiction_verdict_count', 'cross_claim_support_clarification_contrast_mapping_count', 'eligible_finalized_chain_edge_count', 'exception_mapping_count', 'intra_claim_support_clarification_contrast_mapping_count', 'logical_chain_count', 'logical_claim_unit_count', 'logical_tension_candidate_count', 'premise_conclusion_mapping_count', 'qualification_mapping_count')}
+_S06_LOGICAL_SECTION_LISTS = ('adjacent_relations', 'conditional_mappings', 'cross_claim_support_clarification_contrast_mappings', 'exception_mappings', 'intra_claim_support_clarification_contrast_mappings', 'logical_chain_ids', 'logical_claim_units', 'logical_tension_candidate_ids', 'non_adjacent_relations', 'premise_conclusion_mappings', 'qualification_mappings')
+_S06_LOGICAL_SECTION_COUNTS = ('adjacent_relation_count', 'conditional_mapping_count', 'exception_mapping_count', 'logical_chain_count', 'logical_claim_count', 'logical_tension_candidate_count', 'non_adjacent_relation_count', 'premise_conclusion_mapping_count', 'qualification_mapping_count', 'support_clarification_contrast_mapping_count')
+_S06_CONSOLIDATED_LOGICAL_COUNTS = ('conditional_mapping_count', 'cross_claim_support_clarification_contrast_mapping_count', 'eligible_finalized_chain_edge_count', 'exception_mapping_count', 'intra_claim_support_clarification_contrast_mapping_count', 'logical_chain_count', 'logical_claim_unit_count', 'logical_tension_candidate_count', 'premise_conclusion_mapping_count', 'qualification_mapping_count')
+_S06_STAGE_LISTS = {'4.6.7N': ('consolidated_relations', 'representative_relational_candidates', 'relational_candidates', 'relational_claim_units'), '4.6.7M': ('relational_claim_units', 'relational_signal_records', 'relational_candidates', 'relational_signal_rejections', 'unsupported_relational_candidates', 'representative_relational_candidates', 'consolidated_relations'), '4.6.7L': ('relational_claim_units', 'relational_signal_records', 'relational_candidates', 'relational_signal_rejections', 'unsupported_relational_candidates', 'representative_relational_candidates'), '4.6.7K': ('relational_claim_units', 'relational_signal_records', 'relational_candidates', 'relational_signal_rejections', 'unsupported_relational_candidates'), '4.6.7J': ('relational_claim_units', 'relational_signal_records', 'relational_candidates', 'relational_signal_rejections', 'unsupported_relational_candidates'), '4.6.7I': ('relational_claim_units', 'relational_signal_records', 'relational_candidates', 'relational_signal_rejections', 'unsupported_relational_candidates'), '4.6.7H': ('relational_claim_units', 'relational_signal_records', 'relational_candidates', 'relational_signal_rejections', 'unsupported_relational_candidates'), '4.6.7G': ('relational_claim_units', 'relational_signal_records', 'relational_candidates', 'relational_signal_rejections', 'unsupported_relational_candidates'), '4.6.7F': ('relational_claim_units', 'relational_signal_records', 'relational_candidates', 'relational_signal_rejections'), '4.6.7E': ('relational_claim_units', 'relational_signal_records', 'relational_candidates', 'relational_signal_rejections'), '4.6.7D': ('relational_claim_units', 'relational_signal_records'), '4.6.7C': ('relational_claim_units',)}
+_S06_STAGE_SECTION_COUNTS = {'4.6.7M': ('relational_claim_unit_count', 'relational_signal_count', 'relational_candidate_count', 'relational_signal_rejection_count', 'fully_grounded_candidate_count', 'partially_grounded_candidate_count', 'ungrounded_candidate_count', 'normalized_relation_count', 'unsupported_relation_count', 'directed_relation_count', 'symmetric_relation_count', 'unresolved_directionality_count', 'same_sentence_validated_count', 'same_sentence_not_validated_count', 'cross_sentence_validated_count', 'final_relation_validated_count', 'strong_relation_count', 'moderate_relation_count', 'limited_relation_count', 'insufficient_relation_count', 'representative_relation_count', 'duplicate_redundant_relation_count'), '4.6.7L': ('relational_claim_unit_count', 'relational_signal_count', 'relational_candidate_count', 'relational_signal_rejection_count', 'fully_grounded_candidate_count', 'partially_grounded_candidate_count', 'ungrounded_candidate_count', 'normalized_relation_count', 'unsupported_relation_count', 'directed_relation_count', 'symmetric_relation_count', 'unresolved_directionality_count', 'same_sentence_validated_count', 'same_sentence_not_validated_count', 'cross_sentence_validated_count', 'final_relation_validated_count', 'strong_relation_count', 'moderate_relation_count', 'limited_relation_count', 'insufficient_relation_count', 'representative_relation_count', 'duplicate_redundant_relation_count'), '4.6.7K': ('relational_claim_unit_count', 'relational_signal_count', 'relational_candidate_count', 'relational_signal_rejection_count', 'fully_grounded_candidate_count', 'partially_grounded_candidate_count', 'ungrounded_candidate_count', 'normalized_relation_count', 'unsupported_relation_count', 'directed_relation_count', 'symmetric_relation_count', 'unresolved_directionality_count', 'same_sentence_validated_count', 'same_sentence_not_validated_count', 'cross_sentence_validated_count', 'final_relation_validated_count', 'strong_relation_count', 'moderate_relation_count', 'limited_relation_count', 'insufficient_relation_count'), '4.6.7J': ('relational_claim_unit_count', 'relational_signal_count', 'relational_candidate_count', 'relational_signal_rejection_count', 'fully_grounded_candidate_count', 'partially_grounded_candidate_count', 'ungrounded_candidate_count', 'normalized_relation_count', 'unsupported_relation_count', 'directed_relation_count', 'symmetric_relation_count', 'unresolved_directionality_count', 'same_sentence_validated_count', 'same_sentence_not_validated_count', 'cross_sentence_validated_count', 'final_relation_validated_count'), '4.6.7I': ('relational_claim_unit_count', 'relational_signal_count', 'relational_candidate_count', 'relational_signal_rejection_count', 'fully_grounded_candidate_count', 'partially_grounded_candidate_count', 'ungrounded_candidate_count', 'normalized_relation_count', 'unsupported_relation_count', 'directed_relation_count', 'symmetric_relation_count', 'unresolved_directionality_count', 'same_sentence_validated_count', 'same_sentence_not_validated_count'), '4.6.7H': ('relational_claim_unit_count', 'relational_signal_count', 'relational_candidate_count', 'relational_signal_rejection_count', 'fully_grounded_candidate_count', 'partially_grounded_candidate_count', 'ungrounded_candidate_count', 'normalized_relation_count', 'unsupported_relation_count', 'directed_relation_count', 'symmetric_relation_count', 'unresolved_directionality_count'), '4.6.7G': ('relational_claim_unit_count', 'relational_signal_count', 'relational_candidate_count', 'relational_signal_rejection_count', 'fully_grounded_candidate_count', 'partially_grounded_candidate_count', 'ungrounded_candidate_count', 'normalized_relation_count', 'unsupported_relation_count'), '4.6.7F': ('relational_claim_unit_count', 'relational_signal_count', 'relational_candidate_count', 'relational_signal_rejection_count', 'fully_grounded_candidate_count', 'partially_grounded_candidate_count', 'ungrounded_candidate_count'), '4.6.7E': ('relational_claim_unit_count', 'relational_signal_count', 'relational_candidate_count', 'relational_signal_rejection_count'), '4.6.7D': ('relational_claim_unit_count', 'relational_signal_count'), '4.6.7C': ('relational_claim_unit_count',)}
+
+def _s06_need(condition, message):
+    if not condition:
+        raise RelationalIntelligenceError("Inventory integrity: " + message)
+
+
+def _s06_list(data, key):
+    value = data.get(key)
+    _s06_need(isinstance(value, list), key + " must be an explicit list")
+    return value
+
+
+def _s06_count(data, key, count):
+    value = data.get(key)
+    _s06_need(type(value) is int and value == count, key + " count mismatch")
+
+
+def _s06_empty(data, lists, counts):
+    for key in lists:
+        _s06_need(_s06_list(data, key) == [], key + " must be empty")
+    for key in counts:
+        _s06_count(data, key, 0)
+
+
+def _s06_section_ids(sections):
+    ids = [section.get("section_id") if isinstance(section, Mapping) else None
+           for section in sections]
+    _s06_need(bool(ids) and all(isinstance(i, str) and i for i in ids)
+              and len(set(ids)) == len(ids), "invalid sections")
+    return ids
+
+
+
+def _s06_span_identity(unit, logical):
+    import hashlib
+    import json
+    claim_id = unit.get("logical_claim_unit_id" if logical else "upstream_logical_claim_unit_id")
+    start = unit.get("article_start_char")
+    end = unit.get("article_end_char")
+    text = unit.get("text")
+    _s06_need(isinstance(claim_id, str) and bool(claim_id), "missing claim identity")
+    _s06_need(type(start) is int and type(end) is int and isinstance(text, str)
+              and 0 <= start < end and end - start == len(text), "invalid canonical claim span")
+    identity = [unit.get(k) for k in ("article_id", "section_id", "sentence_id", "statement_evidence_id")]
+    _s06_need(all(isinstance(v, str) and v for v in identity), "invalid source identity")
+    return hashlib.sha256(json.dumps(identity + [claim_id, start, end, text],
+                          ensure_ascii=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _s06_validate_spans(result, units, logical):
+    id_key = "logical_claim_unit_id" if logical else "relational_claim_unit_id"
+    ids = set()
+    end = 0
+    for unit in units:
+        _s06_need(isinstance(unit, Mapping), "invalid claim record")
+        witness = _s06_span_identity(unit, logical)
+        claim_id = unit.get(id_key)
+        _s06_need(isinstance(claim_id, str) and claim_id and claim_id not in ids
+                  and unit.get("article_id") == (result.get("article_identity", {}).get("article_id") if result.get("patch") == "4.6.7N" else result.get("article_id"))
+                  and unit["article_start_char"] >= end, "claim identity or order mismatch")
+        ids.add(claim_id)
+        end = unit["article_end_char"]
+        if not logical:
+            _s06_need(unit.get("canonical_claim_span_sha256") == witness, "claim span witness mismatch")
+            if any(k in unit for k in ("reader_dependency_tokens","reader_dependency_status","reader_dependency_sha256")):
+                _s06_need(all(k in unit for k in ("reader_dependency_tokens","reader_dependency_status","reader_dependency_sha256")) and unit["reader_dependency_sha256"] == _s06_reader_witness(unit), "reader claim witness mismatch")
+    if logical or result.get("patch") != "4.6.7N":
+        sections = _s06_list(result, "logical_sections" if logical else "relational_sections")
+        section_ids = _s06_section_ids(sections)
+        _s06_count(result, "section_count", len(section_ids))
+        field = "logical_claim_units" if logical else "relational_claim_units"
+        copied = []
+        for section in sections:
+            rows = _s06_list(section, field)
+            _s06_count(section, "logical_claim_count" if logical else "relational_claim_unit_count", len(rows))
+            _s06_need(all(isinstance(u, Mapping) and u.get("section_id") == section["section_id"]
+                          for u in rows), "claim section mismatch")
+            copied.extend(rows)
+        _s06_need(copied == units, "section and top-level claim inventories differ")
+
+
+def _s06_logical_inventory(result):
+    units = _s06_list(result, "logical_claim_units")
+    _s06_count(result, "logical_claim_unit_count", len(units))
+    if units:
+        _s06_validate_spans(result, units, True)
+        return units
+    sections = _s06_list(result, "logical_sections")
+    consolidated = _s06_list(result, "consolidated_logical_sections")
+    ids = _s06_section_ids(sections)
+    _s06_need(ids == _s06_section_ids(consolidated)
+              == _s06_list(result, "canonical_section_order"), "section order")
+    _s06_count(result, "section_count", len(ids))
+    _s06_empty(result, _S06_LOGICAL_LISTS, _S06_LOGICAL_COUNTS)
+    for section in sections:
+        _s06_empty(section, _S06_LOGICAL_SECTION_LISTS, _S06_LOGICAL_SECTION_COUNTS)
+    for section in consolidated:
+        _s06_empty(section, (), _S06_CONSOLIDATED_LOGICAL_COUNTS)
+        _s06_need(section.get("logical_analysis_complete") is True, "logical section not complete")
+    for key, counts in _S06_LOGICAL_SUMMARIES.items():
+        summary = result.get(key)
+        _s06_need(isinstance(summary, Mapping), key + " missing")
+        _s06_empty(summary, (), counts)
+        _s06_count(summary, "logical_section_count", len(ids))
+    cert = result["logical_intelligence_certification"]
+    checks = _s06_list(cert, "checks")
+    _s06_count(cert, "check_count", 34)
+    _s06_need(len(checks) == 34 and all(isinstance(c, Mapping) and c.get("passed") is True
+              and isinstance(c.get("check"), str) for c in checks)
+              and len({c["check"] for c in checks}) == 34
+              and cert.get("article_id") == result.get("article_id"), "invalid logical certification")
+    return units
+
+
+def _s06_relational_inventory(result):
+    if not isinstance(result, Mapping):
+        raise RelationalIntelligenceError("Relational stage input must be a mapping")
+    units = _s06_list(result, "relational_claim_units")
+    patch = result.get("patch")
+    if patch != "4.6.7N":
+        _s06_count(result, "relational_claim_unit_count", len(units))
+        _s06_count(result, "logical_claim_unit_count", len(units))
+    if units:
+        _s06_validate_spans(result, units, False)
+        _s06_validate_grammar_records(result, units)
+        return units
+    _s06_need(patch in _S06_STAGE_LISTS, "unknown empty inventory stage")
+    _s06_empty(result, _S06_STAGE_LISTS[patch], ())
+    if patch != "4.6.7N":
+        sections = _s06_list(result, "relational_sections")
+        ids = _s06_section_ids(sections)
+        _s06_count(result, "section_count", len(ids))
+        for section in sections:
+            _s06_empty(section, ("relational_claim_units",), _S06_STAGE_SECTION_COUNTS[patch])
+            _s06_count(section, "upstream_logical_claim_count", 0)
+        summary = result.get("construction_summary")
+        _s06_need(isinstance(summary, Mapping), "missing construction summary")
+        _s06_empty(summary, (), ("source_logical_claim_unit_count", "relational_claim_unit_count"))
+    if patch in ("4.6.7M", "4.6.7N"):
+        consolidated = _s06_list(result, "consolidated_relational_sections")
+        cids = _s06_section_ids(consolidated)
+        if patch == "4.6.7M":
+            _s06_need(cids == ids, "consolidated section identity")
+        for section in consolidated:
+            _s06_empty(section, ("representative_relations",),
+                       ("representative_relation_count", "validated_relation_count", "unvalidated_relation_count"))
+        summary = result.get("article_relational_summary")
+        _s06_need(isinstance(summary, Mapping), "missing relational summary")
+        _s06_empty(summary, (), ("total_candidate_count", "representative_relation_count",
+                    "duplicate_redundant_relation_count", "validated_relation_count", "unvalidated_relation_count",
+                    "causal_sensitive_relation_count"))
+    return units
+
+
 def validate_relational_intelligence_intake_v1(
     certified_logical_result: Mapping[str, Any],
 ) -> dict[str, Any]:
@@ -163,17 +328,7 @@ def validate_relational_intelligence_intake_v1(
                 + field
             )
 
-    logical_units = list(
-        certified_logical_result.get(
-            "logical_claim_units"
-        )
-        or []
-    )
-
-    if not logical_units:
-        raise RelationalIntelligenceError(
-            "Certified Logical Claim Units are required."
-        )
+    logical_units = _s06_logical_inventory(certified_logical_result)
 
     logical_sections = list(
         certified_logical_result.get(
@@ -272,6 +427,7 @@ def validate_relational_intelligence_intake_v1(
 
 def build_relational_claim_units_v1(
     certified_logical_result: Mapping[str, Any],
+    reader_result=None, canonical_body=None,
 ) -> dict[str, Any]:
     """
     Build canonical Phase 4.6.7 Relational Claim Units from
@@ -304,6 +460,8 @@ def build_relational_claim_units_v1(
             "was not accepted."
         )
 
+    reader_claims = (_s06_reader_claims(certified_logical_result, reader_result, canonical_body)
+                     if reader_result is not None or canonical_body is not None else None)
     logical_units = list(
         certified_logical_result.get(
             "logical_claim_units"
@@ -571,6 +729,10 @@ def build_relational_claim_units_v1(
                     "claim_index_in_section"
                 ),
 
+            "article_start_char": logical_unit["article_start_char"],
+            "article_end_char": logical_unit["article_end_char"],
+            "canonical_claim_span_sha256": _s06_span_identity(logical_unit, True),
+            **(reader_claims[logical_unit["logical_claim_unit_id"]] if reader_claims is not None else {}),
             "text":
                 logical_unit.get(
                     "text"
@@ -688,6 +850,8 @@ def build_relational_claim_units_v1(
             },
         }
 
+        if reader_claims is not None:
+            relational_unit["reader_dependency_sha256"] = _s06_reader_witness(relational_unit)
         relational_units.append(
             relational_unit
         )
@@ -769,9 +933,9 @@ def build_relational_claim_units_v1(
                 ),
 
             "upstream_logical_claim_count":
-                logical_section.get(
+                (0 if not logical_units else logical_section.get(
                     "logical_claim_count"
-                ),
+                )),
 
             "relational_claim_unit_count":
                 len(
@@ -1174,17 +1338,7 @@ def interpret_relational_signals_v1(
         ),
     )
 
-    source_units = list(
-        relational_claim_units_result.get(
-            "relational_claim_units"
-        )
-        or []
-    )
-
-    if not source_units:
-        raise RelationalIntelligenceError(
-            "Relational Claim Units are required."
-        )
+    source_units = _s06_relational_inventory(relational_claim_units_result)
 
     interpreted_units = []
     signal_records = []
@@ -1234,68 +1388,72 @@ def interpret_relational_signals_v1(
                 "Relational Claim Unit ID is required."
             )
 
-        signals = []
+        if "reader_dependency_tokens" in unit:
+            signals = _s06_grammar_signals(unit)
+        else:
+            signals = []
 
-        for signal_type, pattern in patterns:
-            for match in pattern.finditer(
-                claim_text
-            ):
-                signal = {
-                    "signal_type":
-                        signal_type,
+            for signal_type, pattern in patterns:
+                for match in pattern.finditer(
+                    claim_text
+                ):
+                    signal = {
+                        "signal_type":
+                            signal_type,
 
-                    "matched_text":
-                        match.group(0),
+                        "matched_text":
+                            match.group(0),
 
-                    "character_start":
-                        match.start(),
+                        "character_start":
+                            match.start(),
 
-                    "character_end":
-                        match.end(),
+                        "character_end":
+                            match.end(),
 
-                    "explicit_text_signal":
-                        True,
+                        "explicit_text_signal":
+                            True,
 
-                    "relation_inferred":
-                        False,
+                        "relation_inferred":
+                            False,
 
-                    "truth_assessed":
-                        False,
+                        "truth_assessed":
+                            False,
 
-                    "causal_reasoning_performed":
-                        False,
-                }
+                        "causal_reasoning_performed":
+                            False,
+                    }
 
-                signals.append(
-                    signal
-                )
+                    signals.append(
+                        signal
+                    )
 
-                signal_records.append({
-                    "relational_claim_unit_id":
-                        unit_id,
+        for signal in signals:
+            signal_records.append({
+                "relational_claim_unit_id":
+                    unit_id,
 
-                    "statement_evidence_id":
-                        unit.get(
-                            "statement_evidence_id"
-                        ),
+                "statement_evidence_id":
+                    unit.get(
+                        "statement_evidence_id"
+                    ),
 
-                    "sentence_id":
-                        unit.get(
-                            "sentence_id"
-                        ),
+                "sentence_id":
+                    unit.get(
+                        "sentence_id"
+                    ),
 
-                    "section_id":
-                        unit.get(
-                            "section_id"
-                        ),
+                "section_id":
+                    unit.get(
+                        "section_id"
+                    ),
 
-                    "sentence_global_index":
-                        unit.get(
-                            "sentence_global_index"
-                        ),
+                "sentence_global_index":
+                    unit.get(
+                        "sentence_global_index"
+                    ),
 
-                    **signal,
-                })
+                **signal,
+            })
 
         updated_state = dict(
             state
@@ -1612,17 +1770,7 @@ def extract_subject_relation_object_candidates_v1(
             "Relational Intelligence must remain transient."
         )
 
-    source_units = list(
-        relational_signal_result.get(
-            "relational_claim_units"
-        )
-        or []
-    )
-
-    if not source_units:
-        raise RelationalIntelligenceError(
-            "Relational Claim Units are required."
-        )
+    source_units = _s06_relational_inventory(relational_signal_result)
 
     def clean_span(value: str) -> str:
         value = re.sub(
@@ -1857,7 +2005,16 @@ def extract_subject_relation_object_candidates_v1(
             object_text = ""
             extraction_pattern = ""
 
-            if reason is None:
+            grammar = None
+            if "reader_dependency_tokens" in unit:
+                grammar = signal["grammar_evidence"]
+                reason = ("QUALIFIED_NOT_UNCONDITIONAL_" + "_".join(grammar["qualifiers"])
+                          if grammar["qualifiers"] else None)
+                subject_text = grammar["subject"]["text"]
+                object_text = grammar["object"]["text"]
+                candidate_relation = grammar["candidate_relation"]
+                extraction_pattern = "CERTIFIED_READER_DEPENDENCY_ARGUMENTS"
+            if reason is None and grammar is None:
                 if signal_type == "BASED_ON_OR_DERIVED_FROM":
                     left = clean_span(
                         claim_text[:start]
@@ -2124,7 +2281,7 @@ def extract_subject_relation_object_candidates_v1(
                         "SIGNAL_TYPE_DEFERRED_FOR_LATER_VALIDATION"
                     )
 
-            if reason is None:
+            if reason is None and grammar is None:
                 if not credible_span(subject_text):
                     reason = "SUBJECT_SPAN_NOT_CREDIBLE"
 
@@ -2158,6 +2315,8 @@ def extract_subject_relation_object_candidates_v1(
                         False,
                 }
 
+                if grammar is not None:
+                    rejection["grammar_evidence"] = grammar
                 unit_rejections.append(
                     rejection
                 )
@@ -2262,6 +2421,8 @@ def extract_subject_relation_object_candidates_v1(
                     False,
             }
 
+            if grammar is not None:
+                candidate["grammar_evidence"] = grammar
             unit_candidates.append(
                 candidate
             )
@@ -2545,6 +2706,8 @@ def ground_relational_candidates_v1(
     - write Semantic Memory,
     - persist intelligence.
     """
+    _s06_relational_inventory(relational_sro_result)
+
 
     import hashlib
     import re
@@ -2816,7 +2979,7 @@ def ground_relational_candidates_v1(
         normalized_variants = {
             normalize(variant):
                 variant
-            for variant in variants
+            for variant in sorted(variants, key=lambda v: (v == canonical_text, v))
             if normalize(variant)
         }
 
@@ -3692,6 +3855,8 @@ def normalize_relational_relations_v1(
     - write Semantic Memory,
     - persist intelligence.
     """
+    _s06_relational_inventory(entity_concept_grounding_result)
+
 
     if not isinstance(
         entity_concept_grounding_result,
@@ -3960,6 +4125,10 @@ def normalize_relational_relations_v1(
             )
         )
 
+        if (canonical_relation is None and raw_relation.startswith("OPEN_PREDICATE:")
+                and candidate.get("grammar_evidence", {}).get("candidate_relation") == raw_relation):
+            canonical_relation = raw_relation
+            relation_families[canonical_relation] = "OPEN_LEXICAL_RELATION"
         if canonical_relation is None:
             unsupported = dict(
                 candidate
@@ -4010,6 +4179,8 @@ def normalize_relational_relations_v1(
         causal_sensitive = (
             canonical_relation
             in causal_sensitive_relations
+            or (canonical_relation == "OPEN_PREDICATE:cause"
+                and candidate.get("grammar_evidence", {}).get("lemma") == "cause")
         )
 
         normalized = dict(
@@ -4452,6 +4623,8 @@ def resolve_relational_directionality_v1(
     - write Semantic Memory,
     - persist intelligence.
     """
+    _s06_relational_inventory(relation_normalization_result)
+
 
     if not isinstance(
         relation_normalization_result,
@@ -5203,17 +5376,7 @@ def validate_same_sentence_relations_v1(
             "Relational Intelligence must remain transient."
         )
 
-    source_units = list(
-        directionality_result.get(
-            "relational_claim_units"
-        )
-        or []
-    )
-
-    if not source_units:
-        raise RelationalIntelligenceError(
-            "Relational Claim Units are required."
-        )
+    source_units = _s06_relational_inventory(directionality_result)
 
     candidate_to_unit = {}
 
@@ -6079,17 +6242,7 @@ def validate_cross_sentence_relations_v1(
             "Relational Intelligence must remain transient."
         )
 
-    source_units = list(
-        same_sentence_result.get(
-            "relational_claim_units"
-        )
-        or []
-    )
-
-    if not source_units:
-        raise RelationalIntelligenceError(
-            "Relational Claim Units are required."
-        )
+    source_units = _s06_relational_inventory(same_sentence_result)
 
     def normalize(value: str) -> str:
         value = str(
@@ -7113,6 +7266,8 @@ def assess_relational_confidence_evidence_v1(
     - write Semantic Memory,
     - persist intelligence.
     """
+    _s06_relational_inventory(cross_sentence_result)
+
 
     if not isinstance(
         cross_sentence_result,
@@ -7856,6 +8011,8 @@ def resolve_duplicate_redundant_relations_v1(
     - write Semantic Memory,
     - persist intelligence.
     """
+    _s06_relational_inventory(evidence_assessment_result)
+
 
     import hashlib
     import re
@@ -8779,6 +8936,8 @@ def consolidate_article_relational_intelligence_v1(
     - write Semantic Memory,
     - persist intelligence.
     """
+    _s06_relational_inventory(duplicate_resolution_result)
+
 
     if not isinstance(
         duplicate_resolution_result,
@@ -9465,6 +9624,8 @@ def build_final_relational_intelligence_result_v1(
     - write Semantic Memory,
     - persist intelligence.
     """
+    _s06_relational_inventory(article_consolidation_result)
+
 
     if not isinstance(
         article_consolidation_result,
@@ -9852,6 +10013,8 @@ def certify_relational_intelligence_v1(
     - write Semantic Memory,
     - persist intelligence.
     """
+    _s06_relational_inventory(final_relational_result)
+
 
     if not isinstance(
         final_relational_result,
@@ -10423,3 +10586,296 @@ def certify_relational_intelligence_v1(
     })
 
     return result
+
+
+# Reader-grounded relational extraction. No reparse and no external lookup.
+def _s06_reader_claims(logical, reader, body):
+    import hashlib
+    _s06_need(isinstance(reader, Mapping) and isinstance(body, str), "reader and canonical body required")
+    digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    for k in ("workspace_id", "document_id", "content_hash", "body_ref", "source_id", "source_type"):
+        _s06_need(reader.get(k) == logical.get(k), "reader identity mismatch: " + k)
+    _s06_need(digest == logical.get("content_hash"), "canonical body hash mismatch")
+    e = reader.get("article_linguistic_evidence")
+    _s06_need(isinstance(e, Mapping) and e.get("schema_version") == "semantic_article_linguistic_evidence_v2"
+              and e.get("status") == "READING_EVIDENCE_PREPARED", "reader evidence schema")
+    offsets = e.get("canonical_offset_evidence", {})
+    _s06_need(offsets.get("body_sha256") == digest and offsets.get("body_length") == len(body)
+              and offsets.get("coordinate_system") == "UNICODE_CODEPOINT_ZERO_BASED_END_EXCLUSIVE"
+              and e.get("evidence_provenance", {}).get("absolute_canonical_offsets_certified") is True, "reader offset authority")
+    sources = offsets.get("unit_sources", {})
+    _s06_need(isinstance(sources, Mapping), "reader source map missing")
+    arcs = {}
+    for edge in _s06_list(e, "grammatical_relationship_evidence"):
+        k=edge.get("unit_id"); row=(edge.get("dependent_token_index"),edge.get("head_token_index"),edge.get("observed_dependency"))
+        _s06_need(edge.get("semantic_relationship_validated") is False and row not in arcs.setdefault(k,set()), "invalid reader dependency arc")
+        arcs[k].add(row)
+    by_block = {}
+    seen = set()
+    for u in _s06_list(e, "linguistic_units"):
+        uid = u.get("unit_id")
+        _s06_need(isinstance(uid, str) and uid not in seen, "duplicate reader unit")
+        seen.add(uid)
+        if u.get("region") != "BODY":
+            continue
+        ranges = sources.get(uid)
+        _s06_need(isinstance(ranges, list) and len(ranges) == 1, "unsupported body offset map")
+        r = ranges[0]
+        a,b = r.get("start_char"),r.get("end_char")
+        _s06_need(r.get("source_kind") == "CANONICAL_BODY" and type(a) is int and type(b) is int
+                  and 0 <= a <= b <= len(body) and body[a:b] == u.get("text"), "reader body unit mismatch")
+        block = r.get("block_id")
+        _s06_need(isinstance(block, str) and block not in by_block, "duplicate body block")
+        tokens = _s06_list(u,"tokens")
+        ids = set()
+        prior = 0
+        for t in tokens:
+            i,head,s,f = (t.get(k) for k in ("token_index","head_index","start_char","end_char"))
+            _s06_need(type(i) is int and type(head) is int and i not in ids and type(s) is int and type(f) is int
+                      and prior <= s < f <= b-a and body[a+s:a+f] == t.get("text")
+                      and all(isinstance(t.get(k),str) and t[k] for k in ("lemma","pos","dependency")), "invalid reader token")
+            ids.add(i);prior=f
+        _s06_need(all(t["head_index"] in ids for t in tokens), "invalid dependency head")
+        _s06_need(arcs.get(uid,set()) == {(t["token_index"],t["head_index"],t["dependency"]) for t in tokens if t["head_index"] != t["token_index"]}, "reader dependency arc mismatch")
+        by_block[block] = (u,a,b,tokens)
+    import re
+    result = {}
+    for claim in logical["logical_claim_units"]:
+        a,b=claim["article_start_char"],claim["article_end_char"]
+        _s06_need(0 <= a < b <= len(body) and body[a:b] == claim["text"], "logical claim body mismatch")
+        entry = by_block.get(claim["block_id"])
+        _s06_need(entry is not None, "missing claim reader block")
+        u,s,f,tokens = entry
+        _s06_need(s <= a < b <= f and u.get("section_id") == claim["section_id"], "reader claim identity mismatch")
+        sent = [v for v in u["sentences"] if s+v["start_char"] == a and s+v["end_char"] == b]
+        status="EXACT_SENTENCE"
+        if not sent:
+            # Structural reader may remove a numbered-list prefix, while dependency NLP retains it.
+            sent=[v for v in u["sentences"] if s+v["start_char"] < a and s+v["end_char"] == b
+                  and re.fullmatch(r"\s*\d+[.)]\s+", body[s+v["start_char"]:a])]
+            status="NUMBERED_LIST_PREFIX_OMITTED"
+        if not sent:
+            # Claim may truncate an NLP sentence at an ellipsis. Never infer across that boundary.
+            result[claim["logical_claim_unit_id"]]={"reader_dependency_tokens":[],"reader_dependency_status":"ABSTAIN_UNALIGNED_SENTENCE"}
+            continue
+        _s06_need(len(sent)==1 and body[s+sent[0]["start_char"]:s+sent[0]["end_char"]]==sent[0]["surface_text"], "reader sentence text mismatch")
+        selected = []
+        for t in tokens:
+            if s+t["start_char"] >= a and s+t["end_char"] <= b:
+                selected.append(dict(t, start_char=s+t["start_char"]-a,end_char=s+t["end_char"]-a))
+        selected_ids={v["token_index"] for v in selected}
+        if not selected or any(t["head_index"] not in selected_ids for t in selected):
+            result[claim["logical_claim_unit_id"]]={"reader_dependency_tokens":[],"reader_dependency_status":"ABSTAIN_CROSS_BOUNDARY_DEPENDENCY"}
+            continue
+        result[claim["logical_claim_unit_id"]]={"reader_dependency_tokens":selected,"reader_dependency_status":status}
+    return result
+
+
+def _s06_reader_witness(unit):
+    import hashlib,json
+    record=[unit["canonical_claim_span_sha256"],unit["reader_dependency_status"],unit["reader_dependency_tokens"]]
+    return hashlib.sha256(json.dumps(record,sort_keys=True,ensure_ascii=True,separators=(",",":")).encode()).hexdigest()
+
+
+def _s06_grammar_signals(unit):
+    import re
+    text=unit["text"]
+    ts=unit["reader_dependency_tokens"]
+    by={t["token_index"]:t for t in ts}
+    children={i:[] for i in by}
+    for i,t in by.items():
+        if t["head_index"] != i:children[t["head_index"]].append(i)
+    def kids(i,deps):return [j for j in children[i] if by[j]["dependency"] in deps]
+    def lemma(i):return by[i]["lemma"].casefold()
+    def span(indices):
+        a=min(by[i]["start_char"] for i in indices);b=max(by[i]["end_char"] for i in indices)
+        return {"text":text[a:b],"article_start_char":unit["article_start_char"]+a,"article_end_char":unit["article_start_char"]+b,
+                "token_indices":sorted(indices)}
+    def phrase(i):
+        if by[i]["pos"] not in {"NOUN","PROPN","PRON","NUM"}:return None
+        if by[i]["pos"]=="PRON":return None # no unproven coreference
+        found={i};queue=[i]
+        while queue:
+            for j in kids(queue.pop(),{"det","compound","amod","nummod","poss","case","flat","fixed","quantmod"}):
+                if j not in found:found.add(j);queue.append(j)
+        p=span(found)
+        # Do not span unrelated intervening tokens.
+        if any(t["token_index"] not in found and p["article_start_char"] <= unit["article_start_char"]+t["start_char"]
+               < p["article_end_char"] for t in ts):return None
+        return p
+    def conjuncts(i):
+        # Only explicitly conjunctive 'and'; exclude alternatives and ambiguous lists.
+        out=[i]
+        for j in kids(i,{"conj"}):
+            cc=kids(i,{"cc"})+kids(j,{"cc"})
+            if cc and all(lemma(k)=="and" for k in cc):out.append(j)
+            else:return []
+        return out
+    canon={"produce":"PRODUCES","provide":"PROVIDES","measure":"MEASURES","track":"TRACKS","use":"USES",
+           "include":"INCLUDES","contain":"CONTAINS","require":"REQUIRES","depend on":"DEPENDS_ON",
+           "associate with":"ASSOCIATED_WITH","relate to":"RELATED_TO","affect":"AFFECTS","influence":"INFLUENCES",
+           "represent":"REPRESENTS","indicate":"INDICATES","be":"IS_A_OR_ROLE","derive from":"DERIVED_FROM",
+           "base on":"BASED_ON","define as":"NAMED_OR_DEFINED_AS","call":"NAMED_OR_DEFINED_AS"}
+    signals=[]
+    for i,p in by.items():
+        v=lemma(i)
+        # Root or explicit coordinated finite predicate only; subordinate/reported assertions are deferred.
+        if p["pos"] not in {"VERB","AUX"} or p["dependency"] not in {"ROOT","conj"}:continue
+        if p["dependency"]=="conj" and by[p["head_index"]]["pos"] not in {"VERB","AUX"}:continue
+        # A shared subject is permitted for explicit finite coordination.
+        # Alternatives are retained as rejected signals, not assertions.
+        conj_parent=p["head_index"] if p["dependency"]=="conj" else None
+        def coordinator(child,parent):
+            # spaCy may attach cc to parent or child; require a marker between verbs.
+            return [j for j in kids(parent,{"cc"})+kids(child,{"cc"})
+                    if by[parent]["end_char"] <= by[j]["start_char"] < by[child]["start_char"]]
+        def finite(k):
+            return (by[k].get("tag") in {"VBP","VBZ","VBD"}
+                    or any(by[j].get("tag") in {"VBP","VBZ","VBD"}
+                           for j in kids(k,{"aux","auxpass"})))
+        # Identify the connected verbal coordination group, not unrelated nouns.
+        group={i};todo=[i]
+        while todo:
+            k=todo.pop()
+            neighbors=[j for j in kids(k,{"conj"}) if by[j]["pos"] in {"VERB","AUX"}]
+            if by[k]["dependency"]=="conj":
+                parent=by[k]["head_index"]
+                if by[parent]["pos"] in {"VERB","AUX"}:neighbors.append(parent)
+            for j in neighbors:
+                if j not in group:group.add(j);todo.append(j)
+        alternative=any(lemma(j) in {"or","nor"} for child in group
+                        if by[child]["dependency"]=="conj" and by[child]["head_index"] in group
+                        for j in coordinator(child,by[child]["head_index"]))
+        if v in {"have","do"}:continue # underspecified auxiliary/possession
+        subjects=kids(i,{"nsubj","nsubjpass"})
+        objects=kids(i,{"dobj","obj"})
+        predicate=[i];voice="ACTIVE"
+        passive=bool(kids(i,{"nsubjpass","auxpass"}))
+        if not subjects and conj_parent is not None and not passive and objects:
+            parent=by[conj_parent]
+            cc=coordinator(i,conj_parent)
+            if (parent["dependency"]=="ROOT" and p.get("tag") in {"VBP","VBZ","VBD"}
+                and parent.get("tag") in {"VBP","VBZ","VBD"}
+                and cc and (all(lemma(j)=="and" for j in cc)
+                            or (alternative and all(lemma(j) in {"or","nor"} for j in cc)))
+                and not kids(conj_parent,{"nsubjpass","auxpass","aux"})
+                and len(kids(conj_parent,{"nsubj"}))==1
+                and not kids(i,{"aux","auxpass"})):
+                subjects=kids(conj_parent,{"nsubj"})
+        if v=="be":
+            objects=kids(i,{"attr"})
+            if not objects:continue
+        elif passive:
+            agents=kids(i,{"agent"})
+            if len(agents)==1:
+                ob=kids(agents[0],{"pobj","obj"})
+                subjects,objects=ob,subjects;voice="PASSIVE_AGENT"
+            else:
+                prep=kids(i,{"prep"})
+                known=[j for j in prep if v+" "+lemma(j) in canon]
+                if len(known)!=1:continue
+                predicate.append(known[0]);objects=kids(known[0],{"pobj","obj"});voice="PASSIVE_PREPOSITIONAL"
+        elif not objects:
+            prep=kids(i,{"prep"})
+            known=[j for j in prep if v+" "+lemma(j) in canon]
+            if len(known)!=1:continue
+            predicate.append(known[0]);objects=kids(known[0],{"pobj","obj"})
+        if len(subjects)!=1 or len(objects)!=1:continue
+        # Split polarity only at independently asserted finite contrast clauses.
+        # Other coordination, modality and sentence-wide conditions stay conservative.
+        def subtree(root):
+            seen={root};todo=[root]
+            while todo:
+                for j in children[todo.pop()]:
+                    if j not in seen:seen.add(j);todo.append(j)
+            return seen
+        contrast=[]
+        for j in kids(i,{"conj"}):
+            cc=coordinator(j,i)
+            if (by[j]["pos"] in {"VERB","AUX"} and finite(j)
+                and len(kids(j,{"nsubj","nsubjpass"}))==1 and cc
+                and all(lemma(k)=="but" for k in cc)):
+                contrast.append(j)
+        local_ids=set(by)
+        for j in contrast:local_ids-=subtree(j)
+        if conj_parent is not None:
+            cc=coordinator(i,conj_parent)
+            if (finite(i) and len(kids(i,{"nsubj","nsubjpass"}))==1
+                and cc and all(lemma(j)=="but" for j in cc)):
+                local_ids &= subtree(i)
+        local=[by[j] for j in local_ids]
+        qual=[]
+        if alternative:qual.append("ALTERNATIVE")
+        if any(t["dependency"]=="neg" or t["lemma"].casefold() in {"not","never","no","neither","nor"} for t in local):qual.append("NEGATED")
+        if any(t.get("tag")=="MD" for t in ts):qual.append("MODAL")
+        if any(t["dependency"]=="mark" and t["lemma"].casefold() in {"if","unless","provided","assuming"} for t in ts):qual.append("CONDITIONAL")
+        if text.rstrip().endswith("?"):qual.append("QUESTION")
+        if any(t["lemma"].casefold() in {"word","term","phrase","expression"} for t in ts) and any(t["dependency"]=="appos" for t in ts):qual.append("METALINGUISTIC")
+        predicate_span=span(predicate)
+        key=" ".join(lemma(j) for j in predicate)
+        relation=canon.get(key)
+        if relation is None:
+            if not re.fullmatch(r"[a-z][a-z0-9_-]*",v):continue
+            relation="OPEN_PREDICATE:"+v
+        for si in conjuncts(subjects[0]):
+            for oi in conjuncts(objects[0]):
+                sub,obj=phrase(si),phrase(oi)
+                if sub is None or obj is None:continue
+                if sub["article_start_char"] == obj["article_start_char"]:continue
+                gs={"subject":sub,"predicate":predicate_span,"object":obj,"lemma":key,"voice":voice,"qualifiers":qual,
+                    "candidate_relation":relation,"predicate_token_index":i,"subject_head_index":si,"object_head_index":oi,
+                    "evidence_source":"CERTIFIED_READER_DEPENDENCIES"}
+                signals.append({"signal_type":"READER_DEPENDENCY_RELATION","matched_text":predicate_span["text"],
+                    "character_start":predicate_span["article_start_char"]-unit["article_start_char"],
+                    "character_end":predicate_span["article_end_char"]-unit["article_start_char"],
+                    "explicit_text_signal":True,"relation_inferred":False,"truth_assessed":False,"causal_reasoning_performed":False,
+                    "grammar_evidence":gs})
+    return signals
+
+
+def _s06_validate_grammar_records(result, units):
+    # Validate duplicates, exact grammar evidence, and scope exclusions before downstream processing.
+    if result.get("patch") == "4.6.7C":
+        return
+    top={}
+    for u in units:
+        if "reader_dependency_tokens" not in u:continue
+        expected=_s06_grammar_signals(u)
+        _s06_need(u.get("relational_signals")==expected,"reader signal inventory mismatch")
+        if result.get("patch")=="4.6.7D":continue
+        candidates=_s06_list(u,"relational_candidates")
+        rejections=_s06_list(u,"relational_signal_rejections")
+        indices=[c.get("signal_index") for c in candidates+rejections]
+        _s06_need(all(type(i) is int for i in indices) and sorted(indices)==list(range(len(expected))),"reader candidate accounting")
+        for c in candidates:
+            i=c["signal_index"];g=expected[i]["grammar_evidence"]
+            _s06_need(not g["qualifiers"] and c.get("grammar_evidence")==g
+                      and c.get("subject_text")==g["subject"]["text"] and c.get("object_text")==g["object"]["text"]
+                      and c.get("candidate_relation")==g["candidate_relation"] and c.get("matched_text")==g["predicate"]["text"],"reader candidate mismatch")
+            cid=c.get("relational_candidate_id")
+            _s06_need(cid not in top,"duplicate reader candidate")
+            top[cid]=c
+        for c in rejections:
+            g=expected[c["signal_index"]]["grammar_evidence"]
+            _s06_need(bool(g["qualifiers"]) and c.get("grammar_evidence")==g,"reader qualification audit mismatch")
+    if top or any("reader_dependency_tokens" in u for u in units):
+        if result.get("patch")!="4.6.7D":
+            allrows=_s06_list(result,"relational_candidates")
+            _s06_need(len(allrows)==len(top) and all(top.get(c.get("relational_candidate_id"))==c for c in allrows),"top-level reader candidate inventory mismatch")
+
+
+
+def run_reader_grounded_relational_intelligence_v1(logical, entity, reader, body):
+    """Explicit native entry point; reader/body binding is mandatory for this path."""
+    validate_relational_intelligence_intake_v1(logical)
+    stage=build_relational_claim_units_v1(logical, reader, body)
+    stage=interpret_relational_signals_v1(stage)
+    stage=extract_subject_relation_object_candidates_v1(stage)
+    stage=ground_relational_candidates_v1(stage,entity)
+    for fn in (normalize_relational_relations_v1,resolve_relational_directionality_v1,
+               validate_same_sentence_relations_v1,validate_cross_sentence_relations_v1,
+               assess_relational_confidence_evidence_v1,resolve_duplicate_redundant_relations_v1,
+               consolidate_article_relational_intelligence_v1,build_final_relational_intelligence_result_v1,
+               certify_relational_intelligence_v1):
+        stage=fn(stage)
+    return stage

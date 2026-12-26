@@ -6547,17 +6547,19 @@ try {
 function updateConnectionStatus(domain = "", status = "") {
   const connectionDot = document.getElementById("connectionDot");
   const connectionText = document.getElementById("connectionText");
-  if (!connectionDot || !connectionText) return;
-  const labels = {connected:"Connected", processing:"Processing", failed:"Failed",
-    disconnected:"Disconnected", pending:"Pending verification"};
+  const connectionPill = document.getElementById("connectionStatusPill");
+  if (!connectionDot || !connectionText || !connectionPill) return;
   const supplied = String(status || "").trim().toLowerCase();
-  const effective = Object.hasOwn(labels, supplied) ? supplied :
-    (!supplied && !String(domain || "").trim() ? "disconnected" : "pending");
-  connectionDot.classList.remove("connected", "disconnected", "processing", "failed", "pending");
-  connectionDot.classList.add(effective === "connected" ? "connected" :
-    (effective === "disconnected" || effective === "failed") ? "disconnected" : "processing");
-  if (effective === "failed" || effective === "pending") connectionDot.classList.add(effective);
-  connectionText.textContent = labels[effective];
+  const effective = supplied === "connected" || supplied === "disconnected"
+    ? supplied : (!supplied && !String(domain || "").trim() ? "disconnected" : null);
+  connectionDot.classList.remove("connected", "disconnected");
+  connectionDot.hidden = effective === null;
+  if (effective) connectionDot.classList.add(effective);
+  const label = effective === "connected" ? "Connected"
+    : effective === "disconnected" ? "Disconnected"
+    : "Connection status unavailable";
+  connectionText.textContent = label;
+  connectionPill.title = effective ? "Workspace connection status: " + label : label;
 }
 
 // Display only: server authorization remains mandatory on every request.
@@ -6595,12 +6597,12 @@ function lcCreateConnectionStatusClientV1({getWorkspace, routeReady, request, re
         }, timeoutMs); })
       ]);
       if (!current()) return false;
-      // Installed Phase 4.6 adapter deliberately does not permit Connected.
+      // Green is reserved for an explicitly authoritative domain binding.
       if (!response || response.ok !== true || response.workspace_id !== ws ||
-          !["processing", "failed", "disconnected", "pending"].includes(response.connection_status)) {
+          !["connected", "disconnected"].includes(response.domain_binding_status)) {
         render("pending"); return false;
       }
-      render(response.connection_status);
+      render(response.domain_binding_status);
       return true;
     } catch (_) {
       if (current()) render("pending");
@@ -7044,7 +7046,9 @@ document.addEventListener("DOMContentLoaded", () => {
         );
 
         lcResetConnectionStatusV1();
-        updateConnectionStatus(cleanDomain, connectionStatus);
+        // Pipeline processing is not a connection indicator.
+        updateConnectionStatus(cleanDomain,
+          data.domain_binding_status === "connected" ? "connected" : "");
         void lcRefreshConnectionStatusV1();
 
         if (domainModal) {

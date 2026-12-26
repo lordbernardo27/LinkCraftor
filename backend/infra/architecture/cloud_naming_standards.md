@@ -1,4 +1,4 @@
-﻿# LinkCraftor Cloud Naming Standards
+# LinkCraftor Cloud Naming Standards
 
 Version: 1.0
 Status: Canonical
@@ -201,7 +201,7 @@ The former Frankfurt Region and code are not canonical.
 
 The following must not be introduced as current LinkCraftor canonical values:
 
-- eu-central-1
+- us-east-1
 - Europe (Frankfurt)
 - euc1
 

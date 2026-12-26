@@ -11,7 +11,8 @@ DESIGN BASELINE — Not deployed
 - Initial environment: DEVELOPMENT
 - Account: 569539927870
 - Primary region: eu-west-1
-- Recovery region: eu-central-1 (future separate design)
+- Disaster recovery region: us-east-1 (future separate design)
+- Future expansion region: af-south-1 (deployment deferred)
 
 ## Network Topology
 - Dedicated VPC per isolated environment/account.

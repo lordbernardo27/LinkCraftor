@@ -1184,6 +1184,83 @@ def resolve_canonical_linguistic_span_v1(evidence, unit_id, start_char, end_char
                  end_char=loc["start_char"]+end_char) for loc in locations]
 
 
+def recover_contextual_dependency_docs_v1(nlp, units, docs):
+    """Conservative observation from actual adjacent same-section prose.
+    Do not join evidence units or alter the canonical text/coordinates.
+    Only transfer complete, intra-unit dependency trees from a contextual parse.
+    """
+    from spacy.attrs import POS, TAG, LEMMA, MORPH, HEAD, DEP
+    attrs = [POS, TAG, LEMMA, MORPH, HEAD, DEP]
+    result = list(docs)
+    audit = []
+    def prose(u):
+        return (u.get("region") == "BODY"
+                and u.get("native_block_type") == "paragraph"
+                and type(u.get("native_block_index")) is int
+                and 0 < len(u["text"]) <= 1000
+                and u["text"] == u["text"].strip()
+                and u["text"].endswith("."))
+    def surface(doc):
+        return [(t.text, t.idx, t.idx + len(t.text)) for t in doc]
+    for i in range(1, len(units)-1):
+        left, center, right = units[i-1:i+2]
+        if not all(prose(u) for u in (left,center,right)):
+            continue
+        if not left["section_id"] == center["section_id"] == right["section_id"]:
+            continue
+        if not left["native_block_index"]+1 == center["native_block_index"] == right["native_block_index"]-1:
+            continue
+        isolated = docs[i]
+        lexical = [t for t in isolated if not t.is_punct and not t.is_space]
+        if not 3 <= len(lexical) <= 10 or len(list(isolated.sents)) != 1:
+            continue
+        if any(t.pos_ not in {"NOUN","PROPN","ADJ","DET","NUM"} for t in lexical):
+            continue
+        if not any(t.dep_ == "ROOT" and t.pos_ in {"NOUN","PROPN"} for t in lexical):
+            continue
+        # Context is a temporary parser view; only separators between existing
+        # blocks are represented as spaces. No words or punctuation are added.
+        text = " ".join(u["text"] for u in (left,center,right))
+        begin = len(left["text"])+1
+        end = begin+len(center["text"])
+        context = nlp(text)
+        span = context.char_span(begin,end,alignment_mode="strict")
+        if span is None or span.text != isolated.text:
+            continue
+        if [(t.text,t.idx-begin,t.idx-begin+len(t.text)) for t in span] != surface(isolated):
+            continue
+        if not any(s.start==span.start and s.end==span.end for s in context.sents):
+            continue
+        if any(not span.start <= t.head.i < span.end for t in span):
+            continue
+        roots = [t for t in span if t.dep_=="ROOT" and t.pos_=="VERB" and t.tag_ in {"VBP","VBZ","VBD"}]
+        if len(roots)!=1:
+            continue
+        root=roots[0]
+        if not any(t.dep_=="nsubj" and t.head.i==root.i for t in span):
+            continue
+        if not any(t.dep_ in {"dobj","obj"} and t.head.i==root.i for t in span):
+            continue
+        # HEAD values in the attribute array are relative token offsets.
+        # The identical tokenization and wholly internal arcs make the
+        # contextual attributes projectable onto the original Doc.
+        projected=isolated.copy()
+        projected.from_array(attrs, context.to_array(attrs)[span.start:span.end].copy())
+        if projected.text!=isolated.text or surface(projected)!=surface(isolated):
+            raise ValueError("Contextual dependency projection changed source")
+        if len(list(projected.sents))!=1 or [(t.pos_,t.tag_,t.lemma_,t.dep_,t.head.i) for t in projected] != [(t.pos_,t.tag_,t.lemma_,t.dep_,t.head.i-span.start) for t in span]:
+            raise ValueError("Contextual dependency projection changed model observation")
+        result[i]=projected
+        audit.append({"unit_id":center["unit_id"],"context_unit_ids":[u["unit_id"] for u in (left,center,right)],
+                      "context_sha256":hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                      "target_start_in_context":begin,"target_end_in_context":end,
+                      "method":"SAME_SECTION_ADJACENT_PARAGRAPH_MODEL_PROJECTION",
+                      "isolated_tokens":[token_record(t) for t in isolated],
+                      "projected_tokens":[token_record(t) for t in projected],
+                      "semantic_relationship_validated":False})
+    return result,audit
+
+
 def build_article_linguistic_evidence_v2(
     *,
     title,
@@ -1211,6 +1288,11 @@ def build_article_linguistic_evidence_v2(
 
     if len(docs) != len(units):
         raise ValueError("Incomplete linguistic reading")
+
+    contextual_recoveries = []
+    if "canonical_source_offsets" in semantic_reading_model:
+        with native._model_lock:
+            docs, contextual_recoveries = recover_contextual_dependency_docs_v1(nlp, units, docs)
 
     unit_index = {
         unit["unit_id"]: unit
@@ -1620,6 +1702,8 @@ def build_article_linguistic_evidence_v2(
             title, semantic_reading_model, units, adapted["heading_mappings"])
         result["evidence_provenance"]["offset_scope"] = "READING_UNIT_LOCAL_AND_CANONICAL_SOURCE"
         result["evidence_provenance"]["absolute_canonical_offsets_certified"] = True
+    if contextual_recoveries:
+        result["contextual_dependency_recoveries"] = contextual_recoveries
     return validate_article_linguistic_evidence_v2(
         title=title, semantic_reading_model=semantic_reading_model,
         evidence=result
@@ -1709,6 +1793,31 @@ def validate_article_linguistic_evidence_v2(
         sentence_count += len(sentences)
     need(evidence.get("grammatical_relationship_evidence") == dependencies,
          "dependency inventory mismatch")
+
+    if "contextual_dependency_recoveries" in evidence:
+        audits = evidence["contextual_dependency_recoveries"]
+        need("canonical_source_offsets" in semantic_reading_model and isinstance(audits, list) and bool(audits), "contextual recovery authority")
+        parsed_by_id = {row["unit_id"]: row for row in parsed}
+        seen = set()
+        for audit in audits:
+            need(isinstance(audit, Mapping), "contextual recovery mapping")
+            uid = audit.get("unit_id")
+            ids = audit.get("context_unit_ids")
+            need(isinstance(uid, str) and uid in units and uid not in seen and isinstance(ids,list) and len(ids)==3 and all(isinstance(k,str) and k in units for k in ids) and ids[1]==uid, "contextual recovery unit identity")
+            seen.add(uid)
+            left,center,right = [units[k] for k in ids]
+            need(all(u.get("region")=="BODY" and u.get("native_block_type")=="paragraph" and type(u.get("native_block_index")) is int for u in (left,center,right)), "contextual recovery prose")
+            need(left["section_id"]==center["section_id"]==right["section_id"] and left["native_block_index"]+1==center["native_block_index"]==right["native_block_index"]-1, "contextual recovery adjacency")
+            context = " ".join(u["text"] for u in (left,center,right))
+            begin = len(left["text"])+1
+            end = begin+len(center["text"])
+            need(audit.get("context_sha256")==hashlib.sha256(context.encode("utf-8")).hexdigest() and audit.get("target_start_in_context")==begin and audit.get("target_end_in_context")==end, "contextual recovery source projection")
+            need(audit.get("method")=="SAME_SECTION_ADJACENT_PARAGRAPH_MODEL_PROJECTION" and audit.get("semantic_relationship_validated") is False, "contextual recovery boundary")
+            projected = audit.get("projected_tokens")
+            original = audit.get("isolated_tokens")
+            need(projected==parsed_by_id[uid]["tokens"] and isinstance(original,list) and len(original)==len(projected), "contextual recovery token inventory")
+            for old,new in zip(original,projected):
+                need(isinstance(old,Mapping) and all(old.get(k)==new[k] for k in ("text","start_char","end_char","token_index")), "contextual recovery token identity")
 
     def collection(name):
         rows = evidence.get(name)

@@ -13,6 +13,79 @@ class LogicalIntelligenceError(ValueError):
     """Raised when canonical Logical Intelligence contracts are violated."""
 
 
+def _validate_s05_unit_inventory(result):
+    """Require explicit, consistent inventories, including genuine zero claims."""
+    units = result.get("logical_claim_units")
+    sections = result.get("logical_sections")
+    count = result.get("logical_claim_unit_count")
+    if (not isinstance(units, list) or type(count) is not int
+            or count != len(units) or not isinstance(sections, list) or not sections):
+        raise LogicalIntelligenceError("Invalid Logical Claim Unit inventory.")
+    ids = []
+    flattened = []
+    for section in sections:
+        if not isinstance(section, Mapping):
+            raise LogicalIntelligenceError("Invalid logical section.")
+        section_units = section.get("logical_claim_units")
+        section_count = section.get("logical_claim_count")
+        if (not isinstance(section_units, list) or type(section_count) is not int
+                or section_count != len(section_units)):
+            raise LogicalIntelligenceError("Invalid section logical claim inventory.")
+        ids.append(section.get("section_id"))
+        flattened.extend(section_units)
+    if ids != result.get("canonical_section_order") or flattened != units:
+        raise LogicalIntelligenceError("Logical claim inventory does not match canonical sections.")
+    for claim in units:
+        if not isinstance(claim, Mapping):
+            raise LogicalIntelligenceError("Invalid Logical Claim Unit.")
+        start, end = claim.get("article_start_char"), claim.get("article_end_char")
+        text = claim.get("text")
+        if (type(start) is not int or type(end) is not int or start < 0
+                or end <= start or not isinstance(text, str) or end-start != len(text)):
+            raise LogicalIntelligenceError("Invalid Logical Claim Unit span.")
+        score = claim.get("evidence_context")
+        if not isinstance(score, Mapping):
+            raise LogicalIntelligenceError("Missing Logical Claim Unit evidence.")
+        value = score.get("evidence_strength_score")
+        if type(value) not in (int, float) or not 0 <= value <= 1:
+            raise LogicalIntelligenceError("Invalid Logical Claim Unit score.")
+    return units
+
+
+def _validate_s05_grounding(unit, claim, statement, score, flag):
+    """Confirm upstream evidence agreement; not independent factual verification."""
+    if claim != statement:
+        raise LogicalIntelligenceError("Claim differs from canonical statement evidence.")
+    start, end = claim.get("article_start_char"), claim.get("article_end_char")
+    text = claim.get("text")
+    if (type(start) is not int or type(end) is not int or start < 0
+            or end <= start or not isinstance(text, str) or end-start != len(text)):
+        raise LogicalIntelligenceError("Invalid absolute claim span.")
+    if any(score.get(k) != claim.get(k) for k in
+           ("article_start_char", "article_end_char", "block_id", "paragraph_id")):
+        raise LogicalIntelligenceError("Claim span does not match scored evidence.")
+    blocks = [b for b in unit["structural_evidence"]["blocks"]
+              if b.get("block_id") == claim.get("block_id")]
+    if (len(blocks) != 1 or type(blocks[0].get("start_char")) is not int
+            or type(blocks[0].get("end_char")) is not int
+            or not blocks[0]["start_char"] <= start < end <= blocks[0]["end_char"]):
+        raise LogicalIntelligenceError("Claim span lies outside canonical block.")
+    value = score.get("evidence_strength_score")
+    dims = score.get("dimension_scores")
+    def valid(v):
+        return type(v) in (int, float) and 0 <= v <= 1
+    if (not valid(value) or not isinstance(dims, Mapping)
+            or set(dims) != {"structural_grounding", "entity_concept_grounding",
+                             "phrase_neighborhood_grounding", "topic_intent_grounding"}
+            or not all(valid(v) for v in dims.values())
+            or abs(value-sum(dims.values())/4) > 0.00051
+            or flag.get("evidence_strength_score") != value):
+        raise LogicalIntelligenceError("Invalid or inconsistent evidence strength.")
+    band = "STRONG" if value >= 0.8 else "MODERATE" if value >= 0.6 else "LIMITED"
+    if score.get("evidence_strength_band") != band or flag.get("evidence_strength_band") != band:
+        raise LogicalIntelligenceError("Evidence strength band mismatch.")
+
+
 def validate_logical_intelligence_intake_v1(
     section_evidence_result: Mapping[str, Any],
 ) -> dict[str, Any]:
@@ -234,17 +307,8 @@ def validate_logical_intelligence_intake_v1(
             or {}
         )
 
-        statements = (
-            claim_evidence.get("statements")
-            or []
-        )
-
-        claims = (
-            claim_evidence.get(
-                "claim_candidates"
-            )
-            or []
-        )
+        statements = claim_evidence.get("statements")
+        claims = claim_evidence.get("claim_candidates")
 
         if not isinstance(statements, list):
             raise LogicalIntelligenceError(
@@ -284,6 +348,21 @@ def validate_logical_intelligence_intake_v1(
             claims
         )
 
+        statement_by_id = {v.get("statement_evidence_id"): v for v in statements
+                           if isinstance(v, Mapping)}
+        candidate_statements = [v for v in statements
+                                if isinstance(v, Mapping) and v.get("claim_candidate") is True]
+        scores = unit["evidence_strength"].get("claim_scores")
+        flags = unit["contradiction_analysis"].get("claim_flags")
+        if (len(statement_by_id) != len(statements)
+                or candidate_statements != claims
+                or not isinstance(scores, list) or not isinstance(flags, list)
+                or len(scores) != len(claims) or len(flags) != len(claims)):
+            raise LogicalIntelligenceError("Claim companion inventory mismatch.")
+        by_score = {v.get("statement_evidence_id"): v for v in scores if isinstance(v, Mapping)}
+        by_flag = {v.get("statement_evidence_id"): v for v in flags if isinstance(v, Mapping)}
+        if len(by_score) != len(claims) or len(by_flag) != len(claims):
+            raise LogicalIntelligenceError("Duplicate or invalid claim companion.")
         previous_global_index = None
 
         for claim in claims:
@@ -331,6 +410,12 @@ def validate_logical_intelligence_intake_v1(
             seen_sentence_ids.add(
                 sentence_id
             )
+
+            statement_id = claim.get("statement_evidence_id")
+            if statement_id not in statement_by_id or statement_id not in by_score or statement_id not in by_flag:
+                raise LogicalIntelligenceError("Missing claim evidence companion.")
+            _validate_s05_grounding(unit, claim, statement_by_id[statement_id],
+                                    by_score[statement_id], by_flag[statement_id])
 
             global_index = claim.get(
                 "sentence_global_index"
@@ -953,6 +1038,9 @@ def build_logical_claim_units_v1(
                 "article_position":
                     article_position,
 
+                "article_start_char": claim["article_start_char"],
+                "article_end_char": claim["article_end_char"],
+
                 "claim_index_in_section":
                     claim_index,
 
@@ -1444,10 +1532,7 @@ def interpret_discourse_signals_v1(
         or []
     )
 
-    if not units:
-        raise LogicalIntelligenceError(
-            "Logical Claim Units are missing."
-        )
+    units = _validate_s05_unit_inventory(logical_claim_units_result)
 
     signal_patterns = (
         (
@@ -1549,7 +1634,13 @@ def interpret_discourse_signals_v1(
             nonlocal total_signal_count
 
             matched_text = match.group(1)
-
+            # A mentioned/quoted marker is an object of discussion, not a connective.
+            prefix = text_value[:match.start(1)]
+            suffix = text_value[match.end(1):]
+            if (re.search(r"(?i)\b(?:word|term|phrase|expression|connector|conjunction|adverb|marker|keyword|label|token)\s+[\"'‘“]?$", prefix)
+                    or (prefix[-1:] in ('"', "'", "‘", "“")
+                        and suffix[:1] in ('"', "'", "’", "”"))):
+                return
             signal = {
                 "signal_type":
                     signal_type,
@@ -2077,6 +2168,7 @@ def detect_adjacent_claim_relations_v1(
         or []
     )
 
+    _validate_s05_unit_inventory(discourse_signal_result)
     if not source_sections:
         raise LogicalIntelligenceError(
             "Logical sections are missing."
@@ -3003,10 +3095,7 @@ def detect_non_adjacent_same_section_relations_v1(
         or []
     )
 
-    if not source_sections or not source_units:
-        raise LogicalIntelligenceError(
-            "Canonical Logical Claim Units are missing."
-        )
+    source_units = _validate_s05_unit_inventory(adjacent_relation_result)
 
     stop_terms = {
         "a",
@@ -3057,10 +3146,6 @@ def detect_non_adjacent_same_section_relations_v1(
         "with",
         "your",
         "you",
-        "baby",
-        "babies",
-        "child",
-        "children",
     }
 
     def substantive_terms(
@@ -3176,6 +3261,22 @@ def detect_non_adjacent_same_section_relations_v1(
             or []
         )
 
+        # Cache text features and accepted condition cues once per claim.
+        # Keep the complete canonical pair audit and identical pair order.
+        features = []
+        for unit in section_units:
+            terms = substantive_terms(str(unit.get("text") or ""))
+            signals = (unit.get("discourse_signal_analysis") or {}).get("signals", [])
+            conditions = [
+                signal for signal in signals
+                if signal.get("accepted") is True
+                and signal.get("signal_type") == "CONDITION"
+                and isinstance(signal.get("start_char"), int)
+                and signal.get("start_char") <= 5
+            ]
+            features.append((terms, conditions))
+        article_prefix = str(adjacent_relation_result.get("article_id") or "") + "|"
+
         for left_index in range(
             len(section_units)
         ):
@@ -3257,46 +3358,8 @@ def detect_non_adjacent_same_section_relations_v1(
                 if structurally_strong:
                     structurally_strong_pair_count += 1
 
-                right_signals = list(
-                    (
-                        right.get(
-                            "discourse_signal_analysis"
-                        )
-                        or {}
-                    ).get(
-                        "signals",
-                        [],
-                    )
-                )
-
-                initial_conditions = [
-                    signal
-                    for signal in right_signals
-                    if (
-                        signal.get("accepted") is True
-                        and signal.get("signal_type")
-                            == "CONDITION"
-                        and isinstance(
-                            signal.get("start_char"),
-                            int,
-                        )
-                        and signal.get("start_char") <= 5
-                    )
-                ]
-
-                left_terms = substantive_terms(
-                    str(
-                        left.get("text")
-                        or ""
-                    )
-                )
-
-                right_terms = substantive_terms(
-                    str(
-                        right.get("text")
-                        or ""
-                    )
-                )
+                left_terms = features[left_index][0]
+                right_terms, initial_conditions = features[right_index]
 
                 shared_terms = sorted(
                     left_terms.intersection(
@@ -3317,13 +3380,7 @@ def detect_non_adjacent_same_section_relations_v1(
                 )
 
                 pair_material = (
-                    str(
-                        adjacent_relation_result.get(
-                            "article_id"
-                        )
-                        or ""
-                    )
-                    + "|"
+                    article_prefix
                     + str(source_id)
                     + "|"
                     + str(target_id)
@@ -3821,7 +3878,7 @@ def map_premise_conclusion_v1(
 
     This stage is deliberately conservative.
 
-    It maps only explicit intra-claim structures supported by
+    It maps explicit intra-claim and author-signaled cross-claim structures supported by
     accepted REASON or CONCLUSION discourse signals.
 
     It does NOT:
@@ -3878,10 +3935,7 @@ def map_premise_conclusion_v1(
         or []
     )
 
-    if not source_units:
-        raise LogicalIntelligenceError(
-            "Logical Claim Units are missing."
-        )
+    source_units = _validate_s05_unit_inventory(non_adjacent_relation_result)
 
     mappings = []
     updated_units = {}
@@ -4206,6 +4260,104 @@ def map_premise_conclusion_v1(
             unit_id
         ] = updated
 
+    # Finalize author-signaled cross-claim conclusions, not truth or entailment.
+    # For a skipped sentence, require a unique shared surface-term anchor in
+    # the same paragraph/block (within four sentences); ambiguous ties abstain.
+    def reference_terms(text):
+        stop = {"therefore", "consequently", "however", "because", "otherwise",
+                "although", "provided", "would", "could", "should", "cannot",
+                "these", "those", "their", "there", "which", "while", "about",
+                "after", "before", "that", "this", "with", "from", "have",
+                "been", "being", "were", "will", "must", "also", "then", "into",
+                "they", "them", "some", "such", "only", "more", "most",
+                "very", "often", "usually", "sometimes", "likely"}
+        tokens = set()
+        for term in re.findall(r"[^\W\d_]+", text.casefold()):
+            if len(term) < 4 or term in stop:
+                continue
+            if len(term) > 4 and term.endswith("ies"):
+                term = term[:-3] + "y"
+            elif len(term) > 4 and term.endswith("s") and not term.endswith(("ss", "us", "is")):
+                term = term[:-1]
+            tokens.add(term)
+        return tokens
+
+    by_id = {u["logical_claim_unit_id"]: u for u in source_units}
+    positions = {(u["section_id"], u["sentence_global_index"]): u for u in source_units}
+    final_by_relation = {}
+    for relation in non_adjacent_relation_result["adjacent_relations"]:
+        if relation.get("relation_type") != "RESULT_OR_CONCLUSION":
+            continue
+        target = by_id[relation["target_logical_claim_unit_id"]]
+        adjacent = by_id[relation["source_logical_claim_unit_id"]]
+        if (adjacent["section_id"] != target["section_id"]
+                or target["sentence_global_index"] - adjacent["sentence_global_index"] != 1):
+            continue
+        signals = [v for v in target["discourse_signal_analysis"]["signals"]
+                   if v["accepted"] is True and v["signal_type"] == "CONCLUSION"
+                   and not target["text"][:v["start_char"]].strip()]
+        if len(signals) != 1:
+            continue
+        signal = signals[0]
+        conclusion = target["text"][signal["end_char"]:].strip(" \t\r\n,;:")
+        if not conclusion:
+            continue
+        terms = reference_terms(conclusion)
+        immediate_overlap = reference_terms(adjacent["text"]) & terms
+        earlier = []
+        if not immediate_overlap:
+            for distance in range(2, 5):
+                u = positions.get((target["section_id"], target["sentence_global_index"]-distance))
+                if u is None or u["paragraph_id"] != target["paragraph_id"] or u["block_id"] != target["block_id"]:
+                    continue
+                overlap = reference_terms(u["text"]) & terms
+                if overlap:
+                    earlier.append((u, overlap))
+        if len(earlier) > 1:
+            final_by_relation[relation["logical_relation_id"]] = {"premise_resolution_status":"AMBIGUOUS_PRIOR_REFERENCE_ABSTAINED"}
+            continue
+        source, overlap = earlier[0] if earlier else (adjacent, immediate_overlap)
+        # A lexical overlap can identify a plausible antecedent, not a proven
+        # logical dependency. Keep its resolution status explicit.
+        sid, tid = source["logical_claim_unit_id"], target["logical_claim_unit_id"]
+        nonlocal_reference = sid != adjacent["logical_claim_unit_id"]
+        mid = "premise_conclusion_" + hashlib.sha256(
+            (str(target["article_id"])+"|"+sid+"|"+tid+"|"+str(signal["start_char"])).encode("utf-8")
+        ).hexdigest()[:16]
+        mapping = {
+            "premise_conclusion_mapping_id": mid,
+            "mapping_scope": "CROSS_CLAIM_NON_ADJACENT_EXPLICIT" if nonlocal_reference else "CROSS_CLAIM_ADJACENT_EXPLICIT",
+            "logical_claim_unit_id": tid, "section_id": target["section_id"],
+            "sentence_id": target["sentence_id"], "sentence_global_index": target["sentence_global_index"],
+            "source_logical_claim_unit_id": sid, "target_logical_claim_unit_id": tid,
+            "source_sentence_global_index": source["sentence_global_index"],
+            "target_sentence_global_index": target["sentence_global_index"],
+            "discourse_signal_type": "CONCLUSION", "discourse_marker": signal["matched_text"],
+            "mapping_pattern": "PRIOR_CLAIM_THEN_EXPLICIT_CONCLUSION_MARKER",
+            "premise": {"text":source["text"],"role":"PREMISE","explicit":True},
+            "conclusion":{"text":conclusion,"role":"CONCLUSION","explicit":True},
+            "mapping_confidence":0.75 if nonlocal_reference else 0.95,
+            "premise_conclusion_roles_finalized":not nonlocal_reference, "cross_claim_role_assignment":True,
+            "antecedent_resolution_status":"HEURISTIC_CANDIDATE" if nonlocal_reference else "AUTHOR_DISCOURSE_MAPPED",
+            "antecedent_resolution_basis":"UNIQUE_SHARED_SURFACE_TERM_WITHIN_PARAGRAPH" if nonlocal_reference else "AUTHOR_INITIAL_CONCLUSION_CONNECTOR",
+            "shared_reference_terms":sorted(overlap),
+            "antecedent_semantic_entailment_verified":False,
+            "source_article_start_char":source["article_start_char"], "source_article_end_char":source["article_end_char"],
+            "target_article_start_char":target["article_start_char"], "target_article_end_char":target["article_end_char"],
+            "unstated_premise_inferred":False, "causal_relation_inferred":False,
+            "truth_assessed":False, "article_local_only":True,
+        }
+        mappings.append(mapping)
+        for uid in (sid, tid):
+            context = updated_units[uid]["premise_conclusion_context"]
+            context["mapping_ids"].append(mid)
+            context["explicit_mapping_count"] += 1
+        final_by_relation[relation["logical_relation_id"]] = {
+            "premise_conclusion_roles_finalized":not nonlocal_reference,
+            "premise_conclusion_mapping_id":mid,
+            "premise_resolution_status":"ALTERNATIVE_PRIOR_REFERENCE_CANDIDATE" if nonlocal_reference else "AUTHOR_DISCOURSE_MAPPED",
+        }
+
     ordered_units = [
         updated_units[
             unit.get(
@@ -4302,9 +4454,17 @@ def map_premise_conclusion_v1(
             "premise_conclusion_roles_finalized"
         ] = False
 
+        copied.update(final_by_relation.get(relation.get("logical_relation_id"), {}))
         adjacent_relations.append(
             copied
         )
+
+    # Keep section-level and article-level relation records reconciled.
+    for section in rebuilt_sections:
+        section["adjacent_relations"] = [
+            relation for relation in adjacent_relations
+            if relation.get("section_id") == section.get("section_id")
+        ]
 
     non_adjacent_relations = []
 
@@ -4521,10 +4681,10 @@ def map_premise_conclusion_v1(
                 ),
 
             "intra_claim_mapping_only":
-                True,
+                not any(m.get("cross_claim_role_assignment") for m in mappings),
 
             "cross_claim_role_assignment_performed":
-                False,
+                any(m.get("cross_claim_role_assignment") for m in mappings),
 
             "unstated_premise_inference_performed":
                 False,
@@ -4613,10 +4773,7 @@ def map_qualification_exception_v1(
         or []
     )
 
-    if not source_units:
-        raise LogicalIntelligenceError(
-            "Logical Claim Units are missing."
-        )
+    source_units = _validate_s05_unit_inventory(premise_conclusion_result)
 
     qualification_mappings = []
     exception_mappings = []
@@ -5585,10 +5742,7 @@ def map_conditional_logic_v1(
         or []
     )
 
-    if not source_units:
-        raise LogicalIntelligenceError(
-            "Logical Claim Units are missing."
-        )
+    source_units = _validate_s05_unit_inventory(qualification_exception_result)
 
     conditional_mappings = []
     rejected_condition_signals = []
@@ -6591,10 +6745,7 @@ def map_support_clarification_contrast_v1(
         or []
     )
 
-    if not source_units:
-        raise LogicalIntelligenceError(
-            "Logical Claim Units are missing."
-        )
+    source_units = _validate_s05_unit_inventory(conditional_mapping_result)
 
     units_by_id = {
         unit.get(
@@ -7223,7 +7374,8 @@ def map_support_clarification_contrast_v1(
         rejection_reason = None
 
         if relation_type == "CONTRAST":
-            if marker_lower == "but":
+            if (marker_lower == "but" or (marker_lower in ("however", "yet")
+                    and target_text[initial_signal["end_char"]:].lstrip().startswith(","))):
                 final_relation_type = (
                     "CROSS_CLAIM_CONTRAST"
                 )
@@ -7886,10 +8038,7 @@ def construct_logical_chains_v1(
         or []
     )
 
-    if not source_units:
-        raise LogicalIntelligenceError(
-            "Logical Claim Units are missing."
-        )
+    source_units = _validate_s05_unit_inventory(support_clarification_contrast_result)
 
     units_by_id = {}
 
@@ -8098,6 +8247,22 @@ def construct_logical_chains_v1(
 
             "article_local_only":
                 True,
+        })
+
+    for mapping in support_clarification_contrast_result.get("premise_conclusion_mappings", []):
+        if mapping.get("cross_claim_role_assignment") is not True or mapping.get("premise_conclusion_roles_finalized") is not True:
+            continue
+        sid, tid = mapping["source_logical_claim_unit_id"], mapping["target_logical_claim_unit_id"]
+        if sid not in units_by_id or tid not in units_by_id or sid == tid:
+            raise LogicalIntelligenceError("Invalid finalized premise/conclusion edge.")
+        eligible_edges.append({
+            "logical_chain_edge_id":mapping["premise_conclusion_mapping_id"],
+            "source_logical_claim_unit_id":sid, "target_logical_claim_unit_id":tid,
+            "source_sentence_global_index":mapping["source_sentence_global_index"],
+            "target_sentence_global_index":mapping["target_sentence_global_index"],
+            "section_id":mapping["section_id"], "relation_type":"PREMISE_CONCLUSION",
+            "relation_origin":"4.6.6G_FINALIZED", "relation_finalized":True,
+            "causal_relation_inferred":False, "truth_assessed":False, "article_local_only":True,
         })
 
     edge_ids = [
@@ -8737,10 +8902,7 @@ def detect_logical_tension_candidates_v1(
         or []
     )
 
-    if not source_units:
-        raise LogicalIntelligenceError(
-            "Logical Claim Units are missing."
-        )
+    source_units = _validate_s05_unit_inventory(logical_chain_result)
 
     units_by_id = {}
     units_by_sentence_index = {}
@@ -9469,10 +9631,7 @@ def consolidate_article_logic_v1(
         or []
     )
 
-    if not source_units:
-        raise LogicalIntelligenceError(
-            "Logical Claim Units are missing."
-        )
+    source_units = _validate_s05_unit_inventory(logical_tension_result)
 
     logical_sections = list(
         logical_tension_result.get(
@@ -10259,10 +10418,7 @@ def build_final_logical_intelligence_result_v1(
             "Consolidated logical sections are missing."
         )
 
-    if not logical_claim_units:
-        raise LogicalIntelligenceError(
-            "Logical Claim Units are missing."
-        )
+    logical_claim_units = _validate_s05_unit_inventory(article_logical_consolidation_result)
 
     if (
         article_profile.get(
@@ -10763,9 +10919,11 @@ def certify_logical_intelligence_v1(
         consolidation_summary
     )
 
-    units_present = bool(
-        logical_units
-    )
+    try:
+        _validate_s05_unit_inventory(final_logical_result)
+        units_present = True
+    except LogicalIntelligenceError:
+        units_present = False
 
     sections_present = bool(
         logical_sections
